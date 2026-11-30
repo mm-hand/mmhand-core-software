@@ -1,4 +1,8 @@
-"""Synchronize live S3 pressure with P4 feedback and fit paired tactile slides."""
+"""Synchronize live S3 pressure with P4 feedback and fit paired tactile slides.
+
+职责：同步触觉与编码器反馈，采集双模组接触轨迹并拟合标定参数。
+禁止依赖：不得依赖 UI 或直接操作串口。
+"""
 from collections import deque
 from dataclasses import dataclass
 from functools import lru_cache
