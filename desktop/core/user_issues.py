@@ -104,6 +104,10 @@ def operation_issue(message, *, scope='System', diagnostic_reason=None, details=
     text = str(message).lower()
     patterns = (
         (('cancelled',), 'HOST_CANCELLED'),
+        (('p4 did not acknowledge tactile zeroing',), 'HOST_TACTILE_ZERO_NO_ACK'),
+        (('no tactile zeroing result from s3',), 'HOST_TACTILE_ZERO_NO_RESULT'),
+        (('p4 rejected tactile zeroing',), 'HOST_TACTILE_ZERO_REJECTED'),
+        (('could not send the tactile zeroing request to p4',), 'HOST_CONNECTION_LOST'),
         (('result timed out', 'result timeout', 'completion is unknown', 'unconfirmed'), 'HOST_RESULT_UNKNOWN'),
         (('partly completed', 'partially completed'), 'HOST_RESULT_PARTIAL'),
         (('servo abs rebase failed',), 'HOST_ABS_REBASE_FAILED'),

@@ -177,8 +177,8 @@ class HandBackend(ApplicationActions):
             # Only the file-dialog starting directory; active persistence never falls back.
             return CALIB_ACTIVE_SNAPSHOT_PATH
 
-    def read_contact_feedback(self, stream=None):
-        history = getattr(self.comm, 'feedback_history', None)
+    def read_contact_feedback(self, stream=None, *, tactile=False):
+        history = getattr(self.tactile_comm if tactile else self.comm, 'feedback_history', None)
         if not isinstance(history, TimestampedFeedbackHistory):
             return None, ()
         if stream is None or stream[0] is not history:

@@ -19,10 +19,8 @@ from desktop.core.contact_calibration import active_origins
 from desktop.core.tactile_geometry import SENSOR_LINKS, module_points
 from desktop.core.tactile_heatmap import colormap, grid_coords, render_png
 
-from .hand_scene import CAMERA, SCENE, HandScene, make_camera, register_meshes, rotation_from_force
+from .hand_scene import CAMERA, SCENE, HandScene, add_force_arrow, draw_force_arrow, make_camera, register_meshes
 
-ARROW_RADIUS = 0.0012
-ARROW_MIN = 5.0
 POINT_SIZE = 0.0032
 # 贴面热力图用 NiceGUI 的 texture 原语；关掉即退回放大后的点阵。
 HEATMAP = True
@@ -103,12 +101,9 @@ def build(hand, palm=None, active=None):
             cloud.visible(SHOW_POINTS)
             surface = scene.texture(f'/tactile-frames/{finger}-{segment}-0.png', grid_coords(kind))
             surface.visible(False)
-            arrow = scene.cylinder(ARROW_RADIUS, ARROW_RADIUS, 1.0, 8)
-            arrow.visible(False)
-            dot = scene.sphere(1.0)
-            dot.visible(False)
+        arrow = add_force_arrow(scene, parent, points)
         frame_slot[key] = [0, None, 0]
-        tactile[key] = (cloud, arrow, dot, surface, points, points.mean(axis=0))
+        tactile[key] = (cloud, arrow, surface, points)
 
     def add_tactile(link_name, rotation):
         key = sensor_by_link.get(link_name)
@@ -145,7 +140,7 @@ def build(hand, palm=None, active=None):
             view.show('target', show_target.value and bool(control and online))
         modules = {(module['finger'], module['module']): module
                    for module in tactile_state.get('modules') or []}
-        for key, (cloud, arrow, dot, surface, points, center) in tactile.items():
+        for key, (cloud, arrow, surface, points) in tactile.items():
             module = modules.get(key) or {}
             taxels = module.get('taxels')
             full = bool(module.get('valid') and tactile_state.get('level') == 'FULL' and taxels)
@@ -175,19 +170,5 @@ def build(hand, palm=None, active=None):
             cloud.visible(SHOW_POINTS)
             surface.visible(HEATMAP and full)
             force = module.get('force') if module.get('valid') else None
-            rotation, magnitude = (None, 0.0) if force is None else rotation_from_force(force)
-            if full or rotation is None or magnitude < ARROW_MIN:
-                dot.visible(False)
-            else:
-                radius = min(0.006, 0.0015 + 0.00006 * magnitude)
-                dot.move(*center).scale(radius, radius, radius).material('#ef4444')
-                dot.visible(True)
-            if rotation is None or magnitude < ARROW_MIN:
-                arrow.visible(False)
-                continue
-            length = min(0.02, 0.005 + 0.00012 * magnitude)
-            direction = np.asarray(rotation, float)[:, 1]
-            arrow.move(*(center + direction * length / 2.0)) \
-                 .rotate_R(rotation).scale(1.0, length, 1.0).material('#ef4444')
-            arrow.visible(True)
+            draw_force_arrow(arrow, force)
     return refresh

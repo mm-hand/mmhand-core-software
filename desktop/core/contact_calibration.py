@@ -270,10 +270,13 @@ def _transforms(model, geometry, counts):
 
 
 def _pair_distances(transforms, clouds, finger, other, segment):
-    tip = np.einsum("nij,mj->nmi", transforms[:, finger * 3], clouds[0])
-    target = np.einsum("nij,mj->nmi",
-                       transforms[:, other * 3 + segment], clouds[segment])
-    return np.linalg.norm(tip[:, :, None, :] - target[:, None, :, :], axis=-1)
+    return _module_distances(transforms, clouds, finger * 3, other * 3 + segment)
+
+
+def _module_distances(transforms, clouds, a, b):
+    first = np.einsum("nij,mj->nmi", transforms[:, a, :3], clouds[a % 3])
+    second = np.einsum("nij,mj->nmi", transforms[:, b, :3], clouds[b % 3])
+    return np.linalg.norm(first[:, :, None, :] - second[:, None, :, :], axis=-1)
 
 
 def _scan_pairs(transforms, clouds, candidates):
@@ -613,7 +616,9 @@ def _continuity_residual(points, pairs, allowance, sigma):
     return np.maximum(0.0, delta - allowance) / sigma
 
 
-def _levenberg_marquardt(residual, x, steps, iterations):
+def _levenberg_marquardt(residual, x, steps, iterations, *, project=None):
+    if project is not None:
+        x = project(x)
     r = residual(x)
     cost = float(r @ r)
     damping = 1e-3
@@ -626,6 +631,8 @@ def _levenberg_marquardt(residual, x, steps, iterations):
             up[column] += delta
             down = x.copy()
             down[column] -= delta
+            if project is not None:
+                up, down = project(up), project(down)
             jacobian[:, column] = (residual(up) - residual(down)) / (2.0 * delta)
         scale = np.maximum(np.linalg.norm(jacobian, axis=0), 1e-9)
         scaled = jacobian / scale[None, :]
@@ -637,6 +644,9 @@ def _levenberg_marquardt(residual, x, steps, iterations):
             step_scaled = np.linalg.lstsq(rows, rhs, rcond=None)[0]
             step = step_scaled / scale
             trial = x + step
+            if project is not None:
+                trial = project(trial)
+                step = trial - x
             trial_r = residual(trial)
             trial_cost = float(trial_r @ trial_r)
             if trial_cost < cost:
@@ -807,22 +817,7 @@ def solve(events, mappings, *, urdf_path=DEFAULT_URDF_PATH,
         finger_contacts[int(finger)] += 1
     for finger in pairs[contact, 1]:
         finger_contacts[int(finger)] += 1
-    origins = {}
-    for joint, name in enumerate(model.names):
-        translation = geometry[joint, :3]
-        alpha, beta = geometry[joint, 3], geometry[joint, 4]
-        if np.any(translation) or alpha or beta:
-            xyz, rpy = decompose_origin(
-                model.correction_origin(name, translation, alpha, beta))
-            origins[name] = {"xyz": list(xyz), "rpy": list(rpy)}
-    return {
-        "names": list(model.names),
-        "params": geometry.tolist(),
-        "k": geometry[:, 5].tolist(),
-        "b": geometry[:, 6].tolist(),
-        "base_k": k0.tolist(),
-        "base_b": b0.tolist(),
-        "origins": origins,
+    return _solution(model, geometry, prior_base) | {
         "optimized": {"kb": bool(optimize_kb),
                       "geometry": bool(optimize_geometry)},
         "events": int(len(events)),
@@ -839,6 +834,17 @@ def solve(events, mappings, *, urdf_path=DEFAULT_URDF_PATH,
                  if finger_contacts[JOINT_FINGER[joint]] < 3],
         "rejected": rejected,
     }
+
+
+def _solution(model, geometry, base):
+    origins = {}
+    for name, row in zip(model.names, geometry):
+        if np.any(row[:5]):
+            xyz, rpy = decompose_origin(model.correction_origin(name, row[:3], row[3], row[4]))
+            origins[name] = {"xyz": list(xyz), "rpy": list(rpy)}
+    return dict(names=list(model.names), params=geometry.tolist(), origins=origins,
+                k=geometry[:, 5].tolist(), b=geometry[:, 6].tolist(),
+                base_k=base[:, 5].tolist(), base_b=base[:, 6].tolist())
 
 
 def solve_contact(events, mappings, *, outer=3, inner=6, **kwargs):

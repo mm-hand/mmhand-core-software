@@ -1024,18 +1024,26 @@ def test_contact_feedback_cursor_reads_only_new_packets_and_clears_on_reset(hand
     assert hand.read_contact_feedback(cursor) == (None, ())
 
 
-def test_tactile_zero_operation_reports_partial_results(hand, monkeypatch):
+@pytest.mark.parametrize('masks,status,message,issue_code', [
+    ((0b111, 0b011), 'FAILED', 'Tactile zeroing: 2 verified, 1 unverified, 12 offline. '
+     'Unverified modules: Pinky proximal. Unload the hand before retrying.', 'HOST_TACTILE_ZERO_UNVERIFIED'),
+    ((0, 0), 'FAILED', 'Tactile zeroing: 0 verified, 0 unverified, 15 offline. '
+     'No tactile modules are online.', 'HOST_TACTILE_ZERO_OFFLINE'),
+    ((0b111, 0b111), 'SUCCESS', 'Tactile zeroing: 3 verified, 0 unverified, 12 offline.', None),
+])
+def test_tactile_zero_operation_reports_device_results(hand, monkeypatch, masks, status, message, issue_code):
     monkeypatch.setattr(hand, '_fresh_application_state', lambda: True)
     comm = Mock()
-    comm.zero_tactile_force.return_value = (0b111, 0b011)
+    comm.zero_tactile_force.return_value = masks
     hand._controller.comm = comm
     result = hand.request_tactile_force_zero()
     assert result.accepted
     hand._application_executor.submit(lambda: None).result(timeout=2)
     operation = next(item for item in hand._application_operations
                      if item['operation_id'] == result.operation_id)
-    assert operation['status'] == 'FAILED'
-    assert operation['message'] == 'Tactile zeroing: 2 verified, 1 failed, 12 offline.'
+    assert operation['status'] == status
+    assert operation['message'] == message
+    assert operation.get('user_issue', {}).get('code') == issue_code
 
 
 def direct_enable_state(hand, monkeypatch):

@@ -6,6 +6,9 @@ import struct
 import time
 from unittest.mock import Mock
 
+import pytest
+
+from desktop.core import comm_layer
 from desktop.core.comm_layer import (
     LowerComputerComm,
     TACTILE_SERIAL_DIAG_MODULE_COUNT,
@@ -140,6 +143,25 @@ def test_tactile_zero_request_round_trip_and_rejects_impossible_masks():
         return True
     comm.send_command = send
     assert comm.zero_tactile_force(token, cancelled=lambda: False) == (3, 1)
+
+
+@pytest.mark.parametrize('ack,message', [
+    (None, 'P4 did not acknowledge tactile zeroing'),
+    ((CMD_TACTILE_FORCE_ZERO, 0, PROTO_ACK_STATUS_QUEUED), 'No tactile zeroing result from S3'),
+])
+def test_tactile_zero_distinguishes_ack_and_result_timeouts(monkeypatch, ack, message):
+    comm = LowerComputerComm("")
+    comm.is_connected = Mock(return_value=True)
+    comm.send_command = Mock(return_value=True)
+    comm.wait_for_ack = Mock(return_value=ack)
+    # One CAN result polling iteration before the host deadline expires.
+    clock = Mock(monotonic=Mock(side_effect=[100.0, 100.5, 101.0]))
+    monkeypatch.setattr(comm_layer, 'time', clock)
+    with pytest.raises(TimeoutError, match=message):
+        comm.zero_tactile_force(1, cancelled=lambda: False)
+    comm.send_command.assert_called_once()
+    if ack is not None:
+        clock.sleep.assert_called_once()
 
 
 def test_p4_relay_timeout_does_not_confuse_link_online_with_module_mask():

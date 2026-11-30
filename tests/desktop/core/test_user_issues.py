@@ -58,6 +58,8 @@ def test_explicit_stop_rejection_uses_the_rule_guidance():
     ('selected servo feedback recovery failed: offline=0x20', 'HOST_FEEDBACK_RECOVERY_FAILED'),
     ('servo ABS rebase result timed out; original transaction remains unresolved', 'HOST_RESULT_UNKNOWN'),
     ('servo ABS rebase partly completed', 'HOST_RESULT_PARTIAL'),
+    ('Tactile force zeroing failed: P4 did not acknowledge tactile zeroing', 'HOST_TACTILE_ZERO_NO_ACK'),
+    ('Tactile force zeroing failed: No tactile zeroing result from S3', 'HOST_TACTILE_ZERO_NO_RESULT'),
 ])
 def test_known_operation_outcomes_remain_distinct(message, code):
     assert operation_issue(message).code == code

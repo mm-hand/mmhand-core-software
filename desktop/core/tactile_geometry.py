@@ -21,6 +21,8 @@ import numpy as np
 from desktop.paths import CONFIG_DIR
 
 GEOMETRY_PATH = CONFIG_DIR / 'tactile_geometry.json'
+FINGER_NAMES = ('Pinky', 'Ring', 'Middle', 'Index', 'Thumb')
+SEGMENT_NAMES = ('tip', 'distal', 'proximal')
 
 # 触觉模块 (finger, segment) -> URDF sensor link。finger 顺序为
 # Little/Ring/Middle/Index/Thumb；segment 0=tip(52 点)，1/2=pad(25 点)。

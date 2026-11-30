@@ -35,6 +35,7 @@ from .communication.connection_diagnostics import describe_connection_failure
 from .console_snapshot import enrich_snapshot, motor_quality
 from .id_actions import IdResetActions
 from .user_issues import operation_issue, issue_text, host_issue, IssueMessage
+from .tactile_geometry import FINGER_NAMES, SEGMENT_NAMES, SENSOR_ORDER
 from .control_parameters import ControlParameterStore
 from .protocol import (
     ServoOnlineCheck,
@@ -645,11 +646,20 @@ class ApplicationActions(IdResetActions):
                 cancelled=lambda: epoch != self._application_epoch,
             )
             passed = verified.bit_count()
-            failed = (attempted & ~verified).bit_count()
-            skipped = 15 - attempted.bit_count()
-            return bool(passed and not failed), (
-                f'Tactile zeroing: {passed} verified, {failed} failed, {skipped} offline.'
-            )
+            unverified = attempted & ~verified
+            offline = len(SENSOR_ORDER) - attempted.bit_count()
+            summary = f'Tactile zeroing: {passed} verified, {unverified.bit_count()} unverified, {offline} offline.'
+            if not attempted:
+                return False, IssueMessage(f'{summary} No tactile modules are online.',
+                                           'HOST_TACTILE_ZERO_OFFLINE', detail=summary)
+            if unverified:
+                modules = ', '.join(f'{FINGER_NAMES[finger]} {SEGMENT_NAMES[segment]}'
+                                    for index, (finger, segment) in enumerate(SENSOR_ORDER)
+                                    if unverified & (1 << index))
+                detail = f'{summary} Unverified modules: {modules}.'
+                return False, IssueMessage(f'{detail} Unload the hand before retrying.',
+                                           'HOST_TACTILE_ZERO_UNVERIFIED', detail=detail)
+            return True, summary
 
         return self.submit_operation('Tactile force zeroing', zero, scope='Tactile')
 

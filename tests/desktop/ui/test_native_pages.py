@@ -9,6 +9,7 @@ from desktop.core.hand_backend import HandBackend
 from desktop.core.application_actions import OperationResult
 from desktop.core.communication.feedback_history import TimestampedFeedbackHistory
 from desktop.core.data_recording.topic_schema import CSV_TOPIC_FILENAMES, DEFAULT_TOPICS
+from desktop.core.tactile_geometry import SENSOR_LINKS
 from desktop.ui.web import renumber_motors, joint_calibration, motor_calibration, feedback_control, direct_control
 from desktop.ui.web import replay, plots, diagnostics, control_parameters, hand as hand_view
 from desktop.ui.web import contact_calibration as contact_view
@@ -308,7 +309,7 @@ def test_hand_view_keeps_tactile_point_matrix_without_data(page):
     init_handlers = [event.handler for event in scene._event_listeners.values() if event.type == 'init']
     init_handlers[-1]()
     clouds = [obj for obj in scene.objects.values() if type(obj).__name__ == 'PointCloud']
-    arrows = [obj for obj in scene.objects.values() if type(obj).__name__ == 'Cylinder']
+    arrows = {obj.parent for obj in scene.objects.values() if isinstance(obj, ui.scene.cylinder)}
     surfaces = [obj for obj in scene.objects.values() if type(obj).__name__ == 'Texture']
     assert len(clouds) == len(arrows) == len(surfaces) == 15
     baseline_points = [list(map(list, cloud.args[0])) for cloud in clouds]
@@ -1019,21 +1020,22 @@ def _contact_stream(hand, refresh, snapshot):
     return history
 
 
-def _tactile_frames(history, timestamps, force, start):
+def _tactile_frames(history, timestamps, force, start, *, fingertip=3):
     for i, stamp in enumerate(timestamps):
         at = start + i * 0.030
         axes = [0] * 45
-        axes[29] = force
+        axes[fingertip * 9 + 2] = force
         history.record('encoder_raw', stamp, (1000,) * 21, (1 << 21) - 1, at)
-        history.record('tactile_summary', stamp, axes, 1 << 9, at)
+        history.record('tactile_summary', stamp, axes, 1 << (fingertip * 3), at)
 
 
-def _capture_slide(hand, refresh, snapshot):
+def _capture_slide(hand, client, refresh, snapshot):
     history = _contact_stream(hand, refresh, snapshot)
+    click(button(client, 'Start recording'))
     now = time.time()
     _tactile_frames(history, (10, 40), 8, now - 0.120)
     _tactile_frames(history, (70, 100), 0, now - 0.060)
-    run_ui_action(lambda: refresh(snapshot))
+    click_async(button(client, 'Stop recording'))
     refresh(snapshot)
 
 
@@ -1069,13 +1071,17 @@ def click_async(button):
     run_ui_action(lambda: click(button))
 
 
-def test_contact_page_has_zeroing_and_automatic_capture(page):
+def recorded_counts(client):
+    return next(text for text in label_texts(client) if text.startswith('Recorded samples ·'))
+
+
+def test_contact_page_has_zeroing_and_recording_controls(page):
     hand, client = page
     contact_view.build(hand, Mock())
     buttons = [element.text for element in client.elements.values()
                if isinstance(element, ui.button)]
-    assert buttons[:5] == [
-        'Tactile sensor force zeroing',
+    assert buttons == [
+        'Tactile sensor force zeroing', 'Start recording', 'Stop recording',
         'Delete Last Contact Trajectory', 'Solve',
         'Save Contact Calibration', 'Clear Contact Calibration']
     assert not any(isinstance(element, ui.select)
@@ -1089,15 +1095,8 @@ def test_contact_page_has_zeroing_and_automatic_capture(page):
                      if isinstance(element, ui.label) and isinstance(element.text, str))
     assert 'Blue: contact pair' in texts
     assert 'lift to finish the trajectory' in texts
-    assert 'No trajectory recorded.' in texts
+    assert recorded_counts(client) == 'Recorded samples · Thumb 0 · Index 0 · Middle 0 · Ring 0 · Pinky 0'
     assert '\n' not in contact_view.INSTRUCTIONS
-
-
-def test_contact_gap_text_is_human_readable():
-    text = contact_view._gap_text({'clearance_before_mm': 7.1,
-                                   'clearance_after_mm': 1.7})
-    assert text == ('Average gap between touching fingers: '
-                    '7.1 mm before, 1.7 mm after.')
 
 
 def test_contact_page_records_and_deletes_a_trajectory(page, monkeypatch):
@@ -1105,12 +1104,10 @@ def test_contact_page_records_and_deletes_a_trajectory(page, monkeypatch):
     refresh = contact_view.build(hand, Mock())
     snapshot = _contact_snapshot(hand)
     monkeypatch.setattr(contact_view.run, 'cpu_bound', _fake_cpu_bound)
-    _capture_slide(hand, refresh, snapshot)
-    assert any(text.startswith('Trajectory 1 captured') for text in label_texts(client))
-    assert any(text.startswith('Trajectories (contacts/non-contact): #1 Index 1/0')
-               for text in label_texts(client))
+    _capture_slide(hand, client, refresh, snapshot)
+    assert 'Thumb 1 · Index 1' in recorded_counts(client)
     click(button(client, 'Delete Last Contact Trajectory'))
-    assert 'No trajectory recorded.' in label_texts(client)
+    assert 'Thumb 0 · Index 0' in recorded_counts(client)
 
 
 def test_contact_page_solves_and_saves_with_fresh_solution(page, monkeypatch):
@@ -1120,15 +1117,134 @@ def test_contact_page_solves_and_saves_with_fresh_solution(page, monkeypatch):
     monkeypatch.setattr(contact_view.run, 'cpu_bound', _fake_cpu_bound)
     save_mock = Mock()
     monkeypatch.setattr(contact_view, 'save_contact', save_mock)
-    _capture_slide(hand, refresh, snapshot)
+    _capture_slide(hand, client, refresh, snapshot)
     click_async(button(client, 'Solve'))
     refresh(snapshot)
-    assert any('Contact 10/12, non-contact 8/10' in text
-               for text in label_texts(client))
+    assert 'Fit complete.' in label_texts(client)
     save_button = button(client, 'Save Contact Calibration')
     assert save_button.enabled
     click(save_button)
     save_mock.assert_called_once()
+
+
+def test_contact_page_captures_dual_pad_slides_and_solves_with_holdout(page, monkeypatch):
+    hand, client = page
+    refresh = contact_view.build(hand, Mock())
+    snapshot = _contact_snapshot(hand)
+    snapshot['connections']['s3']['connected'] = True
+    pressure = TimestampedFeedbackHistory()
+    hand.tactile_comm = Mock(feedback_history=pressure)
+    p4 = _contact_stream(hand, refresh, snapshot)
+    scene = next(element for element in client.elements.values() if isinstance(element, ui.scene))
+    [handler.handler for handler in scene._event_listeners.values() if handler.type == 'init'][-1]()
+    now = time.time() - 2.05
+    index = 0
+    monkeypatch.setattr(contact_view, 'time', Mock(time=lambda: now + .03 * (index - 1)))
+
+    def frame(a=None, b=None, *, low_force=False, missing_summary=False, pinky_mcp_offset=0):
+        nonlocal index
+        stamp, arrival = 30 * index, now + .03 * index
+        batch = (230 + index) % 256
+        axes, taxels = [0] * 45, [0] * 510
+        for module, point in ((1, a), (8, b)):
+            if point is not None:
+                axes[module * 3 + 2] = 0 if low_force else 8
+                taxels[(52 if module == 1 else 281) + point] = 24
+        raw = [1000 + index] * 21
+        raw[1] += pinky_mcp_offset
+        p4.record('encoder_raw', stamp, raw, (1 << 21) - 1, arrival)
+        if not missing_summary:
+            p4.record('tactile_summary', stamp, axes, 0x7fff, arrival, batch=batch)
+        pressure.record('tactile_pressure', None, axes + taxels, 0x7fff, arrival, batch=batch)
+        index += 1
+
+    def blue_patches():
+        return [obj for obj in scene.objects.values() if isinstance(obj, ui.scene.point_cloud) and obj.visible_]
+
+    dots = [obj for obj in scene.objects.values() if isinstance(obj, contact_view.CoverageDot)]
+    pinky_mcp = next(dot for dot in dots if dot.name == 'J01 coverage')
+    legend_title = next(element for element in client.elements.values()
+                        if isinstance(element, ui.label) and element.text == 'Joint angle coverage')
+    legend = legend_title.parent_slot.parent
+    assert legend.visible
+    assert [element.text for element in legend.default_slot.children if isinstance(element, ui.label)] == [
+        'Joint angle coverage', 'No samples', 'Target reached']
+    assert len(dots) == 21 and not any(dot.visible_ for dot in dots)
+    for point in range(5):
+        frame(point, 24 - point)
+    frame()
+    frame()
+    refresh(snapshot)
+    assert not blue_patches() and recorded_counts(client).endswith('Pinky 0')
+    assert 'Dual tactile · Click Start recording.' not in label_texts(client)
+    click(button(client, 'Start recording'))
+    assert not button(client, 'Start recording').enabled and button(client, 'Stop recording').enabled
+    assert all(dot.visible_ and dot.color == '#b91c1c' for dot in dots)
+    for _ in range(68):
+        frame()
+    refresh(snapshot)
+    assert any('Dual tactile · Ready' in text for text in label_texts(client))
+    for point in range(5):
+        frame(point, 24 - point)
+    refresh(snapshot)
+    assert {patch.name for patch in blue_patches()} == {SENSOR_LINKS[0, 1], SENSOR_LINKS[2, 2]}
+    assert all(patch.color == '#153BA8' and patch.args[2] == .005 and len(patch.args[0]) == 25
+               for patch in blue_patches())
+    assert 'Dual tactile · Pinky distal / Middle proximal' in label_texts(client)
+    assert pinky_mcp.color != '#b91c1c'
+    assert sum('slide again.' in text for text in label_texts(client)) == 1
+    frame(4, 20, missing_summary=True)
+    frame(4, low_force=True)
+    frame(4, low_force=True)
+    refresh(snapshot)
+    assert not blue_patches()
+    assert not button(client, 'Solve').enabled
+    frame()
+    frame()
+    for point in range(5):
+        frame(point, 24 - point)
+    frame()
+    frame()
+    refresh(snapshot)
+    assert not blue_patches()
+    saved_color = pinky_mcp.color
+    for offset in (0, 600, 1200):
+        frame(0, 24, pinky_mcp_offset=offset)
+    refresh(snapshot)
+    assert len(blue_patches()) == 2 and pinky_mcp.color == '#fecaca'
+    index += 20
+    refresh(snapshot)
+    assert not blue_patches() and pinky_mcp.color == saved_color
+    for offset in (0, 600, 1200):
+        frame(0, 24, pinky_mcp_offset=offset)
+    refresh(snapshot)
+    assert len(blue_patches()) == 2 and pinky_mcp.color == '#fecaca'
+    click(button(client, 'Stop recording'))
+    assert not blue_patches() and not button(client, 'Stop recording').enabled
+    assert pinky_mcp.color == saved_color and pinky_mcp.visible_
+    assert recorded_counts(client) == 'Recorded samples · Thumb 0 · Index 0 · Middle 12 · Ring 0 · Pinky 12'
+    fits = []
+
+    async def solve(callback, *args, **kwargs):
+        result = callback(*args, **kwargs)
+        fits.append((kwargs, result))
+        return result
+
+    monkeypatch.setattr(contact_view.run, 'cpu_bound', solve)
+    encoder, geometry = [el for el in client.elements.values() if isinstance(el, ui.checkbox)]
+    encoder.set_value(False)
+    geometry.set_value(True)
+    assert encoder.value and not encoder.enabled
+    click_async(button(client, 'Solve'))
+    assert len(fits) == 1 and fits[0][0] == {'optimize_geometry': True}
+    assert fits[0][1]['held_out'] and fits[0][1]['released'] == 1
+    assert 'Fit complete.' in label_texts(client)
+    assert not any('Gap P90' in text or 'Trajectories (' in text for text in label_texts(client))
+    refresh(snapshot)
+    click(button(client, 'Delete Last Contact Trajectory'))
+    assert recorded_counts(client) == 'Recorded samples · Thumb 0 · Index 0 · Middle 6 · Ring 0 · Pinky 6'
+    click(button(client, 'Delete Last Contact Trajectory'))
+    assert all(dot.color == '#b91c1c' and not dot.visible_ for dot in dots)
 
 
 def test_contact_page_solve_requires_at_least_one_correction(page, monkeypatch):
@@ -1136,7 +1252,7 @@ def test_contact_page_solve_requires_at_least_one_correction(page, monkeypatch):
     refresh = contact_view.build(hand, Mock())
     snapshot = _contact_snapshot(hand)
     monkeypatch.setattr(contact_view.run, 'cpu_bound', _fake_cpu_bound)
-    _capture_slide(hand, refresh, snapshot)
+    _capture_slide(hand, client, refresh, snapshot)
     for element in client.elements.values():
         if isinstance(element, ui.checkbox):
             element.set_value(False)
@@ -1159,34 +1275,87 @@ def test_contact_page_zero_waits_for_matching_operation_result(page):
     request.assert_called_once_with()
     assert not zero.enabled
     snapshot['operations'] = [dict(operation_id='zero-1', status='SUCCESS',
-                                  message='Tactile zeroing: 3 verified, 0 failed, 12 offline.')]
+                                  message='Tactile zeroing: 3 verified, 0 unverified, 12 offline.')]
     refresh(snapshot)
     assert zero.enabled
     assert snapshot['operations'][0]['message'] in label_texts(client)
 
 
-def test_contact_page_arrows_and_blue_highlight_clear_on_exit(page, monkeypatch):
+def test_hand_matches_contact_force_arrow_and_keeps_full_distribution(page):
+    hand, client = page
+    refresh_contact = contact_view.build(hand, Mock())
+    refresh_hand = hand_view.build(hand)
+    contact_scene, hand_scene = [element for element in client.elements.values()
+                                 if isinstance(element, ui.scene)]
+    for scene in (contact_scene, hand_scene):
+        [event.handler for event in scene._event_listeners.values() if event.type == 'init'][-1]()
+
+    snapshot = _contact_snapshot(hand)
+    history = _contact_stream(hand, refresh_contact, snapshot)
+    _tactile_frames(history, (10,), 4, time.time() - 0.030)
+    tactile = dict(finger=3, module=0, valid=True, force=[0, 0, 4], taxels=None)
+    snapshot['tactile'] = dict(level='SUMMARY', modules=[tactile])
+    refresh_contact(snapshot)
+    refresh_hand(snapshot)
+
+    def visible_arrow(scene):
+        return [obj for obj in scene.objects.values()
+                if isinstance(obj, ui.scene.cylinder) and obj.parent.visible_]
+
+    def appearance(obj):
+        origin = obj.parent.parent
+        return obj.color, obj.args, obj.y, obj.parent.R, obj.parent.sy, (origin.x, origin.y, origin.z)
+
+    contact_arrow = visible_arrow(contact_scene)
+    assert len(contact_arrow) == 2
+    assert list(map(appearance, visible_arrow(hand_scene))) == list(map(appearance, contact_arrow))
+    textures = [obj for obj in hand_scene.objects.values() if type(obj).__name__ == 'Texture']
+    assert not any(texture.visible_ for texture in textures)
+
+    tactile['taxels'] = [[0, 0, 25]] * 52
+    snapshot['tactile']['level'] = 'FULL'
+    refresh_hand(snapshot)
+    assert list(map(appearance, visible_arrow(hand_scene))) == list(map(appearance, contact_arrow))
+    texture, = [obj for obj in textures if obj.visible_]
+    assert '/3-0-1.png?v=1' in texture.args[0]
+    cloud, = [obj for obj in hand_scene.objects.values()
+              if type(obj).__name__ == 'PointCloud' and obj.parent is texture.parent]
+    assert cloud.visible_ and cloud.args[1] == hand_view.colormap([25] * 52)
+
+    tactile['force'] = [0, 0, 0]
+    refresh_hand(snapshot)
+    assert not visible_arrow(hand_scene) and texture.visible_
+    tactile.update(valid=False, force=[0, 0, 4])
+    refresh_hand(snapshot)
+    assert not visible_arrow(hand_scene) and not texture.visible_
+    assert cloud.visible_ and cloud.args[1] == hand_view.colormap([0] * 52)
+
+
+@pytest.mark.parametrize('segment', [0, 1, 2])
+def test_contact_page_arrows_and_blue_highlight_clear_on_exit(page, monkeypatch, segment):
     hand, client = page
     refresh = contact_view.build(hand, Mock())
     snapshot = _contact_snapshot(hand)
     scene = next(element for element in client.elements.values() if isinstance(element, ui.scene))
     [handler.handler for handler in scene._event_listeners.values() if handler.type == 'init'][-1]()
-    monkeypatch.setattr(contact_view, 'infer_pair', lambda *_: (3, 4, 0, 0.0))
+    monkeypatch.setattr(contact_view, 'infer_pair', lambda *_: (4, 3, segment, 0.0))
     history = _contact_stream(hand, refresh, snapshot)
+    click(button(client, 'Start recording'))
     now = time.time()
-    _tactile_frames(history, (10, 40), 8, now - 0.060)
+    _tactile_frames(history, (10, 40), 8, now - 0.060, fingertip=4)
     refresh(snapshot)
-    assert sum(getattr(obj, 'color', None) == contact_view.BLUE for obj in scene.objects.values()) == 2
+    patches = [obj for obj in scene.objects.values() if isinstance(obj, ui.scene.point_cloud)]
+    assert {patch.name for patch in patches if patch.visible_} == {SENSOR_LINKS[3, segment], SENSOR_LINKS[4, 0]}
     tips = [obj for obj in scene.objects.values() if isinstance(obj, ui.scene.cylinder)]
     assert sum(obj.parent.visible_ for obj in tips) == 2  # shaft and head of one arrow
     assert next(obj.parent.R for obj in tips if obj.parent.visible_)[2][1] == 1
     refresh(None)
-    assert not any(getattr(obj, 'color', None) == contact_view.BLUE for obj in scene.objects.values())
+    assert not any(patch.visible_ for patch in patches)
     refresh(snapshot)
     _tactile_frames(history, (70, 100), 0, now - 0.030)
     run_ui_action(lambda: refresh(snapshot))
     assert not any(obj.parent.visible_ for obj in tips)
-    assert 'No trajectory recorded.' in label_texts(client)
+    assert 'Thumb 0 · Index 0' in recorded_counts(client)
 
 
 def test_contact_page_builds_gray_and_blue_models(page):

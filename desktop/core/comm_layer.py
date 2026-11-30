@@ -486,6 +486,7 @@ class TactileSerialComm(_SerialSessionBase):
     """独立 S3 触觉串口；维护请求仅走这条直连链路。"""
 
     def __init__(self, port: str, baudrate: int = BAUDRATE):
+        self.feedback_history = TimestampedFeedbackHistory(max_frames=256)
         self._link_lock = threading.Lock()
         self._link = dict(last_valid_rx=0.0, opened_at=0.0, bytes=0, frames=0)
         self.port = (port or "").strip()
@@ -558,6 +559,7 @@ class TactileSerialComm(_SerialSessionBase):
             self._firmware_text_buffer = bytearray()
             self._last_model = None
             self._clear_queue(self.rx_queue)
+            self.feedback_history.reset()
             self._reset_tactile_full_reassembly()
             self._last_tactile_summary_groups = None
             self._last_tactile_summary_seq = None
@@ -802,6 +804,13 @@ class TactileSerialComm(_SerialSessionBase):
                     model.tactile_full_seq_mismatches = self._tactile_full_seq_mismatches
                     emitted = True
                     continue
+                if accepted_crc is not None and accepted_summary_seq is not None:
+                    forces = tuple(axis for group in self._last_tactile_summary_groups
+                                   for module in group for axis in module)
+                    self.feedback_history.record(
+                        "tactile_pressure", None, forces + tuple(raw[2::3]),
+                        self._last_tactile_module_valid_mask, time.time(), batch=accepted_summary_seq,
+                    )
                 model.tactile_data = _build_tactile_fingers_from_full(
                     raw,
                     self._last_tactile_summary_groups,

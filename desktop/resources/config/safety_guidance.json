@@ -763,6 +763,36 @@
         "Resolve the reported cause before repeating the action."
       ]
     },
+    "HOST_TACTILE_ZERO_UNVERIFIED": {
+      "title": "Tactile zeroing could not be verified for every online module",
+      "category": "tactile_zero_unverified",
+      "impact": "S3 could not confirm a stable near-zero force for the listed modules.",
+      "steps": ["Unload the hand before retrying tactile zeroing."]
+    },
+    "HOST_TACTILE_ZERO_OFFLINE": {
+      "title": "No tactile modules are online",
+      "category": "tactile_zero_offline",
+      "impact": "S3 had no valid tactile modules to zero.",
+      "steps": ["Check the tactile connections and wait for live tactile feedback before retrying."]
+    },
+    "HOST_TACTILE_ZERO_NO_ACK": {
+      "title": "P4 did not acknowledge tactile zeroing",
+      "category": "tactile_zero_no_ack",
+      "impact": "The desktop could not confirm that P4 accepted the request.",
+      "steps": ["Check that P4 is online and idle before retrying."]
+    },
+    "HOST_TACTILE_ZERO_NO_RESULT": {
+      "title": "S3 did not return a tactile zeroing result",
+      "category": "tactile_zero_no_result",
+      "impact": "P4 accepted the request, but the desktop could not confirm the outcome.",
+      "steps": ["Check CAN and live tactile feedback before retrying."]
+    },
+    "HOST_TACTILE_ZERO_REJECTED": {
+      "title": "P4 rejected tactile zeroing",
+      "category": "tactile_zero_rejected",
+      "impact": "P4 did not queue the zeroing request.",
+      "steps": ["Keep the hand idle and wait for any active operation to finish before retrying."]
+    },
     "HOST_FIRMWARE_MISMATCH": {
       "title": "The app and device versions do not match",
       "category": "version",

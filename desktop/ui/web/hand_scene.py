@@ -66,7 +66,7 @@ def _tree():
 def rotation_from_force(force):
     direction = np.asarray(force, float)
     norm = float(np.linalg.norm(direction))
-    if norm <= 1e-9:
+    if not math.isfinite(norm) or norm <= 1e-9:
         return None, 0.0
     y = direction / norm
     helper = np.array([1.0, 0.0, 0.0]) if abs(y[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
@@ -74,6 +74,23 @@ def rotation_from_force(force):
     x /= max(np.linalg.norm(x), 1e-9)
     z = np.cross(x, y)
     return np.column_stack([x, y, z]).tolist(), norm
+
+
+def add_force_arrow(scene, parent, points):
+    x, y, _ = points.mean(axis=0)
+    with parent, scene.group().move(x, y, points[:, 2].max() + 0.001):
+        with scene.group() as arrow:
+            scene.cylinder(0.001, 0.001, 0.7).move(0, 0.35, 0).material('#334155')
+            scene.cylinder(0, 0.0024, 0.3).move(0, 0.85, 0).material('#334155')
+    arrow.visible(False)
+    return arrow
+
+
+def draw_force_arrow(arrow, force):
+    rotation, magnitude = (None, 0.0) if force is None else rotation_from_force(force)
+    if rotation is not None:
+        arrow.rotate_R(rotation).scale(1, min(0.02, 0.005 + 0.00012 * magnitude), 1)
+    arrow.visible(rotation is not None)
 
 
 class HandScene:

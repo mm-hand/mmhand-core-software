@@ -895,7 +895,7 @@ class StateReducer:
                 self.feedback_history.record(
                     "tactile_summary", packet_p4_time_ms,
                     (axis for finger in groups for module in finger for axis in module),
-                    module_valid_mask, now,
+                    module_valid_mask, now, batch=int(_seq),
                 )
             stable_groups = owner._stabilize_tactile_groups(groups)
             owner._last_tactile_summary_groups = stable_groups

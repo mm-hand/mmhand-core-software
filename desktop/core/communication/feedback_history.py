@@ -1,4 +1,4 @@
-"""Bounded immutable P4 feedback history for time-aligned calibration samples.
+"""Bounded immutable feedback history for time-aligned calibration samples.
 
 The RX thread records packets using their P4 clock, not their host arrival time.
 A consumer marks a phase and reads its complete history; reset or eviction raises
@@ -28,11 +28,12 @@ class FeedbackHistoryError(RuntimeError):
 @dataclass(frozen=True, slots=True)
 class FeedbackFrame:
     kind: str
-    p4_time_ms: int
+    p4_time_ms: int | None
     values: tuple[int, ...]
     valid_mask: int
     received_at: float
     sequence: int
+    batch: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,12 +57,12 @@ class TimestampedFeedbackHistory:
         self._sequence = 0
         self._discarded_through = 0
 
-    def record(self, kind: str, p4_time_ms: int, values: Iterable[int],
-               valid_mask: int, received_at: float) -> FeedbackFrame:
-        if kind not in ("encoder_raw", "servo_abs", "tactile_summary"):
+    def record(self, kind: str, p4_time_ms: int | None, values: Iterable[int],
+               valid_mask: int, received_at: float, *, batch: int | None = None) -> FeedbackFrame:
+        if kind not in ("encoder_raw", "servo_abs", "tactile_summary", "tactile_pressure"):
             raise ValueError(f"unsupported feedback kind: {kind}")
-        timestamp = int(p4_time_ms)
-        if not 0 <= timestamp <= 0xFFFFFFFF:
+        timestamp = None if p4_time_ms is None else int(p4_time_ms)
+        if kind != "tactile_pressure" and (timestamp is None or not 0 <= timestamp <= 0xFFFFFFFF):
             raise ValueError("P4 feedback time must be uint32 milliseconds")
         positions = tuple(int(value) for value in values)
         mask = int(valid_mask)
@@ -75,11 +76,11 @@ class TimestampedFeedbackHistory:
             previous = self._latest.get(kind)
             # An invalid packet, or corrected values at the same P4 timestamp,
             # is a distinct event. Only an identical re-transmission is skipped.
-            if (previous is not None and previous.p4_time_ms == timestamp
-                    and previous.values == positions and previous.valid_mask == mask):
+            if (timestamp is not None and previous is not None and previous.p4_time_ms == timestamp
+                    and previous.values == positions and previous.valid_mask == mask and previous.batch == batch):
                 return previous
             self._sequence += 1
-            frame = FeedbackFrame(kind, timestamp, positions, mask, arrival, self._sequence)
+            frame = FeedbackFrame(kind, timestamp, positions, mask, arrival, self._sequence, batch)
             if len(self._frames) == self._max_frames:
                 self._discarded_through = self._frames.popleft().sequence
             self._frames.append(frame)
