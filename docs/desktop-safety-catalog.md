@@ -176,8 +176,8 @@ are not listed. f-string messages are templates.
 
 | Line | Message | Issue |
 | --- | --- | --- |
-| 291 | invalid encoder count | HOST_ACTION_FAILED ⚠ fallback |
-| 296 | joint angle limit conflicts with the allowed k/b range | HOST_ACTION_FAILED ⚠ fallback |
+| 293 | invalid encoder count | HOST_ACTION_FAILED ⚠ fallback |
+| 298 | joint angle limit conflicts with the allowed k/b range | HOST_ACTION_FAILED ⚠ fallback |
 
 ## desktop/core/hand_backend.py
 

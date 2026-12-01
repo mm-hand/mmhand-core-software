@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from desktop.core import contact_calibration as contact, dual_contact_calibration as dual
+from desktop.core.communication.feedback_history import FeedbackFrame
 
 
 def sample(trajectory, touching, j20=0):
@@ -56,6 +57,98 @@ def test_dual_keeps_short_contacts_and_samples_related_encoder_motion(moving):
     assert saved_pair == pair and len(rows) == (4 if moving else 2)
     assert rows[0][0] == initial and rows[-1] == (release, None)
     assert not capture.samples and capture.touching is None
+
+
+@pytest.fixture
+def dual_feedback():
+    capture = dual.DualContactCapture(((1000,) * 21, (5000,) * 21))
+    size = sum(map(len, capture.points))
+    capture.baseline = np.zeros(size), np.full(15, 3.)
+    batch = 250
+
+    def frame(pressure=12, *, invalid=(), step=1, synchronized=True, jump=0):
+        nonlocal batch
+        batch += step
+        timestamp, received = batch * 30, batch * .03
+        mask = 0x7fff & ~sum(1 << sensor for sensor in invalid)
+        axes, taxels = [0] * 45, [0] * size
+        for sensor in (9, 12):
+            axes[sensor * 3 + 2] = 8 if pressure else 0
+            taxels[capture.cuts[sensor - 1]] = pressure
+        raw = [1000 + batch - 250] * 21
+        raw[20] += jump
+        encoder = FeedbackFrame('encoder_raw', timestamp, tuple(raw), contact._ALL_ENCODERS, received, batch)
+        summary = FeedbackFrame('tactile_summary', timestamp, tuple(axes), mask, received, batch, batch % 256)
+        full = FeedbackFrame('tactile_pressure', None, tuple(axes + taxels), mask, received, batch, batch % 256)
+        return capture.observe((encoder, summary), (full,) if synchronized else (), received)
+
+    return capture, frame
+
+
+def test_dual_pressure_requires_more_than_the_baseline_plus_three(dual_feedback):
+    capture, frame = dual_feedback
+    capture.baseline = None
+    for _ in range(68):
+        frame(0)
+    np.testing.assert_array_equal(capture.baseline[1], np.full(15, 3.))
+    # Each initialized taxel has a floor of 3, so a reading of 6 scores exactly 3.
+    frame(6)
+    frame(6)
+    assert capture.pending is None and capture.pair is None
+    frame(7)
+    assert capture.pending and capture.pair is None
+    frame(7)
+    assert capture.pair == (9, 12) and len(capture.samples) == 1
+
+
+@pytest.mark.parametrize('invalid_count', [1, 2, 6])
+def test_dual_keeps_valid_samples_regardless_of_invalid_rate(dual_feedback, invalid_count):
+    capture, frame = dual_feedback
+    for _ in range(2):
+        assert not frame()
+    for _ in range(invalid_count):
+        assert not frame(invalid=(9, 12), jump=1000)
+    assert capture.pair == (9, 12)
+    assert len(capture.samples) == 1
+    for _ in range(6 - invalid_count):
+        assert not frame(invalid=(0,))
+    assert not frame(0)
+    [(pair, samples)] = frame(0)
+    events = dual.dual_events(pair, samples, capture.endpoints, 0)
+    assert [(event['y'], event['c'][20]) for event in events] == [(1, 1), (0, 9)]
+    assert capture.pair is None
+
+
+def test_dual_invalid_frame_restarts_release_confirmation(dual_feedback):
+    capture, frame = dual_feedback
+    for _ in range(8):
+        frame()
+    assert not frame(0) and capture.release is not None
+    assert not frame(0, invalid=(12,)) and capture.release is None
+    assert not frame(0) and capture.release is not None
+    [(_, samples)] = frame(0)
+    assert samples[-1] == ((1011,) * 21, None)
+
+
+def test_dual_missing_frame_restarts_release_confirmation(dual_feedback):
+    capture, frame = dual_feedback
+    frame()
+    frame()
+    assert not frame(0) and capture.release is not None
+    assert not frame(0, synchronized=False)
+    assert not frame(0)
+    [(_, samples)] = frame(0)
+    assert samples[-1] == ((1005,) * 21, None)
+
+
+def test_dual_long_feedback_gap_still_discards_unfinished_trajectory(dual_feedback):
+    capture, frame = dual_feedback
+    frame()
+    frame()
+    assert capture.samples
+    assert not frame(0, step=6)
+    assert not frame(0)
+    assert capture.pair is None and not capture.samples
 
 
 def test_joint_coverage_needs_separated_angles_and_uses_only_feasible_link_contacts():

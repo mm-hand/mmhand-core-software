@@ -16,6 +16,7 @@ from desktop.paths import DEFAULT_URDF_PATH
 
 BASELINE_MS = 2000
 HOST_MATCH_S = 0.25
+PRESSURE_MARGIN = 3
 CONTACT_STEP_M = .001
 JOINT_STEP_DEG = 3.0
 COVERAGE_STEP_DEG = 5.0
@@ -100,9 +101,9 @@ class DualContactCapture:
             encoder = min(reversed(self.encoders), key=lambda frame: abs(
                 contact._elapsed_ms(frame.p4_time_ms, timestamp)), default=None)
             if encoder and abs(contact._elapsed_ms(encoder.p4_time_ms, timestamp)) <= contact.CONTACT_MATCH_MS:
-                samples = self._observe_frame(summary, full.values[axes:], encoder.values)
-                if samples:
-                    completed.append(samples)
+                slide = self._observe_frame(summary, full.values[axes:], encoder.values)
+                if slide is not None:
+                    completed.append(slide)
         # Retain enough history for either stream to arrive first and for the encoder search.
         oldest = min(now, self.pressure[0].received_at if self.pressure else now) - 2 * HOST_MATCH_S
         for history in (self.encoders, self.summaries):
@@ -126,6 +127,10 @@ class DualContactCapture:
         self.latest = summary
         self.touching = None
         valid = np.array([bool(summary.valid_mask & (1 << i)) for i in range(15)])
+        if self.pair is not None and not all(valid[i] for i in self.pair):
+            self.pending = self.release = None
+            return None
+
         forces = np.linalg.norm(np.asarray(summary.values).reshape(15, 3), axis=1)
         if self.baseline is None:
             self._observe_baseline(summary.p4_time_ms, valid, forces, pressure)
@@ -142,18 +147,15 @@ class DualContactCapture:
             self.pending = None
 
         if self.pair is not None and pair != self.pair:
-            if not all(valid[i] for i in self.pair):
-                self._reset_slide()
-            elif all(scores[i] <= thresholds[i] and forces[i] <= contact.CONTACT_FORCE_OFF
-                     for i in self.pair):
+            if all(scores[i] <= thresholds[i] and forces[i] <= contact.CONTACT_FORCE_OFF
+                   for i in self.pair):
                 if self.release is None:
                     self.release = raw
                     return None
                 finished = (self.pair, [*self.samples, (self.release, None)])
                 self._reset_slide()
                 return finished
-            else:
-                self.release = None
+            self.release = None
         if pair is None:
             return None
 
@@ -205,7 +207,7 @@ class DualContactCapture:
             median = np.median(good, axis=0)
             floor = median + 3 * np.maximum(1, 1.4826 * np.median(abs(good - median), axis=0))
             offsets.extend(floor)
-            thresholds.append(np.quantile(np.maximum(0, good - floor).sum(axis=1), .99) + 5)
+            thresholds.append(np.quantile(np.maximum(0, good - floor).sum(axis=1), .99) + PRESSURE_MARGIN)
         self.baseline = np.asarray(offsets), np.asarray(thresholds)
         self.idle.clear()
 

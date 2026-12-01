@@ -5,10 +5,6 @@
 """
 from __future__ import annotations
 
-from dataclasses import asdict
-import json
-import os
-from tempfile import NamedTemporaryFile
 import time
 
 from nicegui import background_tasks, run, ui
@@ -90,7 +86,6 @@ def build(hand, _act):
     pending = []
     solution = manual = stream = pressure_stream = latest_force = zero_id = None
     stale = processing = solving = recording = False
-    trace = None
     using_dual = False
     capture = ContactCapture()
     patches, arrows, dots = {}, {}, {}
@@ -241,46 +236,17 @@ def build(hand, _act):
     def busy():
         return recording or processing or solving or zero_id is not None
 
-    def trace_event(event, **data):
-        nonlocal trace
-        if trace is None:
-            return
-        try:
-            trace.write(json.dumps(dict(event=event, **data), separators=(',', ':')) + '\n')
-            trace.flush()
-        except OSError as exc:
-            log_session('CONTACT', f'Capture trace write failed: {exc}')
-            failed_trace, trace = trace, None
-            try:
-                failed_trace.close()
-            except OSError:
-                pass
-
     def start_recording():
-        nonlocal recording, trace
+        nonlocal recording
         if busy() or not start.enabled:
             return
         recording = True
         reset_capture()
-        trace_dir = os.environ.get('MMHAND_CONTACT_TRACE_DIR')
-        if trace_dir:
-            try:
-                trace = NamedTemporaryFile(mode='w', encoding='utf-8', dir=trace_dir,
-                                           prefix='contact-', suffix='.jsonl', delete=False)
-            except OSError as exc:
-                log_session('CONTACT', f'Could not open capture trace: {exc}')
-            else:
-                log_session('CONTACT', f'Capture trace: {trace.name}')
-                trace_event('start', now=time.time(), dual=using_dual, trajectories=len(session))
         status.set_text('Recording contact trajectories…')
         refresh(hand.application_snapshot(include_curves=False))
 
     def end_recording():
-        nonlocal recording, trace
-        trace_event('stop', now=time.time(), trajectories=len(session))
-        if trace is not None:
-            trace.close()
-            trace = None
+        nonlocal recording
         recording = False
         reset_capture()
         status.set_text('Recording stopped. Completed trajectories are ready to solve.' if session
@@ -426,8 +392,6 @@ def build(hand, _act):
             allowed = False
             status.set_text('Manual Min/Max changed. Delete the old trajectories and capture again.')
         now = time.time()
-        previous_capture = capture
-        slides = ()
         previous_stream, previous_pressure = stream, pressure_stream
         stream, frames = hand.read_contact_feedback(stream) if online else (None, ())
         pressure_stream, pressures = (hand.read_contact_feedback(pressure_stream, tactile=True)
@@ -447,8 +411,7 @@ def build(hand, _act):
         if allowed and using_dual:
             if capture.endpoints != endpoints:
                 capture = DualContactCapture(endpoints)
-            slides = capture.observe(frames, pressures, now)
-            for pair, samples in slides:
+            for pair, samples in capture.observe(frames, pressures, now):
                 rows = dual_events(pair, samples, endpoints, len(session))
                 manual, stale = endpoints, True
                 session.append(rows)
@@ -463,18 +426,6 @@ def build(hand, _act):
                     background_tasks.create(finish_slides())
         elif capture.latest is not None and not solving:
             capture = DualContactCapture() if using_dual else ContactCapture()
-
-        if trace is not None:
-            trace_event(
-                'feedback', now=now, allowed=allowed, checks=dict(checks), s3=s3,
-                reset=capture is not previous_capture, endpoints=endpoints,
-                p4=[asdict(frame) for frame in frames if frame.kind in ('encoder_raw', 'tactile_summary')],
-                s3_pressure=[asdict(frame) for frame in pressures],
-                completed=[(pair, len(samples)) for pair, samples in slides],
-                baseline_ready=using_dual and capture.baseline is not None,
-                touching=capture.touching if using_dual else capture.fingertip,
-                pending_samples=len(capture.samples) if using_dual else len(capture._samples),
-            )
 
         locked = busy()
         zero.set_enabled(online and idle and not locked)

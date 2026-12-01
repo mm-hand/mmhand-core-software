@@ -1141,7 +1141,8 @@ def test_contact_page_captures_dual_pad_slides_and_solves_with_holdout(page, mon
     index = 0
     monkeypatch.setattr(contact_view, 'time', Mock(time=lambda: now + .03 * (index - 1)))
 
-    def frame(a=None, b=None, *, low_force=False, missing_summary=False, pinky_mcp_offset=0):
+    def frame(a=None, b=None, *, low_force=False, missing_summary=False, pinky_mcp_offset=0,
+              valid_mask=0x7fff):
         nonlocal index
         stamp, arrival = 30 * index, now + .03 * index
         batch = (230 + index) % 256
@@ -1154,8 +1155,8 @@ def test_contact_page_captures_dual_pad_slides_and_solves_with_holdout(page, mon
         raw[1] += pinky_mcp_offset
         p4.record('encoder_raw', stamp, raw, (1 << 21) - 1, arrival)
         if not missing_summary:
-            p4.record('tactile_summary', stamp, axes, 0x7fff, arrival, batch=batch)
-        pressure.record('tactile_pressure', None, axes + taxels, 0x7fff, arrival, batch=batch)
+            p4.record('tactile_summary', stamp, axes, valid_mask, arrival, batch=batch)
+        pressure.record('tactile_pressure', None, axes + taxels, valid_mask, arrival, batch=batch)
         index += 1
 
     def blue_patches():
@@ -1193,6 +1194,8 @@ def test_contact_page_captures_dual_pad_slides_and_solves_with_holdout(page, mon
     assert 'Dual tactile · Pinky distal / Middle proximal' in label_texts(client)
     assert pinky_mcp.color != '#b91c1c'
     assert sum('slide again.' in text for text in label_texts(client)) == 1
+    for _ in range(2):
+        frame(valid_mask=0x7fff ^ (1 << 8))
     frame(4, 20, missing_summary=True)
     frame(4, low_force=True)
     frame(4, low_force=True)
