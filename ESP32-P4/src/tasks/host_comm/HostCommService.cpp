@@ -318,19 +318,8 @@ bool stepHostCommService(SystemRuntimeContext* sharedData,
         }
 
         RemoteTactileData_t tactileData;
-        if (sharedData->tactileQueue.peek(&tactileData))
-        {
-            bool tactileSent = true;
-            if (tactileData.isValid) {
-                tactileSent = sendTactileSummaryPacket(tactileData);
-            }
-            if (tactileSent && tactileData.fullValid) {
-                tactileSent = sendTactileFullPackets(tactileData);
-            }
-            if (tactileSent) {
-                // 只有整个摘要/全量事件写完，才提交队首。
-                sharedData->tactileQueue.receive(&tactileData);
-            }
+        if (sharedData->tactileQueue.peek(&tactileData) && sendTactileSummaryPacket(tactileData)) {
+            sharedData->tactileQueue.receive(&tactileData);
         }
 
         // 原生ABS位置快照。

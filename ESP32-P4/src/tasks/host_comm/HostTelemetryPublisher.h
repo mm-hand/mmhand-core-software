@@ -38,7 +38,6 @@ bool sendServoTelemetryPacket(const ServoTelemetryData_t& telemetry);
 bool sendAdaptiveKpPacket(SystemRuntimeContext* sharedData);
 bool sendTactileZeroResult(const TactileZeroResult& result);
 bool sendTactileSummaryPacket(const RemoteTactileData_t& tactile);
-bool sendTactileFullPackets(const RemoteTactileData_t& tactile);
 /** 实际 ABS 设零的最终结果；原帧长度保留。 */
 bool sendServoRebaseZeroResultPacket(uint32_t resultToken,
                                      uint32_t successMask,

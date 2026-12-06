@@ -19,8 +19,6 @@ bool communicationLengthValid(size_t actual, size_t expected);
 bool communicationReassemblyComplete(bool active,
                                      uint32_t actualFrameMask,
                                      uint32_t expectedFrameMask);
-bool communicationFrameCountComplete(uint32_t actualFrameCount,
-                                     uint32_t expectedFrameCount);
 bool communicationIndexValid(uint32_t index, uint32_t itemCount);
 bool communicationCrcValid(bool metadataValid,
                            uint16_t actualCrc,

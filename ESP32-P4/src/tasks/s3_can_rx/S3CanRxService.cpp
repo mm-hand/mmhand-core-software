@@ -40,13 +40,6 @@ static_assert(
 static_assert(
     CAN_TAC_SUMMARY_PACKET_BYTES == (CAN_TAC_SUMMARY_FRAME_COUNT * CAN_TAC_SUMMARY_PAYLOAD_PER_FRAME),
     "Tactile summary payload, valid mask and CRC must fill seven frames exactly.");
-static_assert(
-    CAN_TAC_FULL_DLC == (1 + CAN_TAC_FULL_PAYLOAD_PER_FRAME),
-    "Tactile full DLC must be seq(1) + payload bytes.");
-static_assert(
-    TACTILE_FULL_BYTES <= (CAN_TAC_FULL_FRAME_COUNT * CAN_TAC_FULL_PAYLOAD_PER_FRAME),
-    "Tactile full payload budget too small.");
-static_assert(CAN_ID_TAC_FULL_DUMP_LAST <= 0x7FF, "Tactile full CAN IDs must fit standard CAN.");
 
 constexpr uint32_t kTactileZeroTimeoutMs = 500;
 constexpr uint32_t CAN_RAW_TIMEOUT_MS = 500;
@@ -76,15 +69,6 @@ typedef struct {
     uint8_t packet[CAN_TAC_SUMMARY_PACKET_BYTES];///< 45字节摘要+2字节有效位图+CRC16。
     uint32_t firstFrameTimeMs;                   ///< 首帧时间。
 } TactileReassemblyState;
-
-typedef struct {
-    uint8_t active;                                  ///< 是否正在重组全量触觉。
-    uint8_t seq;                                     ///< S3 全量批次序号。
-    uint16_t receivedFrames;                         ///< 已收到的不重复帧数。
-    uint8_t frameMask[CAN_TAC_FULL_FRAME_MASK_BYTES];///< 每帧一位的去重表。
-    uint8_t bytes[TACTILE_FULL_BYTES];               ///< 完整全量触觉字节。
-    uint32_t firstFrameTimeMs;                       ///< 首帧时间。
-} TactileFullReassemblyState;
 
 /** 清空错误详情分帧状态，防止超时批次污染下一批。 */
 static inline void resetErrorDetailReassembly(ErrorDetailReassemblyState* state) {
@@ -119,29 +103,6 @@ static inline void resetTactileReassembly(TactileReassemblyState* state) {
     state->frameMask = 0;
     state->firstFrameTimeMs = 0;
     memset(state->packet, 0, sizeof(state->packet));
-}
-
-/** 清空触觉全量分帧状态和逐帧去重位图。 */
-static inline void resetTactileFullReassembly(TactileFullReassemblyState* state) {
-    if (!state) {
-        return;
-    }
-    state->active = 0;
-    state->seq = 0;
-    state->receivedFrames = 0;
-    state->firstFrameTimeMs = 0;
-    memset(state->frameMask, 0, sizeof(state->frameMask));
-    memset(state->bytes, 0, sizeof(state->bytes));
-}
-
-/** 检查全量触觉 frameIdx 是否已经写入，避免重复帧重复计数。 */
-static inline bool tactileFullFrameSeen(const TactileFullReassemblyState* state, uint16_t frameIdx) {
-    return (state->frameMask[frameIdx >> 3] & (uint8_t)(1U << (frameIdx & 0x07))) != 0;
-}
-
-/** 标记全量触觉 frameIdx 已写入。 */
-static inline void markTactileFullFrameSeen(TactileFullReassemblyState* state, uint16_t frameIdx) {
-    state->frameMask[frameIdx >> 3] |= (uint8_t)(1U << (frameIdx & 0x07));
 }
 
 /** 触觉队列满时丢弃最旧帧，始终保留最新完整快照。 */
@@ -181,12 +142,6 @@ struct SensorIngressRuntimeContext {
     EncoderReassemblyState encoderState;
     ErrorDetailReassemblyState errorState;
     TactileReassemblyState tactileState;
-    TactileFullReassemblyState tactileFullState;
-    RemoteTactileData_t latestTactileData;
-    uint8_t pendingFullBytes[TACTILE_FULL_BYTES];
-    bool pendingFullValid;
-    uint8_t pendingFullSeq;
-    uint32_t pendingFullTimestamp;
     uint32_t zeroToken;
     uint32_t zeroStartedMs;
     uint32_t lastCompleteErrorBatchTime;
@@ -301,7 +256,6 @@ bool initS3CanRxService(SystemRuntimeContext* sharedData, uint32_t nowMs)
     resetEncoderReassembly(&g_sensorIngressRuntime.encoderState);
     resetErrorDetailReassembly(&g_sensorIngressRuntime.errorState);
     resetTactileReassembly(&g_sensorIngressRuntime.tactileState);
-    resetTactileFullReassembly(&g_sensorIngressRuntime.tactileFullState);
     g_sensorIngressRuntime.lastCompleteErrorBatchTime = nowMs;
     g_sensorIngressRuntime.lastCanDiagPrintMs = nowMs;
     g_sensorIngressRuntime.lastRawFrameMs = nowMs;
@@ -322,12 +276,6 @@ bool stepS3CanRxService(SystemRuntimeContext* sharedData, uint32_t nowMs)
     auto& encoderState = runtime.encoderState;
     auto& errorState = runtime.errorState;
     auto& tactileState = runtime.tactileState;
-    auto& tactileFullState = runtime.tactileFullState;
-    auto& latestTactileData = runtime.latestTactileData;
-    auto& pendingFullBytes = runtime.pendingFullBytes;
-    auto& pendingFullValid = runtime.pendingFullValid;
-    auto& pendingFullSeq = runtime.pendingFullSeq;
-    auto& pendingFullTimestamp = runtime.pendingFullTimestamp;
     auto& lastCompleteErrorBatchTime = runtime.lastCompleteErrorBatchTime;
     auto& lastCanDiagPrintMs = runtime.lastCanDiagPrintMs;
     auto& encFrameCount = runtime.encFrameCount;
@@ -609,37 +557,16 @@ bool stepS3CanRxService(SystemRuntimeContext* sharedData, uint32_t nowMs)
                         continue;
                     }
 
-                    static RemoteTactileData_t tactileData;
-                    memcpy(latestTactileData.values, tactileState.packet, sizeof(latestTactileData.values));
-                    // 摘要值为零不能代表模块掉线，在线判断只使用S3 SPI读取有效位图。
-                    latestTactileData.moduleValidMask =
+                    RemoteTactileData_t summary{};
+                    memcpy(summary.values, tactileState.packet, sizeof(summary.values));
+                    // 摘要值为零不代表掉线；在线判断使用 S3 的 SPI 读取有效位图。
+                    summary.moduleValidMask =
                         ((uint16_t)tactileState.packet[TACTILE_SUMMARY_BYTES] << 8) |
                         tactileState.packet[TACTILE_SUMMARY_BYTES + 1];
-                    latestTactileData.seq = tactileState.seq;
-                    latestTactileData.timestamp = nowMs;
-                    latestTactileData.isValid = true;
-                    latestTactileData.fullValid = false;
-
-                    tactileData = latestTactileData;
-                    tactileData.fullValid = false;
-                    queueLatestTactile(sharedData->tactileQueue, &tactileData);
+                    summary.seq = tactileState.seq;
+                    summary.timestamp = nowMs;
+                    queueLatestTactile(sharedData->tactileQueue, &summary);
                     tactileSnapshotCount++;
-
-                    if (pendingFullValid && pendingFullSeq == latestTactileData.seq) {
-                        memcpy(latestTactileData.fullValues,
-                               pendingFullBytes,
-                               sizeof(latestTactileData.fullValues));
-                        latestTactileData.fullSeq = pendingFullSeq;
-                        latestTactileData.fullTimestamp = pendingFullTimestamp;
-                        latestTactileData.fullValid = true;
-                        latestTactileData.timestamp = nowMs;
-                        // 全量帧作为独立事件入队；isValid=false 明确禁止上行层
-                        // 再次发送同一 seq 的摘要。
-                        tactileData = latestTactileData;
-                        tactileData.isValid = false;
-                        queueLatestTactile(sharedData->tactileQueue, &tactileData);
-                        pendingFullValid = false;
-                    }
                     resetTactileReassembly(&tactileState);
                 }
             } else if (rxMsg.identifier == CAN_ID_TAC_ZERO_RESULT && rxMsg.dataLength == 8) {
@@ -674,80 +601,6 @@ bool stepS3CanRxService(SystemRuntimeContext* sharedData, uint32_t nowMs)
                                     maxZ,
                                     absSum,
                                     nonZero);
-            } else if (rxMsg.identifier >= CAN_ID_TAC_FULL_DUMP_BASE &&
-                       rxMsg.identifier <= CAN_ID_TAC_FULL_DUMP_LAST) {
-                if (!p4::safety::communicationLengthValid(
-                        rxMsg.dataLength, CAN_TAC_FULL_DLC)) {
-                    continue;
-                }
-
-                const uint8_t seq = rxMsg.data[0];
-                const uint16_t frameIdx = (uint16_t)(rxMsg.identifier - CAN_ID_TAC_FULL_DUMP_BASE);
-                if (!p4::safety::communicationIndexValid(
-                        frameIdx, CAN_TAC_FULL_FRAME_COUNT)) {
-                    continue;
-                }
-
-                if (tactileFullState.active) {
-                    const bool seqChanged = (seq != tactileFullState.seq);
-                    const bool timedOut =
-                        p4::safety::communicationAssemblyExpired(
-                            nowMs,
-                            tactileFullState.firstFrameTimeMs,
-                            CAN_TAC_FULL_REASSEMBLY_TIMEOUT_MS);
-                    if (seqChanged || timedOut) {
-                        resetTactileFullReassembly(&tactileFullState);
-                    }
-                }
-
-                if (!tactileFullState.active) {
-                    tactileFullState.active = 1;
-                    tactileFullState.seq = seq;
-                    tactileFullState.receivedFrames = 0;
-                    tactileFullState.firstFrameTimeMs = nowMs;
-                    memset(tactileFullState.frameMask, 0, sizeof(tactileFullState.frameMask));
-                    memset(tactileFullState.bytes, 0, sizeof(tactileFullState.bytes));
-                }
-
-                const int baseIdx = (int)frameIdx * CAN_TAC_FULL_PAYLOAD_PER_FRAME;
-                for (int i = 0; i < CAN_TAC_FULL_PAYLOAD_PER_FRAME; i++) {
-                    const int tactileIdx = baseIdx + i;
-                    if (tactileIdx < TACTILE_FULL_BYTES) {
-                        tactileFullState.bytes[tactileIdx] = rxMsg.data[1 + i];
-                    }
-                }
-
-                if (!tactileFullFrameSeen(&tactileFullState, frameIdx)) {
-                    markTactileFullFrameSeen(&tactileFullState, frameIdx);
-                    tactileFullState.receivedFrames++;
-                }
-
-                if (p4::safety::communicationFrameCountComplete(
-                        tactileFullState.receivedFrames,
-                        CAN_TAC_FULL_FRAME_COUNT)) {
-                    if (latestTactileData.isValid &&
-                        latestTactileData.seq == tactileFullState.seq) {
-                        static RemoteTactileData_t fullEvent;
-                        memcpy(latestTactileData.fullValues,
-                               tactileFullState.bytes,
-                               sizeof(latestTactileData.fullValues));
-                        latestTactileData.fullSeq = tactileFullState.seq;
-                        latestTactileData.fullTimestamp = nowMs;
-                        latestTactileData.timestamp = nowMs;
-                        latestTactileData.fullValid = true;
-                        fullEvent = latestTactileData;
-                        fullEvent.isValid = false;
-                        queueLatestTactile(sharedData->tactileQueue, &fullEvent);
-                    } else {
-                        memcpy(pendingFullBytes,
-                               tactileFullState.bytes,
-                               sizeof(pendingFullBytes));
-                        pendingFullSeq = tactileFullState.seq;
-                        pendingFullTimestamp = nowMs;
-                        pendingFullValid = true;
-                    }
-                    resetTactileFullReassembly(&tactileFullState);
-                }
             } else {
                 otherFrameCount++;
             }
@@ -825,13 +678,6 @@ bool stepS3CanRxService(SystemRuntimeContext* sharedData, uint32_t nowMs)
             resetTactileReassembly(&tactileState);
         }
 
-        if (tactileFullState.active &&
-            p4::safety::communicationAssemblyExpired(
-                nowMs, tactileFullState.firstFrameTimeMs,
-                CAN_TAC_FULL_REASSEMBLY_TIMEOUT_MS)) {
-            resetTactileFullReassembly(&tactileFullState);
-        }
-
         if (p4::safety::communicationAssemblyExpired(
                 nowMs, lastCompleteErrorBatchTime,
                 CAN_ERROR_TABLE_CLEAR_TIMEOUT_MS) &&
@@ -891,7 +737,6 @@ bool stepS3CanRxService(SystemRuntimeContext* sharedData, uint32_t nowMs)
                 resetEncoderReassembly(&encoderState);
                 resetErrorDetailReassembly(&errorState);
                 resetTactileReassembly(&tactileState);
-                resetTactileFullReassembly(&tactileFullState);
             }
         }
 

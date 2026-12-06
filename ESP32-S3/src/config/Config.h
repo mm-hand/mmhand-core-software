@@ -140,10 +140,6 @@ static_assert(kFingerChannelMap[0] == 4 && kFingerChannelMap[4] == 0 &&
 #define ENABLE_TACTILE_CAN_RELAY 1
 #endif
 
-#ifndef ENABLE_TACTILE_CAN_FULL_DUMP
-#define ENABLE_TACTILE_CAN_FULL_DUMP 0
-#endif
-
 // FreeRTOS任务调度配置；SystemTasks创建任务时统一引用，避免配置与执行不一致。
 #define TASK_ENC_PRIO   10
 #define TASK_ENC_CORE   1

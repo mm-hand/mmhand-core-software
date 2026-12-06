@@ -18,6 +18,7 @@ from desktop.core.comm_layer import (
 )
 from desktop.core.data_models import (
     HandModel,
+    TACTILE_DATA_LEVEL_FULL,
     TACTILE_DATA_LEVEL_SUMMARY,
     TACTILE_SOURCE_P4_CAN_RELAY,
     TACTILE_SOURCE_S3_SERIAL,
@@ -30,7 +31,9 @@ from desktop.core.protocol import (
     PROTO_ACK_STATUS_QUEUED,
     build_tactile_force_zero,
     parse_tactile_zero_result,
+    TACTILE_FULL_BYTES,
     TACTILE_SUMMARY_BYTES,
+    crc16_ccitt,
     parse_tactile_packet,
 )
 
@@ -41,6 +44,14 @@ def _summary_payload(mask: int) -> bytes:
     values[1] = 2
     values[2] = 3
     return bytes([7]) + bytes(values) + struct.pack(">H", mask & 0x7FFF)
+
+
+def _full_packets(packet_type, *, summary_seq=7, bad_crc=False):
+    raw = b'\0\0\x09' * (TACTILE_FULL_BYTES // 3)
+    crc = crc16_ccitt(raw) ^ int(bad_crc)
+    chunks = [raw[i:i + 240] for i in range(0, len(raw), 240)]
+    return [(packet_type, b'T2' + bytes([7, summary_seq, i, len(chunks), len(chunk)])
+             + struct.pack('<H', crc) + chunk) for i, chunk in enumerate(chunks)]
 
 
 def _diag_payload() -> bytes:
@@ -116,6 +127,45 @@ def test_p4_relay_summary_sets_source_timestamp_and_exact_module_mask():
     assert model.tactile_module_valid_mask == 0x0005
     assert model.tactile_module_online[:3] == [True, False, True]
     assert model.tactile_last_rx_ts > 0.0
+
+
+def test_p4_ignores_retired_full_frames_but_records_raw_payload():
+    comm = LowerComputerComm('')
+    comm.recording_packet_sink = Mock()
+    stamp = struct.pack('>I', 1234)
+    packets = [(PACKET_TYPE_TACTILE, _summary_payload(1) + stamp)]
+    packets.extend((kind, payload + stamp) for kind, payload in _full_packets(0x0F))
+    model = comm._process_packets(packets)
+    assert model.tactile_data_level == TACTILE_DATA_LEVEL_SUMMARY
+    assert model.tactile_full_seq is None
+    comm.recording_packet_sink.assert_called_once_with('p4', packets)
+
+
+@pytest.mark.parametrize('packet_type', [0x0E, 0x0F])
+def test_s3_usb_full_frames_keep_sequence_and_pressure(packet_type):
+    comm = TactileSerialComm('')
+    cursor = comm.feedback_history.mark()
+    model = comm._process_tactile_packets(
+        [(PACKET_TYPE_TACTILE, _summary_payload(1)), *_full_packets(packet_type)])
+    assert model.tactile_source == TACTILE_SOURCE_S3_SERIAL
+    assert model.tactile_data_level == TACTILE_DATA_LEVEL_FULL
+    assert model.tactile_full_summary_seq == 7
+    pressure, = comm.feedback_history.read(cursor)
+    assert (pressure.kind, pressure.batch, pressure.values[45]) == ('tactile_pressure', 7, 9)
+
+
+@pytest.mark.parametrize('summary_seq,bad_crc', [(7, True), (8, False)])
+def test_s3_usb_rejects_bad_crc_or_wrong_summary_batch(summary_seq, bad_crc):
+    comm = TactileSerialComm('')
+    cursor = comm.feedback_history.mark()
+    model = comm._process_tactile_packets(
+        [(PACKET_TYPE_TACTILE, _summary_payload(1)),
+         *_full_packets(0x0E, summary_seq=summary_seq, bad_crc=bad_crc)])
+    assert model.tactile_data_level == TACTILE_DATA_LEVEL_SUMMARY
+    next_summary = comm._process_tactile_packets([(PACKET_TYPE_TACTILE, _summary_payload(1))])
+    assert next_summary.tactile_full_crc_errors == int(bad_crc)
+    assert next_summary.tactile_full_seq_mismatches == int(not bad_crc)
+    assert not comm.feedback_history.read(cursor)
 
 
 def test_contact_history_records_unfiltered_resultants_and_current_validity():

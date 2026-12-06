@@ -1,6 +1,7 @@
 {
   "schema_version": 1,
   "protocol_version": 11,
+  "retired_packet_values": [15],
   "retired_command_values": [
     202,
     217,
@@ -101,12 +102,6 @@
       "value": 14,
       "timestamp": true,
       "description": "Auto/LUT 快照"
-    },
-    {
-      "name": "PACKET_TYPE_TACTILE_FULL",
-      "value": 15,
-      "timestamp": true,
-      "description": "全量触觉阵列"
     },
     {
       "name": "PACKET_TYPE_TASK_DIAG",

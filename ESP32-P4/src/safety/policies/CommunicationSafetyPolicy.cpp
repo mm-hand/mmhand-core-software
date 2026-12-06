@@ -25,12 +25,6 @@ bool communicationReassemblyComplete(bool active,
     return active && actualFrameMask == expectedFrameMask;
 }
 
-bool communicationFrameCountComplete(uint32_t actualFrameCount,
-                                     uint32_t expectedFrameCount)
-{
-    return expectedFrameCount > 0 && actualFrameCount >= expectedFrameCount;
-}
-
 bool communicationIndexValid(uint32_t index, uint32_t itemCount)
 {
     return itemCount > 0 && index < itemCount;

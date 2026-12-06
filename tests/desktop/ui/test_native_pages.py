@@ -846,15 +846,21 @@ def test_motor_page_points_at_a_suspect_manual_endpoint(page):
     assert not [hint for hint in hints() if hint.startswith('Manual endpoints look wrong')]
 
 
-def test_motor_calibrate_selected_passes_page_origin_and_disables_while_controlling(page):
+@pytest.mark.parametrize('label', ['Calibrate Selected', 'Calibrate All'])
+def test_motor_calibrate_passes_page_origin_and_disables_while_controlling(page, label):
     hand, client = page
     hand.request_calibration = Mock()
     act = Mock(side_effect=lambda callback: callback())
     refresh = motor_calibration.build(hand, act, Mock())
     snapshot = idle_snapshot(hand)
     refresh(snapshot)
-    calibrate = button(client, 'Calibrate Selected')
+    calibrate = button(client, label)
     assert calibrate.enabled
+    if label == 'Calibrate All':
+        hand.select_joints = Mock(return_value=Mock(accepted=False))
+        click(calibrate)
+        hand.request_calibration.assert_not_called()
+        hand.select_joints.return_value.accepted = True
     click(calibrate)
     hand.request_calibration.assert_called_once_with(origin='Motor Calibration')
     snapshot['control_mode'] = 'DIRECT'

@@ -13,7 +13,6 @@
 #include "../../system/rtos/SharedSafetyState.h"
 #include "../../system/calibration/CalibrationMath.h"
 #include "../../system/calibration/CalibrationRuntimeStore.h"
-#include "../../config/protocol/Crc16Ccitt.h"
 #include "../../system/calibration/ManualEncoderReferenceStore.h"
 #include "../../config/protocol/HostProtocol.h"
 #include "../../generated/UrdfJointLimits.generated.h"
@@ -37,13 +36,9 @@ namespace p4::host {
 static_assert(kP4TimestampBytes == sizeof(uint32_t),
               "P4 trailing timestamp must match uint32 serializer");
 
-// 职责：解析下行命令并更新共享命令状态；发送传感器/舵机/故障遥测；
-// 维护协议 ACK、周期心跳和长触觉包的发送节奏。
 static const uint16_t kEncoderDisconnectRaw = 0xFFFF; ///< CAN 磁编断开原始哨兵。
 static const uint16_t kEncoderOpenRaw = 0x7FFE;       ///< S3 自检：开路。
 static const uint16_t kEncoderShortRaw = 0x7FFD;      ///< S3 自检：短路。
-static const uint8_t kTactileFullPacketMagic0 = 0x54; ///< 全量触觉分包魔数 'T'。
-static const uint8_t kTactileFullPacketMagic1 = 0x32; ///< 全量触觉分包版本 '2'。
 
 /** 校验快照 LUT 行数、采样数和 Mxx 归属是否与当前 HardwareMap 一致。 */
 bool calibrationTendonLutMatchesJoint(
@@ -745,12 +740,9 @@ bool sendTactileZeroResult(const TactileZeroResult& result)
     return FW_SERIAL_WRITE(buffer, idx) == idx;
 }
 
-/** 发送一帧触觉摘要；全量事件不得再次经过本函数。 */
+/** 发送一帧触觉摘要。 */
 bool sendTactileSummaryPacket(const RemoteTactileData_t& tactile)
 {
-    if (!tactile.isValid) {
-        return false;
-    }
     uint8_t buffer[128];
     size_t idx = 0;
     buffer[idx++] = PROTOCOL_HEADER;
@@ -766,53 +758,6 @@ bool sendTactileSummaryPacket(const RemoteTactileData_t& tactile)
     buffer[idx++] = PROTOCOL_TAIL;
     buffer[1] = static_cast<uint8_t>(idx - 2U);
     return FW_SERIAL_WRITE(buffer, idx) == idx;
-}
-
-/** 把一帧全量触觉拆成串口小包；任一分片失败则保留队首并从分片 0 重试。 */
-bool sendTactileFullPackets(const RemoteTactileData_t& tactile)
-{
-    if (!tactile.fullValid) {
-        return false;
-    }
-    static const size_t kTactileFullSerialChunkBytes = 239;
-    const uint8_t fragCount = static_cast<uint8_t>(
-        (TACTILE_FULL_BYTES + kTactileFullSerialChunkBytes - 1U) /
-        kTactileFullSerialChunkBytes);
-    const uint16_t fullCrc = p4::integrity::crc16CcittFalse(
-        tactile.fullValues,
-        TACTILE_FULL_BYTES);
-    for (uint8_t fragIdx = 0; fragIdx < fragCount; ++fragIdx) {
-        const size_t offset = static_cast<size_t>(fragIdx) *
-                              kTactileFullSerialChunkBytes;
-        const size_t remaining = TACTILE_FULL_BYTES - offset;
-        const uint8_t chunkLen = static_cast<uint8_t>(
-            remaining > kTactileFullSerialChunkBytes
-                ? kTactileFullSerialChunkBytes
-                : remaining);
-        uint8_t buffer[256];
-        size_t idx = 0;
-        buffer[idx++] = PROTOCOL_HEADER;
-        buffer[idx++] = 0;
-        buffer[idx++] = PACKET_TYPE_TACTILE_FULL;
-        buffer[idx++] = kTactileFullPacketMagic0;
-        buffer[idx++] = kTactileFullPacketMagic1;
-        buffer[idx++] = tactile.fullSeq;
-        buffer[idx++] = tactile.seq;
-        buffer[idx++] = fragIdx;
-        buffer[idx++] = fragCount;
-        buffer[idx++] = chunkLen;
-        buffer[idx++] = static_cast<uint8_t>(fullCrc & 0xFFU);
-        buffer[idx++] = static_cast<uint8_t>((fullCrc >> 8) & 0xFFU);
-        memcpy(buffer + idx, tactile.fullValues + offset, chunkLen);
-        idx += chunkLen;
-        appendU32BigEndian(buffer, &idx, tactile.fullTimestamp);
-        buffer[idx++] = PROTOCOL_TAIL;
-        buffer[1] = static_cast<uint8_t>(idx - 2U);
-        if (FW_SERIAL_WRITE(buffer, idx) != idx) {
-            return false;
-        }
-    }
-    return true;
 }
 
 bool sendDirectTargetResultPacket(uint32_t token,

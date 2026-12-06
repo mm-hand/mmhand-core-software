@@ -9,8 +9,6 @@
 """
 from __future__ import annotations
 
-import inspect
-
 from nicegui import ui
 
 FINGERS = [('Thumb', range(16, 21)), ('Index', range(12, 16)), ('Middle', range(8, 12)), ('Ring', range(4, 8)), ('Pinky', range(0, 4))]
@@ -112,17 +110,6 @@ def auto_span(row):
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             return int(value)
     return None
-
-def request_calibration(hand, origin):
-    """Call the calibration entry point with the page origin when the backend accepts it."""
-    entry = hand.request_calibration
-    try:
-        parameters = inspect.signature(entry).parameters
-    except (TypeError, ValueError):
-        parameters = {}
-    accepts_origin = 'origin' in parameters or any(
-        parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values())
-    return entry(origin=origin) if accepts_origin else entry()
 
 def quality():
     container, previous = ui.row().classes('gap-1 items-center'), [None]

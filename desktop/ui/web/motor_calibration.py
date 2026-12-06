@@ -9,7 +9,7 @@
 """
 from nicegui import ui
 from .common import (FINGERS, finger_cards, selection, label, show, quality, table, set_rows, joint_label, display_joints,
-                     maintenance_allowed, maintenance_button, auto_span, request_calibration, select_all_and_request, encoder_badge,
+                     maintenance_allowed, maintenance_button, auto_span, select_all_and_request, encoder_badge,
                      motor_badge)
 
 
@@ -28,13 +28,17 @@ def detail_text(row, limits='—'):
 
 def build(hand, act, load_calibration):
     refreshers = []
+
+    def request():
+        return hand.request_calibration(origin='Motor Calibration')
+
     with ui.row().classes('page-toolbar'):
         ui.button('Load Joint & Motor Calibration', on_click=load_calibration)
         calibrate = maintenance_button(ui.button(
-            'Calibrate Selected', on_click=lambda: act(lambda: request_calibration(hand, 'Motor Calibration'))))
+            'Calibrate Selected', on_click=lambda: act(request)))
         calibrate_all = maintenance_button(ui.button(
             'Calibrate All', on_click=lambda: act(lambda: select_all_and_request(
-                hand, 'selected_joints', lambda: request_calibration(hand, 'Motor Calibration')))))
+                hand, 'selected_joints', request))))
         selected = label()
     with finger_cards():
         for name, indices in FINGERS:

@@ -55,13 +55,6 @@ static_assert(
     CAN_TAC_SUMMARY_PACKET_BYTES <=
         (CAN_TAC_SUMMARY_FRAME_COUNT * CAN_TAC_SUMMARY_PAYLOAD_PER_FRAME),
     "Tactile summary payload plus CRC budget too small.");
-static_assert(
-    CAN_TAC_FULL_DLC == (1 + CAN_TAC_FULL_PAYLOAD_PER_FRAME),
-    "Tactile full DLC must be seq(1) + payload bytes.");
-static_assert(
-    TACTILE_FULL_BYTES <= (CAN_TAC_FULL_FRAME_COUNT * CAN_TAC_FULL_PAYLOAD_PER_FRAME),
-    "Tactile full payload budget too small.");
-static_assert(CAN_ID_TAC_FULL_DUMP_LAST <= 0x7FF, "Tactile full CAN IDs must fit standard CAN.");
 
 /** @brief 初始状态为未安装TWAI驱动。 */
 HalTWAI::HalTWAI() : _is_initialized(false) {}
@@ -212,59 +205,6 @@ uint8_t HalTWAI::sendTactileSummary(const TactileData &tacData, uint16_t moduleV
         sendFrame(CAN_ID_TAC_SUMMARY_BASE + frame, buffer, CAN_TAC_SUMMARY_DLC);
     }
     return thisSeq;
-}
-
-/**
- * @brief 将1530字节全量触觉流拆成7字节负载CAN帧。
- * @warning 一批约219帧，默认关闭；开启后会显著占用1Mbit/s总线。
- */
-void HalTWAI::sendTactileFullDump(const TactileData &tacData, uint8_t seq) {
-    uint8_t buffer[CAN_TAC_FULL_DLC] = {0};
-    uint16_t frameIdx = 0;
-    uint8_t slot = 0;
-
-    auto beginFrame = [&]() {
-        memset(buffer, 0, sizeof(buffer));
-        buffer[0] = seq;
-    };
-
-    auto flushFrame = [&]() {
-        sendFrame(CAN_ID_TAC_FULL_DUMP_BASE + frameIdx, buffer, CAN_TAC_FULL_DLC);
-        frameIdx++;
-        slot = 0;
-        // 每64帧主动让出1ms，降低长批次对其他任务的连续阻塞。
-        if ((frameIdx & 0x3F) == 0) {
-            delay(1);
-        }
-    };
-
-    auto pushByte = [&](uint8_t value) {
-        if (slot == 0) {
-            beginFrame();
-        }
-        buffer[1 + slot] = value;
-        slot++;
-        if (slot >= CAN_TAC_FULL_PAYLOAD_PER_FRAME) {
-            flushFrame();
-        }
-    };
-
-    auto pushBlock = [&](const uint8_t* bytes, uint16_t len) {
-        for (uint16_t i = 0; i < len; i++) {
-            pushByte(bytes[i]);
-        }
-    };
-
-    for (int g = 0; g < TACTILE_GROUP_NUM; g++) {
-        const TacGroup& grp = tacData.groups[g];
-        pushBlock(&grp.sensor_A.forces[0][0], TACTILE_SENSOR0_TAXELS * TACTILE_AXIS_COUNT);
-        pushBlock(&grp.sensor_B.forces[0][0], TACTILE_SENSOR1_TAXELS * TACTILE_AXIS_COUNT);
-        pushBlock(&grp.sensor_C.forces[0][0], TACTILE_SENSOR2_TAXELS * TACTILE_AXIS_COUNT);
-    }
-
-    if (slot != 0) {
-        flushFrame();
-    }
 }
 
 /** @brief 仅对Z轴活动明显的模块发送最小值、最大值、绝对和和非零数。 */

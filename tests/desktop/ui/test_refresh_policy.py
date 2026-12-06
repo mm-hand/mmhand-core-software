@@ -206,22 +206,3 @@ def test_calibration_alert_expires_after_fifteen_minutes():
     assert not policy.calibration_alert_visible(operation, 'Motor Calibration', 110.0, max_age_s=5.0)
     # A missing finished_at timestamp keeps a current alert visible.
     assert policy.calibration_alert_visible(dict(operation, finished_at=None), 'Motor Calibration', 10 ** 6)
-
-
-def test_calibration_request_passes_origin_only_when_backend_accepts_it():
-    from unittest.mock import Mock
-
-    class Backend:
-        def request_calibration(self, origin='Motor Calibration'):
-            return origin
-
-    class Legacy:
-        def request_calibration(self):
-            return 'legacy'
-
-    assert common.request_calibration(Backend(), 'Motor Calibration') == 'Motor Calibration'
-    assert common.request_calibration(Legacy(), 'Motor Calibration') == 'legacy'
-    mocked = Mock()
-    result = common.request_calibration(mocked, 'Motor Calibration')
-    assert result is mocked.request_calibration.return_value
-    mocked.request_calibration.assert_called_once_with(origin='Motor Calibration')

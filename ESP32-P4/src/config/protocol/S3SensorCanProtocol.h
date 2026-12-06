@@ -47,14 +47,4 @@ constexpr uint16_t CAN_ID_TAC_ZERO_REQUEST = 0x247; // uint32 BE token
 constexpr uint16_t CAN_ID_TAC_ZERO_RESULT = 0x248;  // token, attempted, verified (all BE)
 constexpr uint16_t CAN_ID_TAC_RAW_DIAG = 0x3F0;
 
-// 触觉全量：不完整批次超时后整批丢弃，禁止将不同 seq 的数据拼成一帧快照。
-constexpr uint16_t CAN_ID_TAC_FULL_DUMP_BASE = 0x400;
-constexpr uint8_t CAN_TAC_FULL_PAYLOAD_PER_FRAME = 7;
-constexpr uint8_t CAN_TAC_FULL_DLC = 8;
-constexpr uint16_t CAN_TAC_FULL_FRAME_COUNT =
-    (TACTILE_FULL_BYTES + CAN_TAC_FULL_PAYLOAD_PER_FRAME - 1) / CAN_TAC_FULL_PAYLOAD_PER_FRAME;
-constexpr uint16_t CAN_ID_TAC_FULL_DUMP_LAST = CAN_ID_TAC_FULL_DUMP_BASE + CAN_TAC_FULL_FRAME_COUNT - 1;
-constexpr uint16_t CAN_TAC_FULL_FRAME_MASK_BYTES = (CAN_TAC_FULL_FRAME_COUNT + 7) / 8;
-constexpr uint32_t CAN_TAC_FULL_REASSEMBLY_TIMEOUT_MS = 400;
-
 #endif // P4_CONFIG_PROTOCOL_SENSOR_CAN_PROTOCOL_H

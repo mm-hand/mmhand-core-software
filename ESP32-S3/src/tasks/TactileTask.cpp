@@ -17,7 +17,7 @@ constexpr uint32_t kTactileTaskPeriodMs = 33;
 constexpr uint8_t kFullDumpDecimation = 1;
 // 编译期关闭串口/CAN原始统计打印。
 constexpr bool kEnableTactileDebugPrint = false;
-// S3本地Serial二进制协议常量；与P4上位机协议编号保持一致。
+// S3 USB 串口协议；摘要编号与 P4 上位机协议相同。
 constexpr uint8_t kProtocolHeader = 0xFE;
 constexpr uint8_t kProtocolTail = 0xFF;
 constexpr uint8_t kPacketTypeTactile = 0x0A;
@@ -242,10 +242,6 @@ void Task_Tactile(void* pvParameters) {
     (void)pvParameters;
     const TickType_t xFrequency = pdMS_TO_TICKS(kTactileTaskPeriodMs);
     TickType_t xLastWakeTime = xTaskGetTickCount();
-#if defined(MMHAND_CAN_BURST_TEST) && ENABLE_TACTILE_CAN_RELAY
-    uint32_t lastCanBurstMs = millis();
-    uint8_t canBursts = 0;
-#endif
 
     uint32_t activeZeroToken = 0;
     uint32_t lastZeroToken = 0;
@@ -273,24 +269,12 @@ void Task_Tactile(void* pvParameters) {
 #if ENABLE_TACTILE_CAN_RELAY
         // 只把摘要读取成功位图送往P4；全量读取失败不能误判摘要模块离线。
         const uint8_t tactileSeq = twaiBus.sendTactileSummary(data, diag.summaryOkMask);
-#if defined(MMHAND_CAN_BURST_TEST)
-        const uint32_t nowMs = millis();
-        const uint32_t intervalMs = canBursts == 0 ? 30000 : 1000;
-        if (canBursts < 10 && nowMs - lastCanBurstMs >= intervalMs) {
-            lastCanBurstMs = nowMs;
-            FW_LOG_PRINTF(FW_LOG_LEVEL_INFO, "\r\n[S3 CAN BURST] start=%u up=%lu\r\n",
-                          unsigned(++canBursts), (unsigned long)nowMs);
-            twaiBus.sendTactileFullDump(data, tactileSeq);
-            FW_LOG_PRINTF(FW_LOG_LEVEL_INFO, "\r\n[S3 CAN BURST] end=%u up=%lu\r\n",
-                          unsigned(canBursts), (unsigned long)millis());
-        }
-#endif
 #else
         static uint8_t tactileSeqCounter = 0;
         const uint8_t tactileSeq = tactileSeqCounter++;
 #endif
 
-        // [待确认是否保留] 即使P4通过CAN转发，S3仍会额外从Serial直接发送一份摘要。
+        // USB 全量帧与同一批次的 USB 摘要配对。
         sendSerialTactileSummary(data, tactileSeq, diag.summaryOkMask);
         if (activeZeroToken) {
             uint16_t nearZero = 0;
@@ -313,11 +297,6 @@ void Task_Tactile(void* pvParameters) {
         fullDumpDecimator++;
         if (fullDumpDecimator >= kFullDumpDecimation) {
             fullDumpDecimator = 0;
-#if ENABLE_TACTILE_CAN_RELAY && ENABLE_TACTILE_CAN_FULL_DUMP
-            // 默认关闭：完整触觉数据需要219个标准CAN帧，可能长期占满1Mbit/s总线。
-            twaiBus.sendTactileFullDump(data, tactileSeq);
-#endif
-            // S3串口全量上报不受ENABLE_TACTILE_CAN_FULL_DUMP控制。
             sendSerialTactileFullDump(data, tactileSeq);
         }
 

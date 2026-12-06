@@ -69,7 +69,6 @@ from .protocol import (
     PACKET_TYPE_SYSTEM_STATUS,
     PACKET_TYPE_TASK_DIAG,
     PACKET_TYPE_TACTILE,
-    PACKET_TYPE_TACTILE_FULL,
     PACKET_TYPE_TACTILE_ZERO_RESULT,
     PROTOCOL_HEADER,
     PROTOCOL_TAIL,
@@ -170,7 +169,8 @@ FIRMWARE_LOG_ERROR_MARKERS = (
 # S3 tactile raw group order is the logical finger order, matching the encoders:
 # G0=little, G1=ring, G2=middle, G3=index, G4=thumb (S3 kFingerChannelMap handles wiring).
 TACTILE_UI_GROUP_FROM_RAW = (0, 1, 2, 3, 4)
-TACTILE_SERIAL_FULL_PACKET_TYPES = (0x0E, PACKET_TYPE_TACTILE_FULL)
+# S3 USB 的全量编号独立于 P4；兼容旧 S3 的 0x0F。
+TACTILE_SERIAL_FULL_PACKET_TYPES = (0x0E, 0x0F)
 TACTILE_SERIAL_DIAG_PACKET_TYPE = 0x10
 TACTILE_SERIAL_DIAG_VERSION = 1
 TACTILE_SERIAL_DIAG_MODULE_COUNT = TACTILE_GROUP_COUNT * TACTILE_SENSOR_PER_GROUP
@@ -201,7 +201,6 @@ P4_PACKET_KINDS = {
     PACKET_TYPE_CONTROL_COMPONENTS: "control_components",
     PACKET_TYPE_TASK_DIAG: "task_diagnostic",
     PACKET_TYPE_TACTILE: "tactile_summary",
-    PACKET_TYPE_TACTILE_FULL: "tactile_full",
     PACKET_TYPE_TACTILE_ZERO_RESULT: "tactile_zero_result",
     TACTILE_SERIAL_DIAG_PACKET_TYPE: "tactile_diagnostic",
     0x06: "protocol_ack",
@@ -393,67 +392,10 @@ def is_valid_port(port: str) -> bool:
 
 
 class _SerialSessionBase:
-    """P4/S3 串口会话共享的帧缓冲、触觉重组与连接判据。
+    """P4/S3 串口会话共享的帧缓冲与连接判据。
 
     只依赖子类 __init__ 定义的同名字段，不封装 transport 或协议语义。
     """
-
-    def _accept_tactile_full_fragment(
-        self,
-        seq: int,
-        frag_idx: int,
-        frag_count: int,
-        chunk: bytes,
-        summary_seq: Optional[int] = None,
-        full_crc: Optional[int] = None,
-    ) -> Optional[tuple]:
-        now = time.time()
-        if self._tactile_full_started_ts and (now - self._tactile_full_started_ts) > 0.5:
-            self._tactile_full_dropped += 1
-            self._reset_tactile_full_reassembly()
-
-        if frag_count <= 0 or frag_count > 64 or frag_idx < 0 or frag_idx >= frag_count:
-            self._tactile_full_dropped += 1
-            return None
-
-        if (
-            self._tactile_full_seq != seq or
-            self._tactile_full_count != frag_count or
-            self._tactile_full_summary_seq != summary_seq or
-            self._tactile_full_crc16 != full_crc or
-            (frag_idx == 0 and self._tactile_full_fragments)
-        ):
-            self._tactile_full_seq = seq
-            self._tactile_full_count = frag_count
-            self._tactile_full_fragments = {}
-            self._tactile_full_summary_seq = summary_seq
-            self._tactile_full_crc16 = full_crc
-            self._tactile_full_started_ts = now
-
-        chunk_bytes = bytes(chunk)
-        existing = self._tactile_full_fragments.get(int(frag_idx))
-        if existing is not None and existing != chunk_bytes:
-            self._tactile_full_dropped += 1
-            self._reset_tactile_full_reassembly()
-            return None
-
-        self._tactile_full_fragments[int(frag_idx)] = chunk_bytes
-        if len(self._tactile_full_fragments) < frag_count:
-            return None
-        if any(idx not in self._tactile_full_fragments for idx in range(frag_count)):
-            return None
-
-        raw = b"".join(self._tactile_full_fragments[idx] for idx in range(frag_count))
-        accepted_summary_seq = self._tactile_full_summary_seq
-        accepted_crc = self._tactile_full_crc16
-        self._reset_tactile_full_reassembly()
-        if len(raw) != TACTILE_FULL_BYTES:
-            self._tactile_full_dropped += 1
-            return None
-        if accepted_crc is not None and crc16_ccitt(raw) != accepted_crc:
-            self._tactile_full_crc_errors += 1
-            return None
-        return raw, accepted_summary_seq, accepted_crc
 
     def _append_firmware_log_byte(self, value: int) -> None:
         if value in (9, 10, 13) or 32 <= value <= 126:
@@ -469,14 +411,6 @@ class _SerialSessionBase:
             q.queue.clear()
             q.unfinished_tasks = 0
             q.not_full.notify_all()
-
-    def _reset_tactile_full_reassembly(self) -> None:
-        self._tactile_full_seq = None
-        self._tactile_full_count = 0
-        self._tactile_full_fragments = {}
-        self._tactile_full_summary_seq = None
-        self._tactile_full_crc16 = None
-        self._tactile_full_started_ts = 0.0
 
     def is_connected(self) -> bool:
         return bool(self.running and self._transport.is_open)
@@ -892,6 +826,71 @@ class TactileSerialComm(_SerialSessionBase):
             return model
         return None
 
+    def _accept_tactile_full_fragment(
+        self,
+        seq: int,
+        frag_idx: int,
+        frag_count: int,
+        chunk: bytes,
+        summary_seq: Optional[int] = None,
+        full_crc: Optional[int] = None,
+    ) -> Optional[tuple]:
+        now = time.time()
+        if self._tactile_full_started_ts and (now - self._tactile_full_started_ts) > 0.5:
+            self._tactile_full_dropped += 1
+            self._reset_tactile_full_reassembly()
+
+        if frag_count <= 0 or frag_count > 64 or frag_idx < 0 or frag_idx >= frag_count:
+            self._tactile_full_dropped += 1
+            return None
+
+        if (
+            self._tactile_full_seq != seq or
+            self._tactile_full_count != frag_count or
+            self._tactile_full_summary_seq != summary_seq or
+            self._tactile_full_crc16 != full_crc or
+            (frag_idx == 0 and self._tactile_full_fragments)
+        ):
+            self._tactile_full_seq = seq
+            self._tactile_full_count = frag_count
+            self._tactile_full_fragments = {}
+            self._tactile_full_summary_seq = summary_seq
+            self._tactile_full_crc16 = full_crc
+            self._tactile_full_started_ts = now
+
+        chunk_bytes = bytes(chunk)
+        existing = self._tactile_full_fragments.get(int(frag_idx))
+        if existing is not None and existing != chunk_bytes:
+            self._tactile_full_dropped += 1
+            self._reset_tactile_full_reassembly()
+            return None
+
+        self._tactile_full_fragments[int(frag_idx)] = chunk_bytes
+        if len(self._tactile_full_fragments) < frag_count:
+            return None
+        if any(idx not in self._tactile_full_fragments for idx in range(frag_count)):
+            return None
+
+        raw = b"".join(self._tactile_full_fragments[idx] for idx in range(frag_count))
+        accepted_summary_seq = self._tactile_full_summary_seq
+        accepted_crc = self._tactile_full_crc16
+        self._reset_tactile_full_reassembly()
+        if len(raw) != TACTILE_FULL_BYTES:
+            self._tactile_full_dropped += 1
+            return None
+        if accepted_crc is not None and crc16_ccitt(raw) != accepted_crc:
+            self._tactile_full_crc_errors += 1
+            return None
+        return raw, accepted_summary_seq, accepted_crc
+
+    def _reset_tactile_full_reassembly(self) -> None:
+        self._tactile_full_seq = None
+        self._tactile_full_count = 0
+        self._tactile_full_fragments = {}
+        self._tactile_full_summary_seq = None
+        self._tactile_full_crc16 = None
+        self._tactile_full_started_ts = 0.0
+
     def _mark_valid_link_frame(self):
         with self._link_lock:
             self._link['last_valid_rx'] = time.time()
@@ -930,12 +929,7 @@ class LowerComputerComm(_SerialSessionBase):
     ``SerialTransport``。本类不得重新持有串口、半帧、ACK 或最新模型的真实状态。
     """
 
-    # 触觉数据仍由兼容门面持有重组缓存；把纯函数显式暴露给 StateReducer，
-    # 避免新核心模块反向导入 comm_layer 形成循环依赖。后续触觉链路拆分时可整体迁走。
-    _summary_groups_all_zero = staticmethod(_summary_groups_all_zero)
     _build_tactile_fingers = staticmethod(_build_tactile_fingers)
-    _build_tactile_fingers_from_full = staticmethod(_build_tactile_fingers_from_full)
-    _tactile_full_stale_after_s = TACTILE_FULL_STALE_AFTER_S
 
     def __init__(self, port: str, baudrate: int = BAUDRATE):
         self.port = (port or "").strip()
@@ -994,18 +988,6 @@ class LowerComputerComm(_SerialSessionBase):
         self._tactile_zero_counts: List[List[int]] = [
             [0 for _ in range(3)] for _ in range(5)
         ]
-        self._last_tactile_summary_groups: Optional[List[List[List[int]]]] = None
-        self._last_tactile_summary_seq: Optional[int] = None
-        self._tactile_full_seq: Optional[int] = None
-        self._tactile_full_count = 0
-        self._tactile_full_fragments: Dict[int, bytes] = {}
-        self._tactile_full_summary_seq: Optional[int] = None
-        self._tactile_full_crc16: Optional[int] = None
-        self._tactile_full_started_ts = 0.0
-        self._tactile_full_crc_errors = 0
-        self._tactile_full_seq_mismatches = 0
-        self._tactile_full_dropped = 0
-        self._last_tactile_full_ts = 0.0
 
         if self.port:
             if not is_valid_port(self.port):
@@ -1060,10 +1042,6 @@ class LowerComputerComm(_SerialSessionBase):
             self._heartbeat_enabled = False
             self._tactile_hold_groups = None
             self._tactile_zero_counts = [[0 for _ in range(3)] for _ in range(5)]
-            self._last_tactile_summary_groups = None
-            self._last_tactile_summary_seq = None
-            self._last_tactile_full_ts = 0.0
-            self._reset_tactile_full_reassembly()
             self._rx_thread = threading.Thread(target=self._rx_loop, daemon=True)
             self._tx_thread = threading.Thread(target=self._tx_loop, daemon=True)
             self._rx_thread.start()

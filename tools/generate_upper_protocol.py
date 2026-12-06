@@ -29,12 +29,12 @@ def _load_schema(path: Path) -> dict:
         raise ValueError("protocol_version must fit a nonzero byte")
     packets = list(data.get("packets", []))
     commands = list(data.get("commands", []))
-    retired = {int(value) for value in data.get("retired_command_values", [])}
-    if retired.intersection(int(item["value"]) for item in commands):
-        raise ValueError("retired command numbers must not be reused")
     for label, items in (("packet", packets), ("command", commands)):
         names = [str(item["name"]) for item in items]
         values = [int(item["value"]) for item in items]
+        retired = {int(value) for value in data.get(f"retired_{label}_values", [])}
+        if retired.intersection(values):
+            raise ValueError(f"retired {label} numbers must not be reused")
         if len(names) != len(set(names)):
             raise ValueError(f"duplicate {label} name")
         if len(values) != len(set(values)):
@@ -95,19 +95,13 @@ def _render_cpp(schema: dict) -> str:
         f"static_assert(SERVO_TOTAL_NUM == {int(dimensions['motor_count'])}, \"Protocol motor count drift\");",
         "",
         "",
-        "// 触觉阵列尺寸：PC 与 P4 只能从这里取，不得各写一份数字。",
+        "// CAN 触觉摘要维度。",
         f"inline constexpr uint8_t TACTILE_GROUP_NUM_PROTOCOL = {int(dimensions['tactile_group_count'])};",
         f"inline constexpr uint8_t TACTILE_SENSOR_PER_GROUP_PROTOCOL = {int(dimensions['tactile_sensor_per_group'])};",
         f"inline constexpr uint8_t TACTILE_AXIS_NUM_PROTOCOL = {int(dimensions['tactile_axis_count'])};",
-        f"inline constexpr uint8_t TACTILE_SENSOR0_TAXELS_PROTOCOL = {int(dimensions['tactile_sensor0_taxels'])};",
-        f"inline constexpr uint8_t TACTILE_SENSOR1_TAXELS_PROTOCOL = {int(dimensions['tactile_sensor1_taxels'])};",
-        f"inline constexpr uint8_t TACTILE_SENSOR2_TAXELS_PROTOCOL = {int(dimensions['tactile_sensor2_taxels'])};",
         "static_assert(TACTILE_GROUP_NUM == TACTILE_GROUP_NUM_PROTOCOL, \"Tactile group count drift\");",
         "static_assert(TACTILE_SENSOR_PER_GROUP == TACTILE_SENSOR_PER_GROUP_PROTOCOL, \"Tactile module count drift\");",
         "static_assert(TACTILE_AXIS_NUM == TACTILE_AXIS_NUM_PROTOCOL, \"Tactile axis count drift\");",
-        "static_assert(TACTILE_SENSOR0_TAXELS == TACTILE_SENSOR0_TAXELS_PROTOCOL, \"Tactile sensor 0 taxels drift\");",
-        "static_assert(TACTILE_SENSOR1_TAXELS == TACTILE_SENSOR1_TAXELS_PROTOCOL, \"Tactile sensor 1 taxels drift\");",
-        "static_assert(TACTILE_SENSOR2_TAXELS == TACTILE_SENSOR2_TAXELS_PROTOCOL, \"Tactile sensor 2 taxels drift\");",
         "// P4 -> Desktop 包类型。",
     ]
     for item in schema["packets"]:

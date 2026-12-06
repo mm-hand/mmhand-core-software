@@ -101,6 +101,17 @@ def test_removed_commands_have_no_api_and_retired_numbers_cannot_be_reassigned(t
         generator.build_outputs(path)
 
 
+def test_retired_p4_tactile_full_packet_number_cannot_be_reused(tmp_path: Path) -> None:
+    schema = json.loads(generator.DEFAULT_SCHEMA.read_text(encoding="utf-8"))
+    assert 0x0F in schema["retired_packet_values"]
+    assert not any(item["value"] == 0x0F for item in schema["packets"])
+    schema["packets"][0]["value"] = 0x0F
+    path = tmp_path / "reused.json"
+    path.write_text(json.dumps(schema), encoding="utf-8")
+    with pytest.raises(ValueError, match="retired packet"):
+        generator.build_outputs(path)
+
+
 def test_desktop_frame_builder_rejects_wrong_payload_length() -> None:
     with pytest.raises(ValueError, match="payload length mismatch"):
         protocol._build_command_frame(protocol.CMD_ANGLE_CTRL, b"\x00")

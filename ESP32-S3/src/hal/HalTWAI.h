@@ -27,13 +27,6 @@
 #define CAN_TAC_SUMMARY_CRC_INPUT_BYTES (TACTILE_SUMMARY_BYTES + CAN_TAC_SUMMARY_VALID_MASK_BYTES)
 #define CAN_TAC_SUMMARY_PACKET_BYTES (CAN_TAC_SUMMARY_CRC_INPUT_BYTES + CAN_TAC_SUMMARY_CRC_BYTES)
 
-// 全量触觉调试帧：每帧1字节序号+7字节数据，默认编译开关关闭发送。
-#define CAN_ID_TAC_FULL_DUMP_BASE 0x400
-#define CAN_TAC_FULL_PAYLOAD_PER_FRAME 7
-#define CAN_TAC_FULL_DLC 8
-#define CAN_TAC_FULL_FRAME_COUNT ((TACTILE_FULL_BYTES + CAN_TAC_FULL_PAYLOAD_PER_FRAME - 1) / CAN_TAC_FULL_PAYLOAD_PER_FRAME)
-#define CAN_ID_TAC_FULL_DUMP_LAST (CAN_ID_TAC_FULL_DUMP_BASE + CAN_TAC_FULL_FRAME_COUNT - 1)
-
 /** @brief ESP32-S3与P4之间的TWAI/CAN协议封装。 */
 class HalTWAI {
 public:
@@ -49,8 +42,6 @@ public:
     uint8_t sendTactileSummary(const TactileData& tacData, uint16_t moduleValidMask);
     uint32_t receiveTactileZeroRequest();
     void sendTactileZeroResult(uint32_t token, uint16_t attempted, uint16_t verified);
-    /** @brief 发送全量触觉调试数据；默认调用路径关闭。 */
-    void sendTactileFullDump(const TactileData& tacData, uint8_t seq);
     /** @brief 仅对显著Z轴数据发送稀疏调试统计。 */
     void sendTactileRawDiag(const TactileData& tacData);
     /** @brief 将21路详细磁编错误码拆成3帧发送。 */

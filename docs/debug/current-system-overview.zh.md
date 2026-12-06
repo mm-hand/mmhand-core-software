@@ -228,11 +228,10 @@ ACK负载含原命令、执行时模式/状态、结果码；0=同步成功，2=
 | 0x1F0–0x1F2 | 编码器错误详情 | 3帧，每帧seq+7路错误码；重组100ms，旧错误表清除超时300ms |
 | 0x240–0x246 | 五指三模块三轴合力摘要 | 45字节力+2字节15位有效mask+2字节CRC16=49字节；每帧seq+7字节；重组80ms |
 | 0x3F0 | 稀疏原始触觉诊断 | 调试分支，常规控制不用它 |
-| 0x400–0x4DA | 全量触觉调试分片 | 1530字节分219帧，重组400ms；当前S3默认关闭全量CAN发送，接收/调试代码仍存在 |
 
 CAN编码器数据帧自身没有每帧序号，使用末尾元数据及整批CRC16拒绝混批。P4只发布重组成功的快照，而不是逐个分帧修改21路状态。
 
-当前默认CAN只传触觉合力；全阵列走S3直连USB，避免219帧的全量CAN批次挤占磁编反馈。
+P4 经 CAN 仅转发触觉合力摘要；读取完整触觉阵列须直连 S3 USB。
 
 ### 4.3 上位机 ↔ S3 USB
 
@@ -353,7 +352,6 @@ S3 RX→触觉解析与USB发送
 ## 8. 保留的内部机制和当前限制
 
 - 没有Pause、resume或Exit Control按钮；F6普通owner释放、F2特定Direct事务释放、CC就绪、E9 Pull Joint into Workspace仍是当前流程的内部原语，不是旧Pause功能改名。
-- CAN全量触觉调试代码仍在，默认关；不是已删除的历史触觉USB分片格式兼容。
 - `.debug`保留过往恢复/试验脚本和日志，不属于运行入口或源代码规模；这些旧脚本不应当作最新固件的规范用法。
 - 当前P4 USB可靠性还依赖所用SDK的FIFO直接写修补。`tools/debug/build_debug.ps1`自动校验/应用；通过Arduino IDE编译也需先执行相同前置步骤。原始SDK头文件已有旁路备份。此依赖已写入`docs/debug/esp32-jtag-debugging.md`。
 - USB CDC与JTAG共用一根线，不等于当前OpenOCD工具与pyserial/esptool可无条件并发独占设备；调试时按仓库规则先释放串口，删除断点再detach，恢复后不自动运动。
@@ -414,7 +412,7 @@ S3 RX→触觉解析与USB发送
 | 0x0C | PACKET_TYPE_SYSTEM_STATUS | 状态机与 owner |
 | 0x0D | PACKET_TYPE_MOTOR_ABS_LIMIT | 标定 ABS 边界 |
 | 0x0E | PACKET_TYPE_JOINT_CALIB_SNAPSHOT | Auto/LUT 快照 |
-| 0x0F | PACKET_TYPE_TACTILE_FULL | 全量触觉阵列 |
+| 0x0F | 保留编号 | 原 P4 全量触觉包退役，不复用 |
 | 0x10 | PACKET_TYPE_CALIB_DIAG | 结构化标定诊断 |
 | 0x11 | PACKET_TYPE_TASK_DIAG | RTOS 任务诊断 |
 | 0x12 | PACKET_TYPE_MANUAL_ENCODER_REFERENCE | 21 路 Manual Min/Max |

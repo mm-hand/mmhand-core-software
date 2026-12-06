@@ -16,7 +16,6 @@ from typing import Callable, Optional
 from ..data_models import (
     HandModel,
     MotorState,
-    TACTILE_DATA_LEVEL_FULL,
     TACTILE_DATA_LEVEL_SUMMARY,
     TACTILE_SOURCE_P4_CAN_RELAY,
     clone_hand_model,
@@ -73,7 +72,6 @@ from ..protocol import (
     parse_servo_telem_packet,
     parse_servo_online_status_packet,
     parse_system_status_packet,
-    parse_tactile_full_fragment,
     parse_tactile_packet,
     parse_task_diag_packet,
 )
@@ -136,7 +134,6 @@ class StateReducer:
         "task_diagnostic": lambda self, owner, model, payload, time_ms, rx_at: self._apply_task_diagnostic(owner, model, payload, time_ms, rx_at),
         "tactile_zero_result": lambda self, owner, model, payload, time_ms, rx_at: self._apply_tactile_zero_result(payload),
         "tactile_summary": lambda self, owner, model, payload, time_ms, rx_at: self._apply_tactile_summary(owner, model, payload, time_ms, rx_at),
-        "tactile_full": lambda self, owner, model, payload, time_ms, rx_at: self._apply_tactile_full(owner, model, payload, time_ms, rx_at),
         "protocol_ack": lambda self, owner, model, payload, time_ms, rx_at: self._apply_protocol_ack(owner, model, payload, time_ms, rx_at),
     }
 
@@ -241,7 +238,7 @@ class StateReducer:
     def process_packets(self, owner, packets: list[tuple]) -> Optional[HandModel]:
         """归并一批 P4 包。
 
-        ``owner`` 是暂时保留的兼容钩子，只提供日志、触觉重组和动态 parser。
+        ``owner`` 是暂时保留的兼容钩子，只提供日志、触觉摘要处理和动态 parser。
         HandModel、包路由与 ACK 序号均已由拆出的组件持有，不能写回兼容类字段。
         """
         if self._packet_router is None or self._ack_tracker is None:
@@ -898,8 +895,6 @@ class StateReducer:
                     module_valid_mask, now, batch=int(_seq),
                 )
             stable_groups = owner._stabilize_tactile_groups(groups)
-            owner._last_tactile_summary_groups = stable_groups
-            owner._last_tactile_summary_seq = int(_seq)
             model.tactile_summary_seq = int(_seq)
             model.tactile_source = TACTILE_SOURCE_P4_CAN_RELAY
             model.tactile_module_valid_mask = int(module_valid_mask)
@@ -916,71 +911,9 @@ class StateReducer:
                 if int(module_valid_mask) & (1 << module_index):
                     module_rx_times[module_index] = now
             model.tactile_module_last_rx_ts = module_rx_times[:15]
-            model.tactile_full_crc_errors = owner._tactile_full_crc_errors
-            model.tactile_full_seq_mismatches = owner._tactile_full_seq_mismatches
-            model.tactile_full_dropped = owner._tactile_full_dropped
-            if owner._summary_groups_all_zero(stable_groups):
-                owner._last_tactile_full_ts = 0.0
-                model.tactile_data = owner._build_tactile_fingers(stable_groups)
-                model.tactile_data_level = TACTILE_DATA_LEVEL_SUMMARY
-            elif (
-                not model.tactile_data or
-                (time.time() - owner._last_tactile_full_ts) > owner._tactile_full_stale_after_s
-            ):
-                model.tactile_data = owner._build_tactile_fingers(stable_groups)
-                model.tactile_data_level = TACTILE_DATA_LEVEL_SUMMARY
+            model.tactile_data = owner._build_tactile_fingers(stable_groups)
+            model.tactile_data_level = TACTILE_DATA_LEVEL_SUMMARY
             emitted = True
-        return emitted
-
-    def _apply_tactile_full(self, owner, model, payload, packet_p4_time_ms, _host_received_at):
-        """Apply one tactile_full packet within the RX batch boundary."""
-        emitted = False
-        parsed = parse_tactile_full_fragment(payload)
-        if parsed is not None:
-            seq, frag_idx, frag_count, chunk, summary_seq, full_crc = parsed
-            accepted = owner._accept_tactile_full_fragment(
-                seq,
-                frag_idx,
-                frag_count,
-                chunk,
-                summary_seq,
-                full_crc,
-            )
-            if accepted is not None:
-                raw, accepted_summary_seq, accepted_crc = accepted
-                if (
-                    accepted_summary_seq is not None and
-                    owner._last_tactile_summary_seq != accepted_summary_seq
-                ):
-                    owner._tactile_full_seq_mismatches += 1
-                    model.tactile_full_seq_mismatches = owner._tactile_full_seq_mismatches
-                    emitted = True
-                    return emitted
-                model.tactile_data = owner._build_tactile_fingers_from_full(
-                    raw,
-                    owner._last_tactile_summary_groups,
-                )
-                model.tactile_source = TACTILE_SOURCE_P4_CAN_RELAY
-                model.tactile_data_level = TACTILE_DATA_LEVEL_FULL
-                model.tactile_online = True
-                model.tactile_last_rx_ts = time.time()
-                model.monotonic_received['tactile_last_rx_ts'] = time.monotonic()
-                model.tactile_full_seq = int(seq)
-                model.tactile_full_summary_seq = (
-                    int(accepted_summary_seq)
-                    if accepted_summary_seq is not None
-                    else None
-                )
-                model.tactile_full_crc = (
-                    int(accepted_crc)
-                    if accepted_crc is not None
-                    else None
-                )
-                model.tactile_full_crc_errors = owner._tactile_full_crc_errors
-                model.tactile_full_seq_mismatches = owner._tactile_full_seq_mismatches
-                model.tactile_full_dropped = owner._tactile_full_dropped
-                owner._last_tactile_full_ts = time.time()
-                emitted = True
         return emitted
 
     def _apply_protocol_ack(self, owner, model, payload, packet_p4_time_ms, _host_received_at):

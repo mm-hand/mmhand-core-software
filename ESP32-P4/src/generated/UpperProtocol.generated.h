@@ -20,19 +20,13 @@ static_assert(ENCODER_TOTAL_NUM == 21, "Protocol joint count drift");
 static_assert(SERVO_TOTAL_NUM == 27, "Protocol motor count drift");
 
 
-// 触觉阵列尺寸：PC 与 P4 只能从这里取，不得各写一份数字。
+// CAN 触觉摘要维度。
 inline constexpr uint8_t TACTILE_GROUP_NUM_PROTOCOL = 5;
 inline constexpr uint8_t TACTILE_SENSOR_PER_GROUP_PROTOCOL = 3;
 inline constexpr uint8_t TACTILE_AXIS_NUM_PROTOCOL = 3;
-inline constexpr uint8_t TACTILE_SENSOR0_TAXELS_PROTOCOL = 52;
-inline constexpr uint8_t TACTILE_SENSOR1_TAXELS_PROTOCOL = 25;
-inline constexpr uint8_t TACTILE_SENSOR2_TAXELS_PROTOCOL = 25;
 static_assert(TACTILE_GROUP_NUM == TACTILE_GROUP_NUM_PROTOCOL, "Tactile group count drift");
 static_assert(TACTILE_SENSOR_PER_GROUP == TACTILE_SENSOR_PER_GROUP_PROTOCOL, "Tactile module count drift");
 static_assert(TACTILE_AXIS_NUM == TACTILE_AXIS_NUM_PROTOCOL, "Tactile axis count drift");
-static_assert(TACTILE_SENSOR0_TAXELS == TACTILE_SENSOR0_TAXELS_PROTOCOL, "Tactile sensor 0 taxels drift");
-static_assert(TACTILE_SENSOR1_TAXELS == TACTILE_SENSOR1_TAXELS_PROTOCOL, "Tactile sensor 1 taxels drift");
-static_assert(TACTILE_SENSOR2_TAXELS == TACTILE_SENSOR2_TAXELS_PROTOCOL, "Tactile sensor 2 taxels drift");
 // P4 -> Desktop 包类型。
 inline constexpr uint8_t PACKET_TYPE_SERVO_MAINTENANCE = 0x1B; ///< 舵机维护事务结果
 inline constexpr uint8_t PACKET_TYPE_SENSOR = 0x01; ///< 21 关节映射角
@@ -45,7 +39,6 @@ inline constexpr uint8_t PACKET_TYPE_ENCODER_RAW = 0x0B; ///< 21 路磁编 raw
 inline constexpr uint8_t PACKET_TYPE_SYSTEM_STATUS = 0x0C; ///< 状态机与 owner
 inline constexpr uint8_t PACKET_TYPE_MOTOR_ABS_LIMIT = 0x0D; ///< 标定 ABS 边界
 inline constexpr uint8_t PACKET_TYPE_JOINT_CALIB_SNAPSHOT = 0x0E; ///< Auto/LUT 快照
-inline constexpr uint8_t PACKET_TYPE_TACTILE_FULL = 0x0F; ///< 全量触觉阵列
 inline constexpr uint8_t PACKET_TYPE_TASK_DIAG = 0x11; ///< RTOS 任务诊断
 inline constexpr uint8_t PACKET_TYPE_MANUAL_ENCODER_REFERENCE = 0x12; ///< 21 路 Manual Min/Max
 inline constexpr uint8_t PACKET_TYPE_SERVO_LOGICAL_RANGE = 0x13; ///< 27 路会话 logical range

@@ -2,7 +2,7 @@ import csv
 import struct
 import time
 
-from desktop.core.data_recording.packet_recorder import PacketRecorder
+from desktop.core.data_recording.packet_recorder import PacketRecorder, signed_age_ms
 from desktop.core.data_recording.recorder import DataSessionRecorder
 from desktop.core.data_recording.topic_schema import CSV_TOPIC_FILENAMES
 from desktop.core.protocol import PACKET_TYPE_CONTROL_TRACE, PACKET_TYPE_CONTROL_COMPONENTS
@@ -130,3 +130,9 @@ def test_starting_recording_preserves_all_existing_sessions(tmp_path):
     finally:
         recorder.stop()
     assert all(marker.read_bytes() == b'preserved historical data' for marker in old)
+
+
+def test_recorded_feedback_age_preserves_snapshot_order_and_wrap():
+    assert signed_age_ms(1000,1001)==-1
+    assert signed_age_ms(1000,849)==151
+    assert signed_age_ms(5,0xfffffff0)==21

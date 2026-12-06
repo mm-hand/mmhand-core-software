@@ -21,18 +21,8 @@ inline constexpr uint8_t MAX_SERVO_ID = 26;            ///< 当前产品只接�
 inline constexpr uint8_t TACTILE_GROUP_NUM = 5;        ///< 五根手指对应的触觉组数。
 inline constexpr uint8_t TACTILE_SENSOR_PER_GROUP = 3; ///< 每根手指的触觉模组数。
 inline constexpr uint8_t TACTILE_AXIS_NUM = 3;         ///< 每个 taxel 的三轴力分量数。
-inline constexpr uint8_t TACTILE_TIP_TAXELS = 25;      ///< 单个指尖模组 taxel 数。
-inline constexpr uint8_t TACTILE_PAD_TAXELS = 52;      ///< 单个指腹模组 taxel 数。
-inline constexpr uint8_t TACTILE_SENSOR0_TAXELS = TACTILE_PAD_TAXELS; ///< 组内 0 号模组规模。
-inline constexpr uint8_t TACTILE_SENSOR1_TAXELS = TACTILE_TIP_TAXELS; ///< 组内 1 号模组规模。
-inline constexpr uint8_t TACTILE_SENSOR2_TAXELS = TACTILE_TIP_TAXELS; ///< 组内 2 号模组规模。
 inline constexpr uint16_t TACTILE_SUMMARY_BYTES =
     TACTILE_GROUP_NUM * TACTILE_SENSOR_PER_GROUP * TACTILE_AXIS_NUM;
-inline constexpr uint16_t TACTILE_FULL_BYTES =
-    TACTILE_GROUP_NUM *
-    (TACTILE_SENSOR0_TAXELS + TACTILE_SENSOR1_TAXELS +
-     TACTILE_SENSOR2_TAXELS) *
-    TACTILE_AXIS_NUM;
 
 static_assert(SERVO_TOTAL_NUM <= 32, "Motor bitmap uses uint32_t");
 static_assert(ENCODER_TOTAL_NUM <= 32, "Joint bitmap uses uint32_t");

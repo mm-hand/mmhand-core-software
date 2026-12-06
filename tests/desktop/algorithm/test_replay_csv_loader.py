@@ -34,17 +34,7 @@ def _write_csv(path, rows):
     with path.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
         writer.writeheader()
-        from desktop.core.data_recording.motion_sampler import classify_motion_source
-        current=[]
-        for index, original in enumerate(rows):
-            row=dict(original)
-            source,kind,replayable=classify_motion_source(row.get('source',''),bool(row.get('live_enabled')))
-            row.setdefault('source_kind', source)
-            row.setdefault('frame_kind', kind)
-            row.setdefault('replayable', int(replayable))
-            row.setdefault('stream_id', f'{source}-stream' if kind=='continuous' else f'event-{index}')
-            current.append(row)
-        writer.writerows(current)
+        writer.writerows(rows)
 
 
 def test_loader_restores_full_timeline_and_actual_output(tmp_path):
@@ -55,6 +45,10 @@ def test_loader_restores_full_timeline_and_actual_output(tmp_path):
             {
                 "host_time": "2026-07-23 10:00:00.000",
                 "source": "ROS2:/mmhand/joint_angle_deg",
+                "source_kind": "ros2_external",
+                "frame_kind": "discrete",
+                "replayable": 1,
+                "stream_id": "event-0",
                 "valid": 1,
                 "active_joint_mask": "0x00000003",
                 "command_joint_mask": "0x00000003",
@@ -68,6 +62,10 @@ def test_loader_restores_full_timeline_and_actual_output(tmp_path):
             {
                 "host_time": "2026-07-23 10:00:00.100",
                 "source": "ROS2:/mmhand/joint_angle_deg",
+                "source_kind": "ros2_external",
+                "frame_kind": "discrete",
+                "replayable": 1,
+                "stream_id": "event-1",
                 "valid": 1,
                 "active_joint_mask": "0x00000003",
                 "command_joint_mask": "0x00000003",
@@ -81,6 +79,10 @@ def test_loader_restores_full_timeline_and_actual_output(tmp_path):
             {
                 "host_time": "2026-07-23 10:00:00.250",
                 "source": "ROS2:/mmhand/joint_angle_deg",
+                "source_kind": "ros2_external",
+                "frame_kind": "discrete",
+                "replayable": 1,
+                "stream_id": "event-2",
                 "valid": 1,
                 "active_joint_mask": "0x00000003",
                 "command_joint_mask": "0x00000003",
@@ -108,6 +110,9 @@ def test_loader_rejects_timestamp_rollback(tmp_path):
     path = tmp_path / "teleop.csv"
     base = {
         "source": "ROS2:/mmhand/joint_angle_deg",
+        "source_kind": "ros2_external",
+        "frame_kind": "discrete",
+        "replayable": 1,
         "valid": 1,
         "active_joint_mask": "1",
         "command_joint_mask": "1",
@@ -121,8 +126,8 @@ def test_loader_rejects_timestamp_rollback(tmp_path):
     _write_csv(
         path,
         [
-            {**base, "host_time": "2026-07-23 10:00:01.000"},
-            {**base, "host_time": "2026-07-23 10:00:00.000"},
+            {**base, "host_time": "2026-07-23 10:00:01.000", "stream_id": "event-0"},
+            {**base, "host_time": "2026-07-23 10:00:00.000", "stream_id": "event-1"},
         ],
     )
 
@@ -167,6 +172,10 @@ def test_loader_accepts_external_ros2_continuous_stream(tmp_path):
     path = tmp_path / "07_teleop_input.csv"
     base = {
         "source": "ROS2:/mmhand/joint_angle_deg",
+        "source_kind": "ros2_external",
+        "frame_kind": "continuous",
+        "replayable": 1,
+        "stream_id": "ros-stream",
         "valid": 1,
         "active_joint_mask": "0x00000003",
         "command_joint_mask": "0x00000003",
@@ -208,6 +217,10 @@ def test_loader_keeps_single_ui_send_as_discrete_frame(tmp_path):
             {
                 "host_time": "2026-07-23 10:00:00.000",
                 "source": "Send J03",
+                "source_kind": "ui_feedback",
+                "frame_kind": "discrete",
+                "replayable": 1,
+                "stream_id": "event-0",
                 "valid": 1,
                 "active_joint_mask": "0x00000008",
                 "command_joint_mask": "0x00000008",
