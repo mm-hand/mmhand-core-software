@@ -11,122 +11,122 @@ are not listed. f-string messages are templates.
 
 | Line | Message | Issue |
 | --- | --- | --- |
-| 241 | Wait for calibration to finish before changing control parameters | HOST_OPERATION_BUSY |
-| 248 | Parameters saved; P4 synchronization pending until idle | HOST_ACTION_FAILED ⚠ fallback |
-| 260 | Parameters saved; P4 synchronization pending until idle | HOST_ACTION_FAILED ⚠ fallback |
-| 265 | Wait for calibration to finish before changing control parameters | HOST_OPERATION_BUSY |
-| 272 | Default parameters restored; P4 synchronization pending until idle | HOST_ACTION_FAILED ⚠ fallback |
-| 288 | Parameter synchronization cancelled by STOP | HOST_CANCELLED |
-| 292 | Parameters changed during synchronization; apply the new revision first | HOST_ACTION_FAILED ⚠ fallback |
-| 427 | Missing operation id | HOST_ACTION_FAILED ⚠ fallback |
-| 433 | Calibration alert acknowledged | HOST_ACTION_FAILED ⚠ fallback |
-| 434 | Operation has no calibration alert | HOST_ACTION_FAILED ⚠ fallback |
-| 435 | Unknown operation | HOST_ACTION_FAILED ⚠ fallback |
-| 448 | Cleared {…} error records | HOST_ACTION_FAILED ⚠ fallback |
-| 485 | Replay service is not running | HOST_ACTION_FAILED ⚠ fallback |
-| 570 | Application is shutting down | HOST_ACTION_FAILED ⚠ fallback |
-| 572 | An operation is still finishing. Use STOP to cancel. | HOST_OPERATION_BUSY |
-| 574 | P4 is disconnected or status data is stale. Check the connection. | HOST_CONNECTION_LOST |
-| 618 | The operation worker is closed | HOST_ACTION_FAILED ⚠ fallback |
-| 620 | {…} accepted | HOST_ACTION_FAILED ⚠ fallback |
-| 653 | {…} No tactile modules are online. | HOST_ACTION_FAILED ⚠ fallback |
-| 660 | {…} Unload the hand before retrying. | HOST_ACTION_FAILED ⚠ fallback |
-| 668 | Select a device. | HOST_SELECTION_EMPTY |
-| 694 | Connection cancelled | HOST_CANCELLED |
-| 696 | The P4 USB device is no longer uniquely available | HOST_ACTION_FAILED ⚠ fallback |
-| 701 | Connection cancelled | HOST_CANCELLED |
-| 704 | P4 USB identity changed during reconnect | HOST_ACTION_FAILED ⚠ fallback |
-| 707 | Connection cancelled | HOST_CANCELLED |
-| 744 | Connection failed on {…}: {…} | HOST_ACTION_FAILED ⚠ fallback |
-| 763 | Application is shutting down | HOST_ACTION_FAILED ⚠ fallback |
-| 781 | Joint selection is out of range | HOST_SELECTION_EMPTY |
-| 800 | Device is stopped (E-STOP latched); use the top-right Clear Faults button first | ACT-1005 |
-| 807 | {…} cancelled | HOST_CANCELLED |
-| 814 | Control handover was not queued | HOST_OPERATION_BUSY |
-| 818 | P4 did not acknowledge control handover | HOST_OPERATION_BUSY |
-| 827 | P4 did not release the old control owner | HOST_OPERATION_BUSY |
-| 867 | A maintenance or recovery operation owns the device | HOST_OPERATION_BUSY |
-| 878 | Select joints before enabling | HOST_SELECTION_EMPTY |
-| 895 | Enable coordinate recovery failed: {…} | HOST_ACTION_FAILED ⚠ fallback |
-| 897 | Scope setup failed. Check online devices, feedback and calibration. | HOST_ACTION_FAILED ⚠ fallback |
-| 900 | Enable cancelled | HOST_CANCELLED |
-| 921 | Enable preparation was not confirmed by P4 | HOST_ACTION_FAILED ⚠ fallback |
-| 924 | Enable preparation changed before it could be used | HOST_ACTION_FAILED ⚠ fallback |
-| 931 | P4 did not report READY after workspace recovery | HOST_ACTION_FAILED ⚠ fallback |
-| 934 | Enable cancelled | HOST_CANCELLED |
-| 937 | Enable blocked: P4 readiness or mapped feedback changed | HOST_ACTION_FAILED ⚠ fallback |
-| 942 | Enable blocked: J{…} current angle is invalid | HOST_ACTION_FAILED ⚠ fallback |
-| 961 | Enable cancelled | HOST_CANCELLED |
-| 965 | Workspace recovery was not queued | HOST_ACTION_FAILED ⚠ fallback |
-| 968 | Enable cancelled | HOST_CANCELLED |
-| 970 | P4 workspace recovery ACK timed out | HOST_ACTION_FAILED ⚠ fallback |
-| 972 | P4 rejected workspace recovery (ACK={…}) | HOST_ACTION_FAILED ⚠ fallback |
-| 982 | Enable cancelled | HOST_CANCELLED |
-| 983 | P4 workspace recovery result timed out | HOST_RESULT_UNKNOWN |
-| 986 | Enable cancelled or workspace recovery result changed | HOST_CANCELLED |
-| 1004 | P4 workspace recovery failed (reason={…}){…} | HOST_ACTION_FAILED ⚠ fallback |
-| 1034 | Fault clear cancelled | HOST_CANCELLED |
-| 1039 | P4 did not acknowledge RESET. STOP remains pending; check the connection and Diagnostics. | HOST_ACTION_FAILED ⚠ fallback |
-| 1058 | RESET acknowledged, but a fresh stationary P4 status was not confirmed. Check Diagnostics. | HOST_ACTION_FAILED ⚠ fallback |
-| 1061 | Fault clear cancelled by a new STOP | HOST_CANCELLED |
-| 1072 | Targets must contain 21 finite angle values | HOST_SELECTION_EMPTY |
-| 1075 | Select a valid joint scope | HOST_SELECTION_EMPTY |
-| 1079 | Target cancelled | HOST_CANCELLED |
-| 1086 | Select valid joints | HOST_SELECTION_EMPTY |
-| 1096 | An operation is running. Wait for it to finish before authorizing ROS Input. | HOST_OPERATION_BUSY |
-| 1103 | Invalid Manual capture arguments | HOST_ACTION_FAILED ⚠ fallback |
-| 1132 | P4 connection changed; capture the endpoint again. | HOST_ACTION_FAILED ⚠ fallback |
-| 1149 | J{…} raw feedback is invalid or stale. Check the encoder before capturing. | HOST_ACTION_FAILED ⚠ fallback |
-| 1153 | Press STOP and wait until P4 is stationary before capturing Manual endpoints. | HOST_MANUAL_INVALID |
-| 1156 | Capture cancelled | HOST_CANCELLED |
-| 1186 | J{…} not saved: {…} | HOST_ACTION_FAILED ⚠ fallback |
-| 1188 | Manual save cancelled | HOST_CANCELLED |
-| 1204 | Select joints | HOST_SELECTION_EMPTY |
-| 1209 | Manual readback failed | HOST_ACTION_FAILED ⚠ fallback |
-| 1215 | Clear cancelled | HOST_CANCELLED |
-| 1231 | The current operation is still finishing | HOST_OPERATION_BUSY |
-| 1236 | Select joints and connect P4 with fresh status | HOST_SELECTION_EMPTY |
-| 1238 | Control parameters are not applied. Wait for parameter synchronization before calibrating. | HOST_PARAMETERS_PENDING |
-| 1241 | J{…} is missing Manual Min / Max | HOST_MANUAL_MISSING |
-| 1245 | J{…}: {…} | HOST_ACTION_FAILED ⚠ fallback |
-| 1283 | Selected-joint calibration accepted | HOST_ACTION_FAILED ⚠ fallback |
-| 1385 | Motor selection is out of range | HOST_SELECTION_EMPTY |
-| 1390 | Motor scope updated | HOST_ACTION_FAILED ⚠ fallback |
-| 1408 | P4 is still scanning the servo buses; wait for the scan to finish. | HOST_MOTORS_NOT_READY |
-| 1412 | Servo feedback is not available yet; wait for the next feedback frame. | HOST_MOTORS_NOT_READY |
-| 1418 | Motor position feedback is not fresh; wait for the next feedback frame. | HOST_MOTORS_NOT_READY |
-| 1424 | Select motors before enabling | HOST_SELECTION_EMPTY |
-| 1436 | Motor scope setup failed | HOST_MOTORS_NOT_READY |
-| 1439 | Select motors; enable was not submitted | HOST_SELECTION_EMPTY |
-| 1481 | Motors are online but their configuration check has not finished. Check the motor bus and retry. | HOST_MOTORS_NOT_READY |
-| 1485 | ABS zero requires the original connected P4 device | HOST_MOTORS_NOT_READY |
-| 1503 | ABS zero cancelled before stopping | HOST_CANCELLED |
-| 1514 | P4 stop/owner release was not confirmed; ABS zero was not sent | HOST_ACTION_FAILED ⚠ fallback |
-| 1516 | P4 device identity changed; ABS zero was not sent | HOST_ACTION_FAILED ⚠ fallback |
-| 1559 | ABS zero may have completed; new trusted feedback/JSON save is unconfirmed. No automatic retry. | HOST_RESULT_UNKNOWN |
-| 1561 | ABS zero partly completed (saved mask=0x{…}); {…} | HOST_RESULT_PARTIAL |
-| 1578 | Waiting for motor firmware and configuration checks | HOST_MOTORS_NOT_READY |
-| 1581 | No online, routable motors to initialize. Check the motor buses. | HOST_MOTORS_NOT_READY |
-| 1594 | Select motors | HOST_SELECTION_EMPTY |
-| 1604 | Select joints before releasing their tendons | HOST_SELECTION_EMPTY |
-| 1631 | Calibration file exceeds 10 MB | HOST_ACTION_FAILED ⚠ fallback |
-| 1643 | Calibration preview cancelled | HOST_CANCELLED |
-| 1654 | Import requires a validated file and fresh, idle P4 connection | HOST_ACTION_FAILED ⚠ fallback |
-| 1656 | Control parameters are not applied. Wait for parameter synchronization before loading calibration. | HOST_PARAMETERS_PENDING |
-| 1689 | Calibration import started | HOST_ACTION_FAILED ⚠ fallback |
-| 1696 | Motor scope setup failed | HOST_MOTORS_NOT_READY |
-| 1699 | Direct control cancelled | HOST_CANCELLED |
-| 1705 | Direct control cancelled | HOST_CANCELLED |
-| 1710 | Current ABS is stale or untrusted | HOST_MOTORS_NOT_READY |
-| 1722 | Motor target send failed | HOST_ACTION_FAILED ⚠ fallback |
-| 1730 | P4 rejected motor target (reason={…}, mask=0x{…}) | HOST_ACTION_FAILED ⚠ fallback |
-| 1732 | Motor execution confirmation timed out | HOST_ACTION_FAILED ⚠ fallback |
-| 1740 | Select joints explicitly before playing a motion | HOST_SELECTION_EMPTY |
-| 1744 | Playback cancelled | HOST_CANCELLED |
-| 1746 | Replay is not running | HOST_ACTION_FAILED ⚠ fallback |
-| 1753 | Playback startup cancelled | HOST_CANCELLED |
-| 1760 | Stop Save Data before changing the recording scope | HOST_ACTION_FAILED ⚠ fallback |
-| 1763 | Select at least one CSV table to save | HOST_SELECTION_EMPTY |
+| 242 | Wait for calibration to finish before changing control parameters | HOST_OPERATION_BUSY |
+| 249 | Parameters saved; P4 synchronization pending until idle | HOST_ACTION_FAILED ⚠ fallback |
+| 261 | Parameters saved; P4 synchronization pending until idle | HOST_ACTION_FAILED ⚠ fallback |
+| 266 | Wait for calibration to finish before changing control parameters | HOST_OPERATION_BUSY |
+| 273 | Default parameters restored; P4 synchronization pending until idle | HOST_ACTION_FAILED ⚠ fallback |
+| 289 | Parameter synchronization cancelled by STOP | HOST_CANCELLED |
+| 293 | Parameters changed during synchronization; apply the new revision first | HOST_ACTION_FAILED ⚠ fallback |
+| 428 | Missing operation id | HOST_ACTION_FAILED ⚠ fallback |
+| 434 | Calibration alert acknowledged | HOST_ACTION_FAILED ⚠ fallback |
+| 435 | Operation has no calibration alert | HOST_ACTION_FAILED ⚠ fallback |
+| 436 | Unknown operation | HOST_ACTION_FAILED ⚠ fallback |
+| 452 | Cleared {…} error records | HOST_ACTION_FAILED ⚠ fallback |
+| 489 | Replay service is not running | HOST_ACTION_FAILED ⚠ fallback |
+| 574 | Application is shutting down | HOST_ACTION_FAILED ⚠ fallback |
+| 576 | An operation is still finishing. Use STOP to cancel. | HOST_OPERATION_BUSY |
+| 578 | P4 is disconnected or status data is stale. Check the connection. | HOST_CONNECTION_LOST |
+| 622 | The operation worker is closed | HOST_ACTION_FAILED ⚠ fallback |
+| 624 | {…} accepted | HOST_ACTION_FAILED ⚠ fallback |
+| 657 | {…} No tactile modules are online. | HOST_ACTION_FAILED ⚠ fallback |
+| 664 | {…} Unload the hand before retrying. | HOST_ACTION_FAILED ⚠ fallback |
+| 672 | Select a device. | HOST_SELECTION_EMPTY |
+| 698 | Connection cancelled | HOST_CANCELLED |
+| 700 | The P4 USB device is no longer uniquely available | HOST_ACTION_FAILED ⚠ fallback |
+| 705 | Connection cancelled | HOST_CANCELLED |
+| 708 | P4 USB identity changed during reconnect | HOST_ACTION_FAILED ⚠ fallback |
+| 711 | Connection cancelled | HOST_CANCELLED |
+| 748 | Connection failed on {…}: {…} | HOST_ACTION_FAILED ⚠ fallback |
+| 767 | Application is shutting down | HOST_ACTION_FAILED ⚠ fallback |
+| 785 | Joint selection is out of range | HOST_SELECTION_EMPTY |
+| 804 | Device is stopped (E-STOP latched); use the top-right Clear Faults button first | ACT-1005 |
+| 811 | {…} cancelled | HOST_CANCELLED |
+| 818 | Control handover was not queued | HOST_OPERATION_BUSY |
+| 822 | P4 did not acknowledge control handover | HOST_OPERATION_BUSY |
+| 831 | P4 did not release the old control owner | HOST_OPERATION_BUSY |
+| 871 | A maintenance or recovery operation owns the device | HOST_OPERATION_BUSY |
+| 882 | Select joints before enabling | HOST_SELECTION_EMPTY |
+| 899 | Enable coordinate recovery failed: {…} | HOST_ACTION_FAILED ⚠ fallback |
+| 901 | Scope setup failed. Check online devices, feedback and calibration. | HOST_ACTION_FAILED ⚠ fallback |
+| 904 | Enable cancelled | HOST_CANCELLED |
+| 925 | Enable preparation was not confirmed by P4 | HOST_ACTION_FAILED ⚠ fallback |
+| 928 | Enable preparation changed before it could be used | HOST_ACTION_FAILED ⚠ fallback |
+| 935 | P4 did not report READY after workspace recovery | HOST_ACTION_FAILED ⚠ fallback |
+| 938 | Enable cancelled | HOST_CANCELLED |
+| 941 | Enable blocked: P4 readiness or mapped feedback changed | HOST_ACTION_FAILED ⚠ fallback |
+| 946 | Enable blocked: J{…} current angle is invalid | HOST_ACTION_FAILED ⚠ fallback |
+| 965 | Enable cancelled | HOST_CANCELLED |
+| 969 | Workspace recovery was not queued | HOST_ACTION_FAILED ⚠ fallback |
+| 972 | Enable cancelled | HOST_CANCELLED |
+| 974 | P4 workspace recovery ACK timed out | HOST_ACTION_FAILED ⚠ fallback |
+| 976 | P4 rejected workspace recovery (ACK={…}) | HOST_ACTION_FAILED ⚠ fallback |
+| 986 | Enable cancelled | HOST_CANCELLED |
+| 987 | P4 workspace recovery result timed out | HOST_RESULT_UNKNOWN |
+| 990 | Enable cancelled or workspace recovery result changed | HOST_CANCELLED |
+| 1008 | P4 workspace recovery failed (reason={…}){…} | HOST_ACTION_FAILED ⚠ fallback |
+| 1038 | Fault clear cancelled | HOST_CANCELLED |
+| 1043 | P4 did not acknowledge RESET. STOP remains pending; check the connection and Diagnostics. | HOST_ACTION_FAILED ⚠ fallback |
+| 1062 | RESET acknowledged, but a fresh stationary P4 status was not confirmed. Check Diagnostics. | HOST_ACTION_FAILED ⚠ fallback |
+| 1065 | Fault clear cancelled by a new STOP | HOST_CANCELLED |
+| 1076 | Targets must contain 21 finite angle values | HOST_SELECTION_EMPTY |
+| 1079 | Select a valid joint scope | HOST_SELECTION_EMPTY |
+| 1083 | Target cancelled | HOST_CANCELLED |
+| 1090 | Select valid joints | HOST_SELECTION_EMPTY |
+| 1100 | An operation is running. Wait for it to finish before authorizing ROS Input. | HOST_OPERATION_BUSY |
+| 1107 | Invalid Manual capture arguments | HOST_ACTION_FAILED ⚠ fallback |
+| 1136 | P4 connection changed; capture the endpoint again. | HOST_ACTION_FAILED ⚠ fallback |
+| 1153 | J{…} raw feedback is invalid or stale. Check the encoder before capturing. | HOST_ACTION_FAILED ⚠ fallback |
+| 1157 | Press STOP and wait until P4 is stationary before capturing Manual endpoints. | HOST_MANUAL_INVALID |
+| 1160 | Capture cancelled | HOST_CANCELLED |
+| 1190 | J{…} not saved: {…} | HOST_ACTION_FAILED ⚠ fallback |
+| 1192 | Manual save cancelled | HOST_CANCELLED |
+| 1208 | Select joints | HOST_SELECTION_EMPTY |
+| 1213 | Manual readback failed | HOST_ACTION_FAILED ⚠ fallback |
+| 1219 | Clear cancelled | HOST_CANCELLED |
+| 1235 | The current operation is still finishing | HOST_OPERATION_BUSY |
+| 1240 | Select joints and connect P4 with fresh status | HOST_SELECTION_EMPTY |
+| 1242 | Control parameters are not applied. Wait for parameter synchronization before calibrating. | HOST_PARAMETERS_PENDING |
+| 1245 | J{…} is missing Manual Min / Max | HOST_MANUAL_MISSING |
+| 1249 | J{…}: {…} | HOST_ACTION_FAILED ⚠ fallback |
+| 1287 | Selected-joint calibration accepted | HOST_ACTION_FAILED ⚠ fallback |
+| 1389 | Motor selection is out of range | HOST_SELECTION_EMPTY |
+| 1394 | Motor scope updated | HOST_ACTION_FAILED ⚠ fallback |
+| 1412 | P4 is still scanning the servo buses; wait for the scan to finish. | HOST_MOTORS_NOT_READY |
+| 1416 | Servo feedback is not available yet; wait for the next feedback frame. | HOST_MOTORS_NOT_READY |
+| 1422 | Motor position feedback is not fresh; wait for the next feedback frame. | HOST_MOTORS_NOT_READY |
+| 1428 | Select motors before enabling | HOST_SELECTION_EMPTY |
+| 1440 | Motor scope setup failed | HOST_MOTORS_NOT_READY |
+| 1443 | Select motors; enable was not submitted | HOST_SELECTION_EMPTY |
+| 1485 | Motors are online but their configuration check has not finished. Check the motor bus and retry. | HOST_MOTORS_NOT_READY |
+| 1489 | ABS zero requires the original connected P4 device | HOST_MOTORS_NOT_READY |
+| 1507 | ABS zero cancelled before stopping | HOST_CANCELLED |
+| 1518 | P4 stop/owner release was not confirmed; ABS zero was not sent | HOST_ACTION_FAILED ⚠ fallback |
+| 1520 | P4 device identity changed; ABS zero was not sent | HOST_ACTION_FAILED ⚠ fallback |
+| 1563 | ABS zero may have completed; new trusted feedback/JSON save is unconfirmed. No automatic retry. | HOST_RESULT_UNKNOWN |
+| 1565 | ABS zero partly completed (saved mask=0x{…}); {…} | HOST_RESULT_PARTIAL |
+| 1582 | Waiting for motor firmware and configuration checks | HOST_MOTORS_NOT_READY |
+| 1585 | No online, routable motors to initialize. Check the motor buses. | HOST_MOTORS_NOT_READY |
+| 1598 | Select motors | HOST_SELECTION_EMPTY |
+| 1608 | Select joints before releasing their tendons | HOST_SELECTION_EMPTY |
+| 1635 | Calibration file exceeds 10 MB | HOST_ACTION_FAILED ⚠ fallback |
+| 1647 | Calibration preview cancelled | HOST_CANCELLED |
+| 1658 | Import requires a validated file and fresh, idle P4 connection | HOST_ACTION_FAILED ⚠ fallback |
+| 1660 | Control parameters are not applied. Wait for parameter synchronization before loading calibration. | HOST_PARAMETERS_PENDING |
+| 1693 | Calibration import started | HOST_ACTION_FAILED ⚠ fallback |
+| 1700 | Motor scope setup failed | HOST_MOTORS_NOT_READY |
+| 1703 | Direct control cancelled | HOST_CANCELLED |
+| 1709 | Direct control cancelled | HOST_CANCELLED |
+| 1714 | Current ABS is stale or untrusted | HOST_MOTORS_NOT_READY |
+| 1726 | Motor target send failed | HOST_ACTION_FAILED ⚠ fallback |
+| 1734 | P4 rejected motor target (reason={…}, mask=0x{…}) | HOST_ACTION_FAILED ⚠ fallback |
+| 1736 | Motor execution confirmation timed out | HOST_ACTION_FAILED ⚠ fallback |
+| 1744 | Select joints explicitly before playing a motion | HOST_SELECTION_EMPTY |
+| 1748 | Playback cancelled | HOST_CANCELLED |
+| 1750 | Replay is not running | HOST_ACTION_FAILED ⚠ fallback |
+| 1757 | Playback startup cancelled | HOST_CANCELLED |
+| 1764 | Stop Save Data before changing the recording scope | HOST_ACTION_FAILED ⚠ fallback |
+| 1767 | Select at least one CSV table to save | HOST_SELECTION_EMPTY |
 
 ## desktop/core/core_logic.py
 

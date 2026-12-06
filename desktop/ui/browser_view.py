@@ -293,7 +293,7 @@ def build_page(hand, palm=None):
         errors_table = table([('time', 'Time / Status'), ('scope', 'Scope'),
                               ('title', 'Problem'), ('detail', 'Detail')], 'id')
         with ui.row().classes('w-full justify-between items-center'):
-            clear_errors = ui.button('Clear failed operations', on_click=lambda: (
+            clear_errors = ui.button('Clear failed operations and P4 history', on_click=lambda: (
                 pending_calibration_alerts.clear(), act(hand.clear_operation_errors))).props('dense flat')
             ui.button('Close', on_click=errors_dialog.close).props('dense')
 
@@ -337,16 +337,16 @@ def build_page(hand, palm=None):
             issue = op.get('user_issue') or operation_issue(message, scope=op.get('scope') or 'System').to_dict()
             details = {'original_message': message} | (issue.get('details') or {})
             add(f"operation:{op['operation_id']}", op.get('time', ''), dict(issue, details=details))
-        for issue in issues:
-            if issue['status'] == 'History':
-                add(f"history:{issue['category']}", 'P4 history', issue)
+        history = [issue for issue in issues if issue['status'] == 'History']
+        for issue in history:
+            add(f"history:{issue['category']}", 'P4 history', issue)
         set_rows(errors_table, rows)
         set_text('errors', errors_button, f'Errors ({len(rows)})')
         if rows:
             errors_button.props('color=negative')
         else:
             errors_button.props(remove='color')
-        set_enabled('errors-clear', clear_errors, bool(failed))
+        set_enabled('errors-clear', clear_errors, bool(failed or history))
 
     def refresh_firmware_alerts(snapshot):
         device = snapshot.get('motor_firmware_device')

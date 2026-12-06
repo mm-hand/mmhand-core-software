@@ -1314,7 +1314,7 @@ def test_errors_detail_keeps_each_failure_and_device_evidence(page, monkeypatch)
     from desktop.core.user_issues import operation_issue, snapshot_issues
 
     hand, client = page
-    state = hand.get_state_snapshot()
+    state = hand._controller.current_state
     state.safety_event_history = [dict(rule_id=3106, motor_channel=6, sequence=17)]
     original_snapshot = hand.application_snapshot
 
@@ -1322,7 +1322,8 @@ def test_errors_detail_keeps_each_failure_and_device_evidence(page, monkeypatch)
         current = original_snapshot(**kwargs)
         for row in current['joints'][:2]:
             row['encoder'] = 'FAULT'
-        current['user_issues'] = snapshot_issues(state, current, fresh=True)
+        current['user_issues'] = [issue for issue in snapshot_issues(state, current, fresh=True)
+                                  if issue['status'] == 'Current issue'] + current['user_issues']
         return current
 
     monkeypatch.setattr(hand, 'application_snapshot', snapshot)
@@ -1365,15 +1366,24 @@ def test_errors_detail_keeps_each_failure_and_device_evidence(page, monkeypatch)
                 ('J00', 'CTL-2003', 2003), ('J01', 'CTL-2003', 2003)]
     assert evidence(table.rows[-1])['evidence'][0]['sequence'] == 17
 
-    clear = button(client, 'Clear failed operations')
+    clear = button(client, 'Clear failed operations and P4 history')
+    refresh = next(e for e in client.elements.values() if isinstance(e, ui.timer)
+                   and getattr(e.callback, '__qualname__', '') == 'build_page.<locals>.refresh').callback
     assert clear.enabled
     click(clear)
-    next(e for e in client.elements.values() if isinstance(e, ui.timer)
-         and getattr(e.callback, '__qualname__', '') == 'build_page.<locals>.refresh').callback()
-    assert not clear.enabled and errors.text == 'Errors (2)'
-    assert [row['time'] for row in table.rows] == ['Current issue', 'P4 history']
+    refresh()
+    assert not clear.enabled and errors.text == 'Errors (1)'
+    assert [row['time'] for row in table.rows] == ['Current issue']
+    assert original_snapshot()['diagnostics']['safety_events'][0]['sequence'] == 17
     element_event(detail, 'click', op1['id'])
     assert sum(e.value for e in client.elements.values() if isinstance(e, ui.dialog)) == 1
+
+    state.safety_event_history.append(dict(rule_id=3106, motor_channel=6, sequence=18))
+    refresh()
+    assert clear.enabled and evidence(table.rows[-1])['evidence'][0]['sequence'] == 18
+    click(clear)
+    refresh()
+    assert not clear.enabled and errors.text == 'Errors (1)'
 
 
 def test_diagnostics_retains_operation_history_and_hardware_panels(page):

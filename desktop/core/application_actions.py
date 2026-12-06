@@ -186,6 +186,7 @@ class ApplicationActions(IdResetActions):
         self._p4_reconnect_identity = None
         self._p4_reconnect_at = None
         self._application_operations = deque(maxlen=64)
+        self._dismissed_p4_history = ()
         self._manual_drafts = {}
         self._manual_capture_status = {}
         self._manual_saved_pairs = {}
@@ -438,14 +439,17 @@ class ApplicationActions(IdResetActions):
         log_session('APP', message)
 
     def clear_operation_errors(self):
-        """只删除失败记录，供报错历史里的 Clear errors 使用；不动成功历史和设备状态。"""
+        """Dismiss Errors history without changing live P4 state or diagnostic evidence."""
+        history = self.get_state_snapshot().safety_event_history
         with self._application_lock:
             removed = sum(1 for item in self._application_operations if item.get('status') == 'FAILED')
             self._application_operations = deque(
                 (item for item in self._application_operations if item.get('status') != 'FAILED'),
                 maxlen=self._application_operations.maxlen)
-        log_session('APP', f'Cleared {removed} failed operation records')
-        return OperationResult(True, None, f'Cleared {removed} error records')
+            dismissed = sum(event not in self._dismissed_p4_history for event in history)
+            self._dismissed_p4_history = tuple(history)
+        log_session('APP', f'Cleared {removed} failed operation records and dismissed {dismissed} P4 events')
+        return OperationResult(True, None, f'Cleared {removed + dismissed} error records')
 
     def record_operation_issue(self, message, *, name='Request rejected', scope='System'):
         """Persist a synchronous rejection for the same Details/history as async failures."""
@@ -1957,4 +1961,7 @@ class ApplicationActions(IdResetActions):
             }
             snapshot['id_reset'] = self.id_reset_snapshot(fresh=fresh and connection_unchanged,
                                                          connection_generation=connection_generation)
+            if self._dismissed_p4_history:
+                state.safety_event_history = [event for event in state.safety_event_history
+                                              if event not in self._dismissed_p4_history]
             return enrich_snapshot(self, state, snapshot, now, fresh)
