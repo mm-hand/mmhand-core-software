@@ -11,8 +11,8 @@ and System Log. `web/` has one ordinary build/refresh module per page, and
 separate frontend project is used.
 
 Calibration / Joint Calibration is the default page. Main tabs are Calibration,
-Control, Plot and Settings. Calibration contains Joint, Contact and Motor
-Calibration; Control contains Feedback Control, Direct Control and Replay; Plot
+Control, Plot and Settings. Calibration contains Joint, optional Contact, optional
+Visual and Motor Calibration, in that order. Control contains Feedback Control, Direct Control and Replay; Plot
 contains Hand and Curves; Settings contains Renumber Motor,
 Control Parameters and Diagnostics. Plot > Hand splits the preview left/right:
 the left pane is the interactive URDF pose scene (gray current pose, light-green
@@ -60,6 +60,27 @@ ROS2 and replay stay independent of UI.
 - Joint Calibration captures Manual Min/Max, loads a calibration bundle and
   releases tendons. It shows Manual/URDF/JSON status only; automatic and motor
   calibration status belongs to Motor Calibration.
+- Contact Calibration records synchronized pressure from two tactile pads on
+  different fingers. Connect P4 and S3 over USB, complete Joint Calibration,
+  and keep P4 idle. Zero the unloaded sensors, start recording, then slide one
+  pad along the other and lift. Each completed slide includes a measured release.
+- Visual Calibration needs a D435 and `python -m pip install pyrealsense2` in the
+  console's Python environment. Use 50 mm AprilTag 36h11 black borders on the
+  original mounts, with the same print orientation. Connect Camera, select the
+  palm and any fingertips by their visible IDs, and Start Recording with P4 idle
+  after Joint Calibration. Move the selected fingers slowly by hand, then Stop
+  Recording and Solve. Only the left IR image is shown; both eyes measure pose.
+  Gray and light-blue hands show before/after FK with the same encoder readings.
+  A lower-bandwidth USB connection can use 640×480 dual IR. Recording needs
+  SDK global frame timestamps; a system-time-only stream can be previewed but
+  not recorded. Check the USB connection and camera metadata support if needed.
+  Vary the joint angles; a low fit error need not identify every parameter.
+- Contact and Visual use the same unconstrained LM. Visual fits fingertip position
+  and full rotation relative to the palm and reports errors on the last part of
+  the recording. Save stores the fitted joints on this PC; the last save for a
+  joint wins. Motor Calibration applies only values accepted by its existing
+  mapping checks. Clear Optional Calibration on the Contact page clears both
+  methods' saved results without commanding motors.
 - Motor Calibration runs the host automatic calibration and shows Auto
   Min/Max/Span plus return-offset/travel-shortfall diagnostics.
 - Feedback Control and Direct Control own one control mode each. Pressing

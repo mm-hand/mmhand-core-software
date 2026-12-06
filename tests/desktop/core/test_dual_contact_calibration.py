@@ -151,7 +151,7 @@ def test_dual_long_feedback_gap_still_discards_unfinished_trajectory(dual_feedba
     assert capture.pair is None and not capture.samples
 
 
-def test_joint_coverage_needs_separated_angles_and_uses_only_feasible_link_contacts():
+def test_joint_coverage_uses_contact_angles_without_nominal_ranges():
     mappings = contact.initial_mappings()
 
     def event(angle, *, touching=True, invalid=False):
@@ -166,7 +166,8 @@ def test_joint_coverage_needs_separated_angles_and_uses_only_feasible_link_conta
     assert dual.joint_coverage(repeated, mappings) == one
     assert one[13].span == 0 and 0 < one[13].progress < .25
     assert one[15].progress == 0
-    assert dual.joint_coverage([*repeated, event(72, touching=False), event(6, invalid=True)], mappings) == one
+    assert dual.joint_coverage([*repeated, event(72, touching=False)], mappings) == one
+    assert dual.joint_coverage([*repeated, event(6, invalid=True)], mappings)[13].span == pytest.approx(34)
 
     close = dual.joint_coverage([same, event(43), event(48)], mappings)[13]
     wide = dual.joint_coverage([same, event(43), event(70)], mappings)[13]
@@ -176,62 +177,28 @@ def test_joint_coverage_needs_separated_angles_and_uses_only_feasible_link_conta
     assert complete.progress == 1 and complete.target == pytest.approx(26)
 
 
-def test_dual_excludes_incompatible_samples_in_recorded_order():
+@pytest.mark.parametrize('geometry', [False, True])
+def test_dual_keeps_samples_and_fits_without_parameter_bounds(monkeypatch, geometry):
     mappings = contact.initial_mappings()
-    base = contact._geometry_from_mappings(mappings)
-    k = base[20, 5]
-    positive = sample(0, True, -16 / k)
-    conflicting = sample(1, True, 4000 + 16 / k)
-    impossible = sample(1, True, -40 / k)
-    release = sample(1, False)
-    assert dual._constrain_samples([conflicting, release], base)[1] == [1, 2]
-    assert dual._constrain_samples([positive, release], base)[1] == [1, 2]
-    _, kept, excluded, _ = dual._constrain_samples([positive, conflicting, impossible, release], base)
-    assert kept == [1, 4]
-    assert [(row['sample'], row['joints']) for row in excluded] == [(2, [20]), (3, [20])]
-    with pytest.raises(ValueError, match='valid contact and release'):
-        dual.solve_dual_contact([impossible, release], mappings)
-
-
-@pytest.mark.parametrize('joint_fit', [False, True])
-def test_every_dual_trial_respects_bounds(monkeypatch, joint_fit):
-    mappings = contact.initial_mappings()
-    base = contact._geometry_from_mappings(mappings)
-    k = mappings[20]['k']
-    events = [sample(0, True, -16 / k), sample(0, True, -15 / k), sample(0, False, 3800)]
-    counts = np.array([event['c'] for event in events])
-    lo, hi = np.array([contact.get_spec(i).urdf_range_deg for i in range(21)]).T
+    events = [sample(0, True, -40 / mappings[20]['k']), sample(0, False, 4000)]
     predict = dual._predict
-    minimize = contact._levenberg_marquardt
-    during_fit = False
-    evaluated = 0
 
-    def fit(*args, **kwargs):
-        nonlocal during_fit
-        during_fit = True
-        try:
-            return minimize(*args, **kwargs)
-        finally:
-            during_fit = False
+    def check(model, clouds, data, params):
+        np.testing.assert_array_equal(data[0], [event['c'] for event in events])
+        return predict(model, clouds, data, params)
 
-    def check(model, clouds, data, geometry):
-        nonlocal evaluated
-        if during_fit:
-            evaluated += 1
-            theta = contact.model_angles(counts, geometry[:, 5], geometry[:, 6])
-            assert np.all(theta >= lo - 10 - 1e-9) and np.all(theta <= hi + 10 + 1e-9)
-            assert np.all(np.linalg.norm(geometry[:, :3], axis=1) <= .003 + 1e-12)
-            assert np.all(abs(geometry[:, 3:5]) <= np.deg2rad(5))
-            assert np.all(abs(geometry[:, 5] / base[:, 5] - 1) <= .10)
-            assert np.all(abs(geometry[:, 6] - lo) <= 5)
-            assert np.all(abs(4000 * geometry[:, 5] + geometry[:, 6] - hi) <= 5)
-        return predict(model, clouds, data, geometry)
+    def lm(residual, x, steps, iterations):
+        trial = x + .1
+        assert np.isfinite(residual(trial)).all()
+        return trial, 1
 
-    monkeypatch.setattr(contact, '_levenberg_marquardt', fit)
     monkeypatch.setattr(dual, '_predict', check)
-    monkeypatch.setattr(contact, '_prior', lambda *_: pytest.fail('legacy prior used'))
-    monkeypatch.setattr(contact, '_revert_out_of_range', lambda *_: pytest.fail('legacy rollback used'))
-    result = dual.solve_dual_contact(events, mappings, optimize_geometry=joint_fit)
-    assert evaluated > 10 and not result['excluded']
-    if not joint_fit:
-        assert result['origins'] == {}
+    monkeypatch.setattr(contact, '_levenberg_marquardt', lm)
+    result = dual.solve_dual_contact(events, mappings, optimize_geometry=geometry)
+    assert result['k'][20] == pytest.approx(mappings[20]['k'] + .1)
+    assert bool(result['origins']) == geometry
+
+
+def test_dual_rejects_nonfinite_encoder_data():
+    with pytest.raises(ValueError, match='finite encoder counts'):
+        dual.solve_dual_contact([sample(0, True, float('nan')), sample(0, False)], contact.initial_mappings())

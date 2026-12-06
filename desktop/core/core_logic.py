@@ -2136,9 +2136,17 @@ class HandController:
         if not self.comm:
             return empty._replace(message="serial not connected")
         try:
-            _ = self.calibration_data_identity
+            connected_id = self.calibration_data_identity.get("device_id")
+            path = self.calibration_snapshot_path
+            saved_id = read_snapshot(path).get("device_id") if connected_id and path.exists() else None
         except CalibrationSnapshotError as exc:
             return empty._replace(message=str(exc))
+        if saved_id and saved_id != connected_id:
+            return empty._replace(message=IssueMessage(
+                "Active calibration bundle belongs to another P4",
+                "HOST_CALIBRATION_DEVICE_MISMATCH",
+                detail=f"Bundle P4: {saved_id}. Connected P4: {connected_id}.",
+            ))
 
         pending_mask, refusal = self._manual_prepare_scope(motor_mask, requested_mask, empty)
         if refusal is not None:

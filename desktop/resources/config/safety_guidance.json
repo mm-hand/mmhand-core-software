@@ -1082,6 +1082,16 @@
         "Open Motor Calibration and calibrate the affected joints."
       ]
     },
+    "HOST_CALIBRATION_DEVICE_MISMATCH": {
+      "title": "Load a calibration bundle for the connected P4",
+      "category": "calibration",
+      "impact": "The active calibration bundle belongs to another P4. The tendon release was blocked before motor zeroing.",
+      "steps": [
+        "Back up the existing bundle. Do not edit its device ID.",
+        "Open Joint Calibration > Load Joint & Motor Calibration and choose the bundle for the connected P4.",
+        "If you have no matching bundle, close the app, move the old bundle out of the active slot, and recalibrate this P4."
+      ]
+    },
     "HOST_CALIBRATION_MISSING": {
       "title": "Selected joints need calibration data",
       "category": "calibration",

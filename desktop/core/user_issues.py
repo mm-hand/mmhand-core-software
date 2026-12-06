@@ -121,6 +121,7 @@ def operation_issue(message, *, scope='System', diagnostic_reason=None, details=
         (('select joints', 'select motors', 'select at least', 'scope is empty'), 'HOST_SELECTION_EMPTY'),
         (('manual endpoints', 'manual raw value'), 'HOST_MANUAL_INVALID'),
         (('missing manual min', 'manual calibration missing', 'manual reference missing'), 'HOST_MANUAL_MISSING'),
+        (('active calibration bundle belongs to another p4',), 'HOST_CALIBRATION_DEVICE_MISMATCH'),
         (('motor calibration missing', 'auto calibration missing', 'v4 calibration fields missing'), 'HOST_CALIBRATION_MISSING'),
         (('outside the allowed', 'outside [urdf', 'outside the safe', 'would require clamping'), 'HOST_TARGET_INVALID'),
         (('no online, routable motors', 'configuration check has not finished',
@@ -218,13 +219,6 @@ def snapshot_issues(state, snapshot, *, fresh):
                                               details={'calibration_result': result}).to_dict())
     if snapshot.get('stop_latched'):
         current.insert(0, rule_issue(1005, status='Current issue', details={'source': 'app_stop_request'}).to_dict())
-    # Keep separate failures when the controller does not report enough state to
-    # tell whether an old event has recovered. Silence is never treated as recovery.
-    for operation in snapshot.get('operations', [])[-10:]:
-        if operation.get('status') == 'FAILED':
-            issue = operation.get('user_issue') or operation_issue(operation.get('message', ''),
-                scope=operation.get('scope', 'System')).to_dict()
-            current.append(deepcopy(issue))
     for event in state.safety_event_history[-20:]:
         current.append(rule_issue(event['rule_id'],
             scope=_scope(event.get('motor_channel', 255), event.get('joint_index', 255)),

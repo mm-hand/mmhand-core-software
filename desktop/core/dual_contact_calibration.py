@@ -6,7 +6,6 @@
 from collections import deque
 from dataclasses import dataclass
 from functools import lru_cache
-import math
 
 import numpy as np
 
@@ -20,28 +19,11 @@ PRESSURE_MARGIN = 3
 CONTACT_STEP_M = .001
 JOINT_STEP_DEG = 3.0
 COVERAGE_STEP_DEG = 5.0
-TRANSLATION_LIMIT_M = .003
-TILT_LIMIT_RAD = math.radians(5)
-ANGLE_MARGIN_DEG = 10.0
-# Leave room for the firmware's float32 mapping and endpoint checks.
-ENDPOINT_LIMIT_DEG = contact.CLAMP_B_DEG - 1e-4
-SLOPE_LIMIT = contact.CLAMP_K_REL - 1e-6
 
 
 @lru_cache(maxsize=1)
 def _sensor_joint_paths():
-    model = contact.Kinematics(DEFAULT_URDF_PATH)
-    parents = {joint['child']: joint for joint in model.joints}
-    paths = []
-    for name in contact.CONTACT_LINKS:
-        path, link = [], model.link_index[name]
-        while link in parents:
-            joint = parents[link]
-            if joint['index'] is not None:
-                path.append(joint['index'])
-            link = joint['parent']
-        paths.append(tuple(path))
-    return tuple(paths)
+    return contact.sensor_joint_paths(contact.Kinematics(DEFAULT_URDF_PATH))
 
 
 def pair_joints(pair):
@@ -254,67 +236,9 @@ def _predict(model, clouds, data, geometry):
     return gaps, a - b
 
 
-def _encoder_region(span, minimum, maximum):
-    """Return the feasible interval of relative slope changes and offset inequalities."""
-    # Work with k/k0 - 1 and b - b0. Manual Min/Max map to 0 and span relative to b0.
-    zero = np.zeros_like(span)
-    low = np.stack((zero - ENDPOINT_LIMIT_DEG, zero - ENDPOINT_LIMIT_DEG, -ANGLE_MARGIN_DEG - minimum))
-    high = np.stack((zero + ENDPOINT_LIMIT_DEG, zero + ENDPOINT_LIMIT_DEG, span + ANGLE_MARGIN_DEG - maximum))
-    low_slope = np.stack((zero, -span, -minimum))
-    high_slope = np.stack((zero, -span, -maximum))
-    # For each lower/upper offset pair, low(s) <= high(s) bounds the same scalar s.
-    slope = low_slope[:, None] - high_slope[None, :]
-    rhs = high[None, :] - low[:, None]
-    crossing = np.divide(rhs, slope, out=np.zeros_like(rhs), where=slope != 0)
-    k_min = np.maximum(-SLOPE_LIMIT, np.where(slope < 0, crossing, -np.inf).max(axis=(0, 1)))
-    k_max = np.minimum(SLOPE_LIMIT, np.where(slope > 0, crossing, np.inf).min(axis=(0, 1)))
-    impossible = (k_min > k_max) | ((slope == 0) & (rhs < 0)).any(axis=(0, 1))
-    return k_min, k_max, low, high, low_slope, high_slope, impossible
-
-
 @lru_cache(maxsize=1)
 def _joint_limits():
     return np.asarray([contact.get_spec(i).urdf_range_deg for i in range(21)]).T
-
-
-def _filter_samples(events, slopes):
-    low, high = _joint_limits()
-    span = high - low
-    minimum, maximum = np.zeros(21), span.copy()
-    region = _encoder_region(span, minimum, maximum)
-    if not events:
-        return [], [], region
-    counts = np.asarray([event['c'] for event in events], float)
-    if counts.shape != (len(events), 21):
-        raise ValueError('Contact samples need 21 encoder counts.')
-    kept, excluded = [], []
-    for number, (event, sample) in enumerate(zip(events, counts * slopes), 1):
-        bad = ~np.isfinite(sample)
-        reason = 'invalid encoder count'
-        if not bad.any() and (np.any(sample < minimum) or np.any(sample > maximum)):
-            lo, hi = np.minimum(minimum, sample), np.maximum(maximum, sample)
-            candidate = _encoder_region(span, lo, hi)
-            bad = candidate[-1]
-            reason = 'joint angle limit conflicts with the allowed k/b range'
-            if not bad.any():
-                minimum, maximum, region = lo, hi, candidate
-        if bad.any():
-            excluded.append(dict(sample=number, trajectory=event['traj'],
-                                 joints=np.flatnonzero(bad).tolist(), reason=reason))
-        else:
-            kept.append(number)
-    return kept, excluded, region
-
-
-def _constrain_samples(events, base):
-    kept, excluded, region = _filter_samples(events, base[:, 5])
-    trajectories = {}
-    for number in kept:
-        event = events[number - 1]
-        trajectories.setdefault(event['traj'], []).append(event)
-    if {event['y'] for rows in trajectories.values() for event in rows} != {0, 1}:
-        raise ValueError(f'Need a valid contact and release. {len(excluded)} samples excluded.')
-    return list(trajectories.values()), kept, excluded, region
 
 
 @dataclass(frozen=True)
@@ -331,13 +255,13 @@ class JointCoverage:
 
 def joint_coverage(events, mappings):
     slopes, offsets = np.array([(mapping['k'], mapping['b']) for mapping in mappings]).T
-    kept, _, _ = _filter_samples(events, slopes)
     angles = [[] for _ in mappings]
-    for number in kept:
-        event = events[number - 1]
+    for event in events:
         if event['y']:
             for joint in pair_joints(event['pair']):
-                angles[joint].append(event['c'][joint] * slopes[joint] + offsets[joint])
+                angle = float(event['c'][joint]) * slopes[joint] + offsets[joint]
+                if np.isfinite(angle):
+                    angles[joint].append(angle)
 
     low, high = _joint_limits()
     coverage = []
@@ -358,37 +282,30 @@ def joint_coverage(events, mappings):
     return coverage
 
 
-def _project_geometry(geometry, base, region):
-    k_min, k_max, low, high, low_slope, high_slope, _ = region
-    slope = np.clip(geometry[:, 5] / base[:, 5] - 1, k_min, k_max)
-    b_min = np.max(low + low_slope * slope, axis=0)
-    b_max = np.min(high + high_slope * slope, axis=0)
-    geometry[:, 5] = base[:, 5] * (1 + slope)
-    geometry[:, 6] = base[:, 6] + np.clip(geometry[:, 6] - base[:, 6], b_min, b_max)
-    translation = geometry[:, :3]
-    length = np.linalg.norm(translation, axis=1)
-    translation *= (TRANSLATION_LIMIT_M / np.maximum(TRANSLATION_LIMIT_M, length))[:, None]
-    np.clip(geometry[:, 3:5], -TILT_LIMIT_RAD, TILT_LIMIT_RAD, out=geometry[:, 3:5])
-    return geometry
-
-
 def solve_dual_contact(events, mappings, *, optimize_geometry=False):
     model, clouds = contact.Kinematics(DEFAULT_URDF_PATH), contact._clouds()
     base = contact._geometry_from_mappings(mappings)
-    slides, kept, excluded, region = _constrain_samples(events, base)
+    if {event['y'] for event in events} != {0, 1}:
+        raise ValueError('Need a valid contact and release.')
+    counts = np.asarray([event['c'] for event in events], float)
+    if counts.shape != (len(events), 21) or not np.isfinite(counts).all():
+        raise ValueError('Contact samples need 21 finite encoder counts.')
+    trajectories = {}
+    for event in events:
+        trajectories.setdefault(event['traj'], []).append(event)
+    slides = list(trajectories.values())
     train, holdout = split_trajectories(slides)
     if any({event['y'] for rows in group for event in rows} != {0, 1} for group in (train, holdout)):
         train, holdout = slides, []
     data = _observations([event for rows in train for event in rows])
     labels = data[1]
 
-    start = _project_geometry(base.copy(), base, region)
     joints = pair_joints(np.unique(data[2]))
     columns = contact._PARAM_COLUMNS[joints]
     free = (columns if optimize_geometry else columns[:, 5:]).ravel()
 
     def geometry_at(values):
-        geometry = start.copy()
+        geometry = base.copy()
         geometry.ravel()[free] = values
         return geometry
 
@@ -402,16 +319,15 @@ def solve_dual_contact(events, mappings, *, optimize_geometry=False):
         weight = np.sqrt(2 / (np.sqrt(1 + np.sum((u / 2) ** 2, axis=1)) + 1))
         return np.r_[np.sqrt(2 * bce), (u * weight[:, None]).ravel()]
 
-    fitted, used = contact._levenberg_marquardt(residual, start.ravel()[free],
-        contact._STEP_BY_COLUMN[free % 7], contact.SOLVE_ITERATIONS if optimize_geometry else 6,
-        project=lambda values: _project_geometry(geometry_at(values), base, region).ravel()[free])
+    fitted, used = contact._levenberg_marquardt(residual, base.ravel()[free],
+        contact._STEP_BY_COLUMN[free % 7], contact.SOLVE_ITERATIONS if optimize_geometry else 6)
     geometry = geometry_at(fitted)
     evaluation = _observations([event for rows in holdout for event in rows]) if holdout else data
     touching = evaluation[1]
     before, _ = _predict(model, clouds, evaluation, base)
     after, offsets = _predict(model, clouds, evaluation, geometry)
     return contact._solution(model, geometry, base) | dict(
-        iterations_used=used, kept=kept, excluded=excluded, held_out=bool(holdout),
+        iterations_used=used, joints=joints, held_out=bool(holdout),
         gap_before_mm=float(np.quantile(before[touching], .9) * 1000),
         gap_after_mm=float(np.quantile(after[touching], .9) * 1000),
         alignment_mm=float(np.quantile(np.linalg.norm(offsets, axis=1), .9) * 1000),

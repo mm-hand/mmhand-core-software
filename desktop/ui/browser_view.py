@@ -12,17 +12,19 @@ import json
 from fastapi.responses import Response
 from nicegui import app, core, run, ui
 from desktop.core.palm_camera import PalmCamera, camera_devices
+from desktop.core.visual_camera import VisualCamera
 from desktop.core.user_issues import issue_text, operation_issue
 from desktop.core.data_recording.topic_schema import CSV_TOPIC_FILENAMES, DEFAULT_TOPICS
 from . import refresh_policy as policy
 from .web import renumber_motors, joint_calibration, motor_calibration, feedback_control, direct_control
 from .web import replay, plots, diagnostics, control_parameters, hand as hand_view
-from .web import contact_calibration as contact_view
+from .web import contact_calibration as contact_view, visual_calibration as visual_view
 from .web.common import show, table, set_rows
 
 TABS = ['Calibration', 'Control', 'Plot', 'Settings']
+LIVE_CALIBRATION = ('Contact Calibration (optional)', visual_view.PAGE)
 SUBTABS = {
-    'Calibration': ['Joint Calibration', 'Contact Calibration (optional)', 'Motor Calibration'],
+    'Calibration': ['Joint Calibration', *LIVE_CALIBRATION, 'Motor Calibration'],
     'Control': ['Feedback Control', 'Direct Control', 'Replay'],
     'Plot': ['Hand', 'Curves'],
     'Settings': ['Renumber Motor', 'Control Parameters', 'Diagnostics'],
@@ -32,6 +34,7 @@ SUBTABS = {
 # client reads the same latest JPEG. The route is registered once at import,
 # before ui.run; pages cache-bust it with the camera sequence number.
 PALM = PalmCamera()
+VISUAL = VisualCamera()
 
 
 @app.get('/palm.jpg')
@@ -126,7 +129,7 @@ body {background:#F5F7FA;color:#1e293b}
 @media(max-width:1000px) {.hand-split {grid-template-columns:1fr}.hand-pane {height:clamp(300px,calc(100dvh - 300px),520px)}}
 @media(max-width:1000px) {.renumber-motors-layout {grid-template-columns:1fr}}
 @media(max-width:1439px) {.finger-grid {grid-template-columns:1fr}}
-@media(max-width:1000px) {.connection-bar {flex-wrap:wrap}.tactile-layout,.diagnostic-layout {flex-wrap:wrap!important}}
+@media(max-width:1000px) {.connection-bar {flex-wrap:wrap}.tactile-layout {flex-wrap:wrap!important}}
 '''
 
 # Injected once per page build through ui.add_body_html. The JavaScript only
@@ -284,23 +287,66 @@ def build_page(hand, palm=None):
         firmware_message = ui.label().classes('whitespace-pre-wrap text-sm')
         ui.button('Close', on_click=firmware_dialog.close).props('dense')
 
-    # 报错历史：失败操作本身就是证据，这里只做只读回放，不提供重试按钮。
     errors_state = {}
-    errors_alert = [False]
     with ui.dialog() as errors_dialog, ui.card().classes('w-[760px] max-w-full'):
-        ui.label('Recent errors').classes('font-semibold')
-        errors_table = table([('time', 'Time'), ('scope', 'Scope'), ('title', 'Problem'), ('detail', 'Detail')], 'operation_id')
-        errors_body = ui.label().classes('text-sm whitespace-pre-wrap')
+        ui.label('Errors').classes('font-semibold')
+        errors_table = table([('time', 'Time / Status'), ('scope', 'Scope'),
+                              ('title', 'Problem'), ('detail', 'Detail')], 'id')
         with ui.row().classes('w-full justify-between items-center'):
-            clear_errors = ui.button('Clear errors', on_click=lambda: (errors_body.set_text(''),
-                                                                       pending_calibration_alerts.clear(),
-                                                                       act(hand.clear_operation_errors))).props('dense flat')
+            clear_errors = ui.button('Clear failed operations', on_click=lambda: (
+                pending_calibration_alerts.clear(), act(hand.clear_operation_errors))).props('dense flat')
             ui.button('Close', on_click=errors_dialog.close).props('dense')
 
+    with ui.dialog() as error_detail_dialog, ui.card().classes('w-[760px] max-w-full'):
+        with ui.row().classes('w-full justify-between items-center'):
+            ui.label('Error details').classes('font-semibold')
+            ui.button('Close', on_click=error_detail_dialog.close).props('dense flat')
+        error_explanation = ui.label().classes('text-sm whitespace-pre-wrap')
+        error_evidence = ui.code('', language='json').classes('w-full')
+
     def select_error(event):
-        issue = errors_state.get((event.args[1] or {}).get('operation_id'))
-        errors_body.set_text(issue_text(issue) if issue else '')
-    errors_table.on('rowClick', select_error)
+        issue = errors_state.get(event.args) if isinstance(event.args, str) else None
+        if issue is None:
+            error_detail_dialog.close()
+            error_evidence.set_content('')
+            return
+        error_explanation.set_text(issue_text(issue))
+        evidence = {key: issue[key] for key in ('code', 'scope', 'title')} | (issue.get('details') or {})
+        error_evidence.set_content(json.dumps(evidence, indent=2, ensure_ascii=False, default=str))
+        error_detail_dialog.open()
+
+    with errors_table.add_slot('body-cell-detail'), ui.element('q-td').props(':props=props'):
+        ui.button('Detail').props('dense flat').on(
+            'click', select_error, js_handler='() => emit(props.row.id)')
+
+    def refresh_errors(snapshot):
+        failed = [op for op in reversed(snapshot['operations']) if op.get('status') == 'FAILED']
+        issues = snapshot.get('user_issues', ())
+        errors_state.clear()
+        rows = []
+
+        def add(key, when, issue):
+            errors_state[key] = issue
+            rows.append(dict(id=key, time=when, scope=issue['scope'], title=issue['title']))
+
+        for issue in issues:
+            if issue['status'] == 'Current issue':
+                add(f"current:{issue['category']}", 'Current issue', issue)
+        for op in failed[:30]:
+            message = op.get('message', '')
+            issue = op.get('user_issue') or operation_issue(message, scope=op.get('scope') or 'System').to_dict()
+            details = {'original_message': message} | (issue.get('details') or {})
+            add(f"operation:{op['operation_id']}", op.get('time', ''), dict(issue, details=details))
+        for issue in issues:
+            if issue['status'] == 'History':
+                add(f"history:{issue['category']}", 'P4 history', issue)
+        set_rows(errors_table, rows)
+        set_text('errors', errors_button, f'Errors ({len(rows)})')
+        if rows:
+            errors_button.props('color=negative')
+        else:
+            errors_button.props(remove='color')
+        set_enabled('errors-clear', clear_errors, bool(failed))
 
     def refresh_firmware_alerts(snapshot):
         device = snapshot.get('motor_firmware_device')
@@ -501,7 +547,8 @@ def build_page(hand, palm=None):
                                 for name in SUBTABS[group]:
                                     with ui.tab_panel(name):
                                         if name == 'Joint Calibration': refreshers[name] = joint_calibration.build(hand, act, open_import, confirm)
-                                        elif name == 'Contact Calibration (optional)': refreshers[name] = contact_view.build(hand, act)
+                                        elif name == LIVE_CALIBRATION[0]: refreshers[name] = contact_view.build(hand, act)
+                                        elif name == visual_view.PAGE: refreshers[name] = visual_view.build(hand, VISUAL)
                                         elif name == 'Motor Calibration': refreshers[name] = motor_calibration.build(hand, act, open_import)
                                         elif name == 'Feedback Control': refreshers[name] = feedback_control.build(hand, act)
                                         elif name == 'Direct Control': refreshers[name] = direct_control.build(hand, act, confirm, leave_direct_control)
@@ -528,8 +575,9 @@ def build_page(hand, palm=None):
         snapshot = hand.application_snapshot(include_curves=False)
         mode = snapshot.get('control_mode')
         leaf = current_leaf()
-        if leaf != 'Contact Calibration (optional)':
-            refreshers['Contact Calibration (optional)'](None)
+        for page in LIVE_CALIBRATION:
+            if leaf != page:
+                refreshers[page](None)
         if mode == 'FEEDBACK' and leaf != 'Feedback Control':
             ui.notify('Feedback control is active; changing pages does not stop motion. Press STOP to stop.', type='warning')
         elif mode == 'DIRECT' and leaf != 'Direct Control':
@@ -577,8 +625,9 @@ def build_page(hand, palm=None):
 
     def refresh_body():
         snapshot = hand.application_snapshot(include_curves=False)
-        if current_leaf() == 'Contact Calibration (optional)':
-            refreshers['Contact Calibration (optional)'](snapshot)
+        leaf = current_leaf()
+        if leaf in LIVE_CALIBRATION:
+            refreshers[leaf](snapshot)
         refresh_firmware_alerts(snapshot)
         refresh_calibration_alerts(snapshot)
         refresh_operation_failures(snapshot)
@@ -631,23 +680,7 @@ def build_page(hand, palm=None):
         recording['enabled'] = snapshot['recording']['enabled']
         recording['topics'] = snapshot['recording'].get('topics', DEFAULT_TOPICS)
         set_text('save', save, 'Stop Recording' if recording['enabled'] else 'Save Data')
-        failed = [op for op in reversed(snapshot['operations']) if op.get('status') == 'FAILED']
-        errors_state.clear()
-        for operation in failed[:30]:
-            errors_state[operation['operation_id']] = operation.get('user_issue') or {}
-        set_text('errors', errors_button, f'Errors ({len(failed)})')
-        if errors_alert[0] != bool(failed):
-            errors_alert[0] = bool(failed)
-            if failed:
-                errors_button.props('color=negative')
-            else:
-                errors_button.props(remove='color=negative')
-        set_enabled('errors-clear', clear_errors, bool(failed))
-        set_rows(errors_table, [{'operation_id': op['operation_id'], 'time': op.get('time', ''),
-                                 'scope': (op.get('user_issue') or {}).get('scope') or op.get('scope', ''),
-                                 'title': (op.get('user_issue') or {}).get('title') or op.get('message', ''),
-                                 'detail': (op.get('user_issue') or {}).get('detail') or ''}
-                                for op in failed[:30]])
+        refresh_errors(snapshot)
         preview = snapshot['import_preview']
         if preview and importer.value and preview['token'] != preview_token[0]:
             preview_token[0] = preview['token']
@@ -676,7 +709,7 @@ def build_page(hand, palm=None):
 
     def refresh_heavy_body():
         leaf = current_leaf()
-        if leaf == 'Contact Calibration (optional)':
+        if leaf in LIVE_CALIBRATION:
             return
         if leaf in policy.PLOT_LEAVES:
             # Cache one curve-bearing snapshot for the slower chart timer.

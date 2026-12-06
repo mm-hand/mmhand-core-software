@@ -372,6 +372,38 @@ def test_release_selected_tendons_freezes_only_selected_joint_motors(hand, monke
     writer.assert_called_once_with(motor_mask=mask, cancelled=ANY)
     assert set(hand._motor_transactions) == {0, 7}
 
+@pytest.mark.parametrize(('joints', 'previous_mask'), [((12,), 0x60), ((16, 17, 18, 19, 20), 0)])
+def test_release_explains_wrong_p4_bundle_without_resetting_motors(hand, monkeypatch, joints, previous_mask):
+    from desktop.core.calibration_snapshot import _empty_v7_snapshot, atomic_write_snapshot
+    from desktop.core.protocol import HOST_PROTOCOL_VERSION
+
+    controller = hand._controller
+    controller.comm = Mock()
+    controller.current_state.has_product_fingerprint = True
+    controller.current_state.product_fingerprint = {
+        'device_id': '000080F1B2D0B931', 'protocol_version': HOST_PROTOCOL_VERSION,
+    }
+    controller._servo_rebase_zero_capture_mask = previous_mask
+    path = controller.calibration_snapshot_path
+    atomic_write_snapshot(path, dict(_empty_v7_snapshot(), device_id='000080F1B2D06BA5'))
+    original = path.read_bytes()
+    monkeypatch.setattr(hand, '_prepare_maintenance_switch', lambda _: (True, ''))
+    hand._selected_joints = joints
+
+    item = wait_operation(hand, hand.request_release_rope())
+
+    assert item['status'] == 'FAILED'
+    assert item['scope'] == ' / '.join(f'J{j:02d}' for j in joints)
+    issue = item['user_issue']
+    assert issue['code'] == 'HOST_CALIBRATION_DEVICE_MISMATCH'
+    assert issue['title'] == 'Load a calibration bundle for the connected P4'
+    assert '000080F1B2D0B931' in issue['detail'] and '000080F1B2D06BA5' in issue['detail']
+    assert any('Load Joint & Motor Calibration' in step for step in issue['steps'])
+    assert not hand._motor_transactions
+    assert path.read_bytes() == original
+    controller.comm.send_command.assert_not_called()
+
+
 def test_backend_manual_prepare_combines_external_and_manual_cancellation(hand, monkeypatch):
     forwarded = {}
 
