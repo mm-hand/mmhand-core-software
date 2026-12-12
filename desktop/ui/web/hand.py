@@ -19,7 +19,7 @@ from desktop.core.contact_calibration import active_origins
 from desktop.core.tactile_geometry import SENSOR_LINKS, module_points
 from desktop.core.tactile_heatmap import colormap, grid_coords, render_png
 
-from .hand_scene import CAMERA, SCENE, HandScene, add_force_arrow, draw_force_arrow, make_camera, register_meshes
+from .hand_scene import CAMERA, SCENE, HandScene, add_force_arrow, draw_force_arrow, make_camera
 
 POINT_SIZE = 0.0032
 # 贴面热力图用 NiceGUI 的 texture 原语；关掉即退回放大后的点阵。
@@ -45,7 +45,6 @@ def _frame_dir() -> Path:
 
 
 def build(hand, palm=None, active=None):
-    register_meshes()
     sensor_by_link = {link: key for key, link in SENSOR_LINKS.items()}
     frame_dir = _frame_dir()
     frame_slot = {}

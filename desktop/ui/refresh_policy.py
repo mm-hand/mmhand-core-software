@@ -89,11 +89,6 @@ def slow_tick(elapsed_ms, limit_ms=SLOW_TICK_LIMIT_MS):
     return elapsed_ms > limit_ms
 
 
-def heartbeat_due(last_ts, now, interval_s=HEARTBEAT_INTERVAL_S):
-    """Throttle hidden heartbeat writes while keeping the stale window short."""
-    return last_ts is None or now - last_ts >= interval_s
-
-
 def heartbeat_stale(elapsed_s, limit_s=HEARTBEAT_STALE_S):
     """A visible page whose heartbeat has not changed for too long is disconnected."""
     return elapsed_s > limit_s

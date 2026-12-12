@@ -13,8 +13,9 @@ separate frontend project is used.
 Calibration / Joint Calibration is the default page. Main tabs are Calibration,
 Control, Plot and Settings. Calibration contains Joint, optional Contact, optional
 Visual and Motor Calibration, in that order. Control contains Feedback Control, Direct Control and Replay; Plot
-contains Hand and Curves; Settings contains Renumber Motor,
-Control Parameters and Diagnostics. Plot > Hand splits the preview left/right:
+contains Hand and Curves; Settings contains Renumber Motor, Control Parameters and Diagnostics. The two optional
+calibration pages and Plot > Hand are built on first visit. Plot > Hand splits
+the preview left/right:
 the left pane is the interactive URDF pose scene (gray current pose, light-green
 target pose, Reset view), the right pane is the MMHand palm stereo feed; the
 System Log stays below both. The tactile editor was removed: the
@@ -46,9 +47,10 @@ core/console_snapshot.py.
 
 Snapshots refresh at three rates: connection/status/Rx age and badges at 10 Hz,
 non-plot page content at 2 Hz, and visible plots/tactile charts at 1 Hz. Every
-tick is change-detected and back-pressured; a stalled tick is skipped. A visible
-page whose heartbeat stops for 3 s shows a reconnect overlay and reloads once
-(or twice at most). Input edits never send commands. Blocking device writes run
+tick is change-detected and back-pressured; a stalled tick is skipped. A separate
+heartbeat drives the reconnect overlay. If it stays stale after the reload delay,
+the visible page reloads (twice at most); a recovered heartbeat cancels the reload.
+Input edits never send commands. Blocking device writes run
 outside the NiceGUI event loop. STOP uses the existing backend cancellation path.
 
 This is the only GUI: Qt pages, compatibility helpers and Qt-only tests were
@@ -71,10 +73,24 @@ ROS2 and replay stay independent of UI.
   after Joint Calibration. Move the selected fingers slowly by hand, then Stop
   Recording and Solve. Only the left IR image is shown; both eyes measure pose.
   Gray and light-blue hands show before/after FK with the same encoder readings.
-  A lower-bandwidth USB connection can use 640×480 dual IR. Recording needs
-  SDK global frame timestamps; a system-time-only stream can be previewed but
-  not recorded. Check the USB connection and camera metadata support if needed.
+  The browser fetches and decodes only the latest left preview over local HTTP,
+  one request at a time while the tab is visible. Preview JPEGs are at most 512
+  pixels wide. Left tag detection uses the original image and does not wait for
+  stereo pose fitting. Only while recording, the worker fits the selected
+  tags from the original stereo pair; it skips older unprocessed pairs when busy.
+  A reload returns to Visual Calibration without reconnecting the camera or
+  restarting recording.
+  A lower-bandwidth USB connection can use 640×480 dual IR. Recording uses
+  D435 driver `backend_timestamp` values on both IR streams (Unix milliseconds
+  on Windows). If either timestamp is unusable, only the left preview is shown.
   Vary the joint angles; a low fit error need not identify every parameter.
+  Each Start Recording creates a JSON Lines file in `logs/visual_calibration/`
+  (under `MMHAND_LOG_DIR` if set). Valid synchronized samples are appended during
+  recording, even if you never press Solve or Save Visual Calibration. The first
+  line stores Tag IDs, zero-based joint order and Manual Min/Max. Each sample
+  stores the finger, camera timestamp `t_s` (Unix seconds), signed encoder counts
+  and `palm_T_tip`, a 4×4 fingertip Tag pose in the palm Tag frame, with position
+  in metres. No images are saved. An interruption leaves completed batches on disk.
 - Contact and Visual use the same unconstrained LM. Visual fits fingertip position
   and full rotation relative to the palm and reports errors on the last part of
   the recording. Save stores the fitted joints on this PC; the last save for a

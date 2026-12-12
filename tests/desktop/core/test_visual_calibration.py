@@ -1,4 +1,6 @@
+from queue import Queue, Empty
 import threading
+import time
 from types import SimpleNamespace
 
 import cv2
@@ -10,7 +12,7 @@ from desktop.core import contact_calibration as contact, visual_camera
 from desktop.core.communication.feedback_history import FeedbackFrame
 from desktop.core.kinematics import Kinematics
 from desktop.core.visual_calibration import VisualRecording, solve_visual, tag_predictions
-from desktop.core.visual_camera import CORNERS, VisualFrame, _pair_time, stereo_pose, track
+from desktop.core.visual_camera import CORNERS, VisualFrame, _pair_time, stereo_pose
 
 
 def _rig(right_rotation=(0., 0., 0.)):
@@ -39,49 +41,89 @@ def test_stereo_pose_uses_both_cameras_and_known_square():
     assert stereo_pose(left, right, rig) is None
 
 
-def _images():
+def _images(tag=17, bit_errors=0):
     dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
-    marker = cv2.aruco.generateImageMarker(dictionary, 17, 128)
+    markers = [cv2.aruco.generateImageMarker(dictionary, tag_id, 128) for tag_id in (tag, 42)]
+    for row, col in ((2, 2), (3, 4))[:bit_errors]:
+        cell = markers[0][row * 16:(row + 1) * 16, col * 16:(col + 1) * 16]
+        cell[:] = 255 - cell
     source = np.float32([[0, 0], [127, 0], [127, 127], [0, 127]])
     rig = _rig()
-    T = np.eye(4)
-    T[:3, :3] = np.diag([1., -1., -1.])
-    T[2, 3] = .43
+    identity = np.eye(4)
     frames = []
-    for camera, pose in ((rig[0], T), (rig[1], rig[2] @ T)):
-        H = cv2.getPerspectiveTransform(source, _project(camera, pose).astype(np.float32))
-        frames.append(cv2.warpPerspective(marker, H, visual_camera.SIZE, borderValue=255))
-    return *frames, rig, cv2.aruco.ArucoDetector(dictionary)
+    for camera, extrinsic in ((rig[0], identity), (rig[1], rig[2])):
+        T = np.diag([1., -1., -1., 1.])
+        projected = []
+        for marker, x in zip(markers, (0., .13)):
+            T[:3, 3] = (x, 0, .43)
+            H = cv2.getPerspectiveTransform(source, _project(camera, extrinsic @ T).astype(np.float32))
+            projected.append(cv2.warpPerspective(marker, H, visual_camera.SIZE, borderValue=255))
+        frames.append(np.minimum(*projected))
+    return *frames, rig, visual_camera._tag_detector()
 
 
-def test_preview_marks_nonzero_ids_without_using_single_eye_for_pose():
+def test_preview_marks_ids_and_stereo_uses_only_unique_pairs():
     left, right, rig, detector = _images()
-    image, ids, poses = track(left, right, rig, detector)
-    assert ids == [17] and set(poses) == {17}
+    jpeg, ids, corners = visual_camera._left_preview(left, detector)
+    preview = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+    width = visual_camera.PREVIEW_WIDTH
+    assert preview.shape[:2] == (round(left.shape[0] * width / left.shape[1]), width)
+    assert np.any(preview[:, :, 0] != preview[:, :, 1])
+    selected = {17, 42}
+    assert set(ids) == selected
+    hits = visual_camera._unique_corners(corners, ids, selected)
+    poses = visual_camera._stereo_poses(hits, right, rig, detector, 17)
+    assert set(poses) == selected
     np.testing.assert_allclose(poses[17][:3, 3], [0, 0, .43], atol=.004)
-    assert np.any(image[:, :, 0] != image[:, :, 1])
-    image, ids, poses = track(left, None, rig, detector)
-    assert ids == [17] and poses == {} and image.shape == (480, 848, 3)
+    assert visual_camera._stereo_poses(hits, np.full_like(right, 255), rig, detector, 17) == {}
+    assert set(visual_camera._unique_corners((*corners, corners[0]), (*ids, ids[0]), selected)) == selected - {ids[0]}
 
 
-def test_camera_rejects_unsuitable_clock_and_exposure_skew():
-    def frame(stamp, domain='global'):
-        return SimpleNamespace(get_timestamp=lambda: stamp, get_frame_timestamp_domain=lambda: domain)
+@pytest.mark.parametrize('bit_errors', [0, 1, 2])
+def test_palm_tag_corrects_at_most_one_bit(bit_errors):
+    left, right, rig, detector = _images(tag=0, bit_errors=bit_errors)
+    _, ids, corners = visual_camera._left_preview(left, detector)
+    expected = {0, 42} if bit_errors < 2 else {42}
+    assert set(ids) == expected
+    hits = visual_camera._unique_corners(corners, ids, {0, 42})
+    poses = visual_camera._stereo_poses(hits, right, rig, detector, 0)
+    assert set(poses) == (expected if bit_errors < 2 else set())
+    if poses:
+        np.testing.assert_allclose(poses[0][:3, 3], [0, 0, .43], atol=.004)
 
-    assert _pair_time(frame(100000), frame(100002), 'global', 100.02) == (True, 100.001)
-    assert _pair_time(frame(1, 'hardware'), frame(2, 'hardware'), 'global', 100) == (True, None)
-    assert _pair_time(frame(100000), frame(100016), 'global', 100.02) == (False, None)
-    assert _pair_time(frame(100000), frame(100000), 'global', 110.) == (True, None)
+
+def test_camera_pairs_backend_timestamps_on_host_epoch():
+    key = 'backend_timestamp'
+    epoch = 1_796_655_850_000
+
+    def frame(stamp):
+        return SimpleNamespace(supports_frame_metadata=lambda field: field == key and stamp is not None,
+                               get_frame_metadata=lambda _: stamp)
+
+    left = frame(epoch)
+    now = epoch / 1000 + 0.02
+    assert _pair_time(left, frame(epoch + 12), key, now) == (2 * epoch + 12) / 2000
+    assert _pair_time(left, frame(epoch + 13), key, now) is None
+    assert _pair_time(left, None, key, now) is None
+    assert _pair_time(left, frame(None), key, now) is None
+    assert _pair_time(frame(epoch * 1000), frame(epoch * 1000), key, now) is None
+    assert _pair_time(left, left, key, now + 1) is None
+
+    def unreadable(_):
+        raise RuntimeError('metadata unavailable')
+
+    broken = frame(epoch)
+    broken.get_frame_metadata = unreadable
+    assert _pair_time(left, broken, key, now) is None
 
 
-def test_single_camera_owner_and_stop_release_the_reader(monkeypatch):
-    left, right, rig, _ = _images()
-    closed = threading.Event()
-    ready = threading.Event()
+def test_single_camera_owner_and_preview_without_timestamp(monkeypatch):
+    left, _, rig, _ = _images()
+    closed, ready = threading.Event(), threading.Event()
 
     def frames(stop):
         try:
-            yield left, right, rig, 100.
+            yield left, None, rig, None
             ready.set()
             stop.wait(3)
         finally:
@@ -89,39 +131,126 @@ def test_single_camera_owner_and_stop_release_the_reader(monkeypatch):
 
     monkeypatch.setattr(visual_camera, '_real_frames', frames)
     camera = visual_camera.VisualCamera()
-    owner, other = object(), object()
+    owner, other = 'test-preview', 'different-preview'
     try:
         assert camera.start(owner)
         assert ready.wait(2)
         camera.stop(other)
         assert not camera.start(other)
-        running, synced, error, seq, jpeg, ids = camera.snapshot(owner)
-        assert running and synced and not error and jpeg and ids == (17,)
-        assert [row.sequence for row in camera.frames(owner, seq - 1)] == [seq]
-        assert camera.frames(owner, seq) == camera.frames(other, 0) == ()
+        assert camera.snapshot(owner) == (True, False, '', True, (17, 42))
+        assert camera.preview_frame(owner)[1]
+        assert camera.preview_frame(other) is None
+        assert camera.begin_recording(owner, 17, [42]) is None
+        assert camera.frames(owner, 0) == ()
         camera.stop(owner)
+        assert camera.preview_frame(owner) is None
     finally:
         camera.close()
     assert closed.is_set() and not camera.snapshot(owner)[0]
+
+
+@pytest.mark.parametrize('restart', [False, True])
+def test_recording_uses_latest_owned_pair_without_blocking_preview(monkeypatch, restart):
+    inputs, consumed = Queue(), Queue()
+    entered, release = threading.Event(), threading.Event()
+    fits = []
+
+    def frames(stop):
+        right = np.empty((1, 1), np.uint8)
+        while not stop.is_set():
+            try:
+                n = inputs.get(timeout=.05)
+            except Empty:
+                continue
+            right.fill(n)
+            yield n, right, None, float(n)
+            consumed.put(n)
+
+    def fit(left, right, _rig, _detector, palm):
+        if not fits:
+            entered.set()
+            assert release.wait(3)
+        fits.append((palm, left, int(right[0, 0])))
+        return dict.fromkeys(left, np.eye(4))
+
+    monkeypatch.setattr(visual_camera, '_real_frames', frames)
+    monkeypatch.setattr(visual_camera, '_left_preview', lambda n, _: (bytes([n]), (17, 42, 99), (n, n, n)))
+    monkeypatch.setattr(visual_camera, '_stereo_poses', fit)
+    camera = visual_camera.VisualCamera()
+    owner = 'preview-owner'
+
+    def send(n):
+        inputs.put(n)
+        assert consumed.get(timeout=2) == n
+        assert camera.preview_frame(owner) == (n, bytes([n]))
+
+    try:
+        assert camera.start(owner)
+        send(1)
+        assert not fits and not camera.frames(owner, 0)
+        assert camera.begin_recording(owner, 17, [42]) == 1
+        send(2)
+        assert entered.wait(2)
+        send(3)
+        send(4)
+        assert not fits and not camera.frames(owner, 0)
+        if restart:
+            camera.end_recording(owner)
+            assert camera.begin_recording(owner, 17, [99]) == 4
+            send(5)
+        release.set()
+        expected = [5] if restart else [2, 4]
+        until = time.monotonic() + 2
+        while len(camera.frames(owner, 0)) < len(expected) and time.monotonic() < until:
+            time.sleep(.005)
+        rows = camera.frames(owner, 0)
+        assert [(f.sequence, f.stamp) for f in rows] == [(n, float(n)) for n in expected]
+        assert fits == [(17, {17: 2, 42: 2}, 2),
+                        (17, {17: 5, 99: 5}, 5) if restart else (17, {17: 4, 42: 4}, 4)]
+        assert camera.frames('another-tab', 0) == ()
+        camera.end_recording(owner)
+        send(6 if restart else 5)
+        assert camera.frames(owner, rows[-1].sequence) == ()
+    finally:
+        release.set()
+        camera.close()
+    try:
+        assert camera.start('reconnected')
+        assert camera.preview_frame(owner) is None and camera.frames('reconnected', 0) == ()
+        assert camera.preview_frame('reconnected') == (0, b'')
+    finally:
+        camera.close()
 
 
 def _encoder(stamp, raw, arrival, mask=(1 << 21) - 1):
     return FeedbackFrame('encoder_raw', stamp, (raw,) * 21, mask, arrival, stamp)
 
 
-def test_visual_recording_matches_exposure_and_handles_wrap_and_occlusion():
-    capture = VisualRecording(17, {3: 42, 4: 32}, ((16370,) * 21, (1000,) * 21), 99.99)
+def test_visual_recording_matches_frame_time_and_handles_wrap_and_occlusion(tmp_path):
+    import json
+
+    path = tmp_path / 'recordings' / 'samples.jsonl'
+    capture = VisualRecording(17, {3: 42, 4: 32}, ((16370,) * 21, (1000,) * 21), 99.99, path=path)
     palm, tip = np.eye(4), np.eye(4)
     palm[:3, :3] = cv2.Rodrigues(np.array([.2, -.1, .3]))[0]
     palm[:3, 3], tip[:3, 3] = (.02, .03, .5), (.04, .05, .6)
     frame = VisualFrame(7, 100.010, {17: palm, 42: tip})
     capture.observe([_encoder(0xfffffff8, 16380, 100.)], [frame, frame])
     assert capture.samples == {3: [], 4: []}
+    assert len(path.read_text(encoding='utf-8').splitlines()) == 1
     capture.observe([_encoder(12, 6, 100.024)], [])
     [(counts, transform)] = capture.samples[3]
     assert counts == pytest.approx([15.] * 4)
     np.testing.assert_allclose(transform, np.linalg.inv(palm) @ tip)
     assert not capture.samples[4]
+    meta, row = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
+    assert meta['schema'] == 'mmhand.visual.recording.v1'
+    assert meta['palm_tag_id'] == 17 and meta['tip_tag_ids'] == {'Index': 42, 'Thumb': 32}
+    assert meta['joint_indices']['Index'] == [12, 13, 14, 15]
+    assert meta['manual_min_raw'] == [16370] * 21
+    assert meta['manual_max_raw'] == [1000] * 21
+    assert row == dict(frame_sequence=7, finger='Index', t_s=100.010,
+                       signed_counts=counts, palm_T_tip=transform.tolist())
 
 
 def test_visual_recording_drops_bad_timing_or_feedback_per_finger():

@@ -79,13 +79,10 @@ def test_slow_tick_threshold_is_fifty_milliseconds():
     assert policy.slow_tick(31.0, limit_ms=30.0)
 
 
-def test_heartbeat_writes_are_throttled_below_the_stale_window():
+def test_heartbeat_interval_is_shorter_than_the_stale_window():
     assert policy.HEARTBEAT_INTERVAL_S == 0.5
     assert policy.HEARTBEAT_POLL_MS == 500
     assert policy.HEARTBEAT_STALE_S == 3.0
-    assert policy.heartbeat_due(None, 100.0)
-    assert not policy.heartbeat_due(100.0, 100.4)
-    assert policy.heartbeat_due(100.0, 100.5)
     assert not policy.heartbeat_stale(0.0)
     assert not policy.heartbeat_stale(3.0)
     assert policy.heartbeat_stale(3.1)

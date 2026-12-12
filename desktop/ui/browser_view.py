@@ -17,7 +17,7 @@ from desktop.core.user_issues import issue_text, operation_issue
 from desktop.core.data_recording.topic_schema import CSV_TOPIC_FILENAMES, DEFAULT_TOPICS
 from . import refresh_policy as policy
 from .web import renumber_motors, joint_calibration, motor_calibration, feedback_control, direct_control
-from .web import replay, plots, diagnostics, control_parameters, hand as hand_view
+from .web import replay, plots, diagnostics, control_parameters
 from .web import contact_calibration as contact_view, visual_calibration as visual_view
 from .web.common import show, table, set_rows
 
@@ -42,6 +42,18 @@ def palm_frame():
     """Latest palm-stereo frame as JPEG; no-store keeps every frame fresh."""
     return Response(PALM.jpeg, media_type='image/jpeg',
                     headers={'Cache-Control': 'no-store'})
+
+
+@app.get('/visual-preview/{token}.jpg')
+async def visual_preview_frame(token: str, after: int = 0):
+    frame = VISUAL.preview_frame(token)
+    headers = {'Cache-Control': 'no-store'}
+    if frame is None:
+        return Response(status_code=404, headers=headers)
+    sequence, jpeg = frame
+    if sequence <= after or not jpeg:
+        return Response(status_code=204, headers=headers)
+    return Response(jpeg, media_type='image/jpeg', headers=headers | {'X-Frame-Sequence': str(sequence)})
 
 
 def can_background(level):
@@ -132,9 +144,8 @@ body {background:#F5F7FA;color:#1e293b}
 @media(max-width:1000px) {.connection-bar {flex-wrap:wrap}.tactile-layout {flex-wrap:wrap!important}}
 '''
 
-# Injected once per page build through ui.add_body_html. The JavaScript only
-# watches the hidden heartbeat label; it never runs on a hidden tab and gives up
-# after MAX_AUTO_RELOADS consecutive reloads so a dead server is not hammered.
+# Installed once per page over the client connection. The watchdog gives up
+# after MAX_AUTO_RELOADS and never reloads a hidden tab.
 SELF_HEAL_SCRIPT = '''
 (function () {
   'use strict';
@@ -208,7 +219,14 @@ SELF_HEAL_SCRIPT = '''
     if (reloading) { return; }
     reloading = true;
     showOverlay('Connection lost — reloading…');
+    var scheduledValue = lastValue;
     reloadTimer = window.setTimeout(function () {
+      var node = document.querySelector(HEARTBEAT_SELECTOR);
+      if (document.hidden || !node || (node.textContent || '') !== scheduledValue
+          || Date.now() - changedAt <= STALE_MS) {
+        cancelPendingReload();
+        return;
+      }
       reloads = reloads + 1;
       lastReloadAt = Date.now();
       writeStorage();
@@ -222,6 +240,7 @@ SELF_HEAL_SCRIPT = '''
     var now = Date.now();
     var value = node.textContent || '';
     if (document.hidden) {
+      if (reloading) { cancelPendingReload(); }
       lastValue = value;
       changedAt = now;
       return;
@@ -244,7 +263,10 @@ SELF_HEAL_SCRIPT = '''
   }
 
   readStorage();
-  document.addEventListener('visibilitychange', function () { changedAt = Date.now(); });
+  document.addEventListener('visibilitychange', function () {
+    changedAt = Date.now();
+    if (reloading) { cancelPendingReload(); }
+  });
   window.setInterval(poll, POLL_MS);
 })();
 '''
@@ -259,8 +281,9 @@ def self_heal_script():
             .replace('__POLL_MS__', str(policy.HEARTBEAT_POLL_MS)))
 
 
-def build_page(hand, palm=None):
+def build_page(hand, palm=None, *, view=''):
     palm = PALM if palm is None else palm
+    on_visual = view == 'visual'
     ui.colors(primary='#2563eb', positive='#16a34a', warning='#ea880c', negative='#dc2626')
     ui.add_css(CSS)
     # add_body_html only inserts raw HTML: script elements there never execute (and
@@ -269,7 +292,7 @@ def build_page(hand, palm=None):
     # the server event loop, so only schedule it when the loop exists.
     if core.loop is not None:
         ui.run_javascript(self_heal_script())
-    # Fast ticks rewrite this label; the injected script watches it for a frozen page.
+    # The heartbeat should not depend on a successful status/preview refresh.
     heartbeat = ui.label('0').classes(policy.HEARTBEAT_LABEL_CLASS)
     preview_token, inspect_operation, log_sequence = [None], [None], [0]
     displayed_calibration_alerts = set()
@@ -533,27 +556,26 @@ def build_page(hand, palm=None):
             tabs.set_value('Calibration')
             subtabs['Calibration'].set_value('Joint Calibration')
         for badge in badges.values(): badge.on('click', lambda: tabs.set_value('Settings'))
-        refreshers = {}
+        refreshers, deferred = {}, {}
         subtabs = {}
         with ui.splitter(horizontal=True, reverse=True, value=18, limits=(10, 70)).classes('console-workspace') as workspace:
             with workspace.before:
                 with ui.tab_panels(tabs, value=TABS[0], animated=False).classes('page-panels').props('keep-alive') as panels:
                     for group in TABS:
                         with ui.tab_panel(group).classes('w-full'):
-                            with ui.tabs(value=SUBTABS[group][0]).classes('console-subtabs w-full').props('dense no-caps active-color=primary') as child_tabs:
+                            initial = visual_view.PAGE if group == 'Calibration' and on_visual else SUBTABS[group][0]
+                            with ui.tabs(value=initial).classes('console-subtabs w-full').props('dense no-caps active-color=primary') as child_tabs:
                                 for name in SUBTABS[group]: ui.tab(name)
                             subtabs[group] = child_tabs
-                            with ui.tab_panels(child_tabs, value=SUBTABS[group][0], animated=False).classes('w-full').props('keep-alive'):
+                            with ui.tab_panels(child_tabs, value=initial, animated=False).classes('w-full').props('keep-alive'):
                                 for name in SUBTABS[group]:
-                                    with ui.tab_panel(name):
-                                        if name == 'Joint Calibration': refreshers[name] = joint_calibration.build(hand, act, open_import, confirm)
-                                        elif name == LIVE_CALIBRATION[0]: refreshers[name] = contact_view.build(hand, act)
-                                        elif name == visual_view.PAGE: refreshers[name] = visual_view.build(hand, VISUAL)
+                                    with ui.tab_panel(name) as panel:
+                                        if name in LIVE_CALIBRATION or name == 'Hand': deferred[name] = panel
+                                        elif name == 'Joint Calibration': refreshers[name] = joint_calibration.build(hand, act, open_import, confirm)
                                         elif name == 'Motor Calibration': refreshers[name] = motor_calibration.build(hand, act, open_import)
                                         elif name == 'Feedback Control': refreshers[name] = feedback_control.build(hand, act)
                                         elif name == 'Direct Control': refreshers[name] = direct_control.build(hand, act, confirm, leave_direct_control)
                                         elif name == 'Replay': refreshers[name] = replay.build(hand, act)
-                                        elif name == 'Hand': refreshers[name] = hand_view.build(hand, palm, hand_visible)
                                         elif name == 'Curves': refreshers[name] = plots.build()
                                         elif name == 'Renumber Motor': refreshers[name] = renumber_motors.build(hand, act)
                                         elif name == 'Diagnostics': refreshers[name] = diagnostics.build(hand, act)
@@ -571,13 +593,32 @@ def build_page(hand, palm=None):
         child = subtabs[group].value if group in subtabs else None
         return policy.active_leaf(group, child, TABS, SUBTABS)
 
+    def ensure_page(leaf):
+        if leaf not in deferred or leaf in refreshers:
+            return
+        with deferred[leaf]:
+            if leaf == 'Hand':
+                from .web import hand as hand_view
+                refreshers[leaf] = hand_view.build(hand, palm, hand_visible)
+            elif leaf == visual_view.PAGE:
+                refreshers[leaf] = visual_view.build(hand, VISUAL, opening_from_url=view == 'visual')
+            else:
+                refreshers[leaf] = contact_view.build(hand, act)
+
     def warn_control_page_switch(*_args):
+        nonlocal on_visual
+        leaf = current_leaf()
+        if (leaf == visual_view.PAGE) != on_visual:
+            on_visual = leaf == visual_view.PAGE
+            if core.loop is not None:
+                change = "url.searchParams.set('view', 'visual')" if on_visual else "url.searchParams.delete('view')"
+                ui.run_javascript(f'const url = new URL(location.href); {change}; history.replaceState(null, "", url);')
         snapshot = hand.application_snapshot(include_curves=False)
         mode = snapshot.get('control_mode')
-        leaf = current_leaf()
         for page in LIVE_CALIBRATION:
-            if leaf != page:
+            if leaf != page and page in refreshers:
                 refreshers[page](None)
+        ensure_page(leaf)
         if mode == 'FEEDBACK' and leaf != 'Feedback Control':
             ui.notify('Feedback control is active; changing pages does not stop motion. Press STOP to stop.', type='warning')
         elif mode == 'DIRECT' and leaf != 'Direct Control':
@@ -591,7 +632,6 @@ def build_page(hand, palm=None):
     text_cache, enabled_cache, style_cache = {}, {}, {}
     running = {'fast': False, 'heavy': False, 'plots': False}
     slow_ticks = {'fast': 0, 'heavy': 0, 'plots': 0}
-    heartbeat_at = [0.0]
     plot_cache = {'leaf': None, 'snapshot': None}
     plot_last = {'leaf': None, 'ts': None}
 
@@ -702,10 +742,9 @@ def build_page(hand, palm=None):
         events = hand.log_since(log_sequence[0])
         for line in events['lines']: output.push(line)
         log_sequence[0] = events['sequence']
-        now = time.monotonic()
-        if policy.heartbeat_due(heartbeat_at[0], now):
-            heartbeat_at[0] = now
-            heartbeat.set_text(f'{time.time():.3f}')
+
+    def pulse():
+        heartbeat.set_text(f'{time.time():.3f}')
 
     def refresh_heavy_body():
         leaf = current_leaf()
@@ -741,9 +780,12 @@ def build_page(hand, palm=None):
     def refresh_plots():
         run_tick('plots', refresh_plots_body)
 
+    ensure_page(current_leaf())
+    pulse()
     refresh()
     refresh_heavy()
     refresh_plots()
+    ui.timer(policy.HEARTBEAT_INTERVAL_S, pulse)
     fast_interval, heavy_interval, plots_interval = policy.select_intervals('Curves')
     ui.timer(fast_interval, refresh)
     ui.timer(heavy_interval, refresh_heavy)

@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+from functools import cache
 import math
 from pathlib import Path
 import xml.etree.ElementTree as ET
@@ -35,11 +36,9 @@ def _vec(text, default):
     return tuple(float(value) for value in (text or default).split())
 
 
-def register_meshes():
-    try:
-        app.add_static_files(MESH_ROUTE, str(MODEL / 'meshes'))
-    except RuntimeError:
-        pass
+@cache
+def _register_meshes():
+    app.add_static_files(MESH_ROUTE, MODEL / 'meshes')
 
 
 def make_camera():
@@ -97,6 +96,7 @@ class HandScene:
     """One scene, any number of hand models that share the same URDF tree."""
 
     def __init__(self, scene):
+        _register_meshes()
         self.scene = scene
         self.links, self.roots, self.by_parent, self.indices = _tree()
         self.models = {}

@@ -4,8 +4,9 @@
 禁止依赖：不操作机械手，不导入 UI。
 """
 from collections import Counter, deque
+from contextlib import closing
 from dataclasses import dataclass
-from threading import Event, Lock, Thread
+from threading import Condition, Event, Thread
 import time
 
 import cv2
@@ -16,6 +17,7 @@ from .contact_calibration import _levenberg_marquardt
 # Detector corner order, in the tag's centered XY frame.
 CORNERS = .025 * np.array([[-1., 1., 0.], [1., 1., 0.], [1., -1., 0.], [-1., -1., 0.]])
 SIZE = (848, 480)
+PREVIEW_WIDTH = 512
 
 
 def stereo_pose(left, right, rig):
@@ -52,44 +54,74 @@ def stereo_pose(left, right, rig):
     return T if np.all(rms <= 2.) and in_front(CORNERS @ T[:3, :3].T + x[3:]) else None
 
 
-def track(left, right, rig, detector):
+def _tag_detector():
+    dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
+    dictionary.maxCorrectionBits = 1
+    params = cv2.aruco.DetectorParameters()
+    params.errorCorrectionRate = 1.0  # Use the full one-bit budget.
+    params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+    return cv2.aruco.ArucoDetector(dictionary, params)
+
+
+def _detect(image, detector):
+    corners, markers, _ = detector.detectMarkers(image)
+    ids = () if markers is None else tuple(markers.ravel().tolist())
+    return corners, ids
+
+
+def _unique_corners(corners, ids, selected):
+    counts = Counter(ids)
+    return {tag: corner for tag, corner in zip(ids, corners) if counts[tag] == 1 and tag in selected}
+
+
+def _left_preview(left, detector):
+    corners, ids = _detect(left, detector)
     draw = cv2.cvtColor(left, cv2.COLOR_GRAY2BGR)
-    corners, markers, _ = detector.detectMarkers(left)
-    ids = [] if markers is None else markers.ravel().tolist()
-    poses = {}
     if ids:
-        cv2.aruco.drawDetectedMarkers(draw, corners, markers)
-    if ids and right is not None:
-        corners_r, markers_r, _ = detector.detectMarkers(right)
-        ids_r = [] if markers_r is None else markers_r.ravel().tolist()
-        a, b = dict(zip(ids, corners)), dict(zip(ids_r, corners_r))
-        counts, counts_r = Counter(ids), Counter(ids_r)
-        for tag in a.keys() & b.keys():
-            if counts[tag] != 1 or counts_r[tag] != 1:
-                continue
-            try:
-                T = stereo_pose(a[tag].reshape(4, 2).astype(float), b[tag].reshape(4, 2).astype(float), rig)
-            except (ValueError, cv2.error):
-                continue
-            if T is not None:
-                poses[tag] = T
-                cv2.drawFrameAxes(draw, *rig[0], cv2.Rodrigues(T[:3, :3])[0], T[:3, 3], .02)
-    return draw, ids, poses
+        cv2.aruco.drawDetectedMarkers(draw, corners, np.asarray(ids, dtype=np.int32).reshape(-1, 1))
+    height, width = left.shape
+    if width > PREVIEW_WIDTH:
+        draw = cv2.resize(draw, (PREVIEW_WIDTH, round(height * PREVIEW_WIDTH / width)),
+                          interpolation=cv2.INTER_AREA)
+    ok, jpeg = cv2.imencode('.jpg', draw, [cv2.IMWRITE_JPEG_QUALITY, 72])
+    return jpeg.tobytes() if ok else b'', ids, corners
+
+
+def _stereo_poses(left, right, rig, detector, palm):
+    corners, ids = _detect(right, detector)
+    matched = _unique_corners(corners, ids, left)
+    if palm not in matched or len(matched) < 2:
+        return {}
+    poses = {}
+    for tag, corner in matched.items():
+        try:
+            T = stereo_pose(left[tag].reshape(4, 2).astype(float), corner.reshape(4, 2).astype(float), rig)
+        except (ValueError, cv2.error):
+            continue
+        if T is not None:
+            poses[tag] = T
+    return poses
 
 
 @dataclass(frozen=True)
 class VisualFrame:
     sequence: int
-    stamp: float | None  # SDK global clock, seconds on the same host epoch as P4 arrival
+    stamp: float | None  # driver timestamp, Unix seconds
     poses: dict
 
 
-def _pair_time(left, right, global_domain, now):
-    a, b = left.get_timestamp(), right.get_timestamp()
-    domain = left.get_frame_timestamp_domain()
-    paired = domain == right.get_frame_timestamp_domain() and abs(a - b) <= 12
+def _pair_time(left, right, key, now):
+    if not right:
+        return None
+    try:
+        if not (left.supports_frame_metadata(key) and right.supports_frame_metadata(key)):
+            return None
+        a, b = left.get_frame_metadata(key), right.get_frame_metadata(key)
+    except RuntimeError:
+        return None
+    # The Windows D435 backend reports Unix milliseconds.
     stamp = (a + b) / 2000
-    return paired, stamp if paired and domain == global_domain and abs(now - stamp) <= 1 else None
+    return stamp if abs(a - b) <= 12 and abs(now - stamp) <= 1 else None
 
 
 def _real_frames(stop):
@@ -102,8 +134,7 @@ def _real_frames(stop):
     if device is None:
         raise RuntimeError('No RealSense D435 found.')
     sensor = device.first_depth_sensor()
-    if sensor.supports(rs.option.global_time_enabled):
-        sensor.set_option(rs.option.global_time_enabled, 1)
+    backend_stamp = rs.frame_metadata_value.backend_timestamp
     pipeline = rs.pipeline(context)
     serial = device.get_info(rs.camera_info.serial_number)
     for (width, height), fps in ((SIZE, 30), ((640, 480), 30), ((640, 480), 15)):
@@ -138,30 +169,35 @@ def _real_frames(stop):
             pair = pipeline.wait_for_frames(1200)
             l, r = pair.get_infrared_frame(1), pair.get_infrared_frame(2)
             if l:
-                paired, stamp = _pair_time(l, r, rs.timestamp_domain.global_time, time.time()) if r else (False, None)
-                yield np.asanyarray(l.get_data()), np.asanyarray(r.get_data()) if paired else None, rig, stamp
+                stamp = _pair_time(l, r, backend_stamp, time.time())
+                yield np.asanyarray(l.get_data()), np.asanyarray(r.get_data()) if stamp is not None else None, rig, stamp
     finally:
         pipeline.stop()
 
 
 class VisualCamera:
-    """The worker owns the SDK; one tab owns the connection."""
+    """One tab owns the SDK stream; only recordings request stereo fits."""
 
     def __init__(self):
-        self._lock, self._stop = Lock(), Event()
+        self._ready, self._stop = Condition(), Event()
         self._owner = self._thread = None
+        self._recording = self._pending = None
         self._sequence = 0
         self._frames = deque(maxlen=90)
         self._ids = set()
-        self._jpeg = b''
+        self._preview = (0, b'')
+        self._synced = False
         self._error = ''
 
+    def _running(self, owner):
+        return owner == self._owner and self._thread is not None and not self._stop.is_set()
+
     def start(self, owner):
-        with self._lock:
+        with self._ready:
             if self._thread is not None:
                 return False
             self._owner = owner
-            self._jpeg, self._error = b'', ''
+            self._preview, self._synced, self._error = (0, b''), False, ''
             self._ids.clear()
             self._frames.clear()
             self._stop.clear()
@@ -170,51 +206,110 @@ class VisualCamera:
             return True
 
     def stop(self, owner):
-        with self._lock:
-            if self._owner is owner:
+        with self._ready:
+            if owner == self._owner:
                 self._stop.set()
+                self._ready.notify_all()
 
     def close(self):
-        with self._lock:
+        with self._ready:
             self._stop.set()
+            self._ready.notify_all()
             thread = self._thread
         if thread is not None:
             thread.join(timeout=3)
 
     def snapshot(self, owner):
-        with self._lock:
-            if self._owner is not owner:
-                return False, False, '', self._sequence, b'', ()
-            running = self._thread is not None and not self._stop.is_set()
-            synced = running and bool(self._frames) and self._frames[-1].stamp is not None
-            return (running, synced, self._error, self._sequence,
-                    self._jpeg if running else b'', tuple(sorted(self._ids)))
+        with self._ready:
+            if owner != self._owner:
+                return False, False, '', False, ()
+            running = self._running(owner)
+            return (running, running and self._synced, self._error,
+                    running and bool(self._preview[1]), tuple(sorted(self._ids)))
+
+    def preview_frame(self, owner):
+        """Latest JPEG and its sequence, or None for a closed/foreign stream."""
+        with self._ready:
+            return self._preview if self._running(owner) else None
+
+    def begin_recording(self, owner, palm, tips):
+        with self._ready:
+            if not self._running(owner) or not self._synced:
+                return None
+            self._recording = (palm, frozenset((palm, *tips)))
+            self._pending = None
+            self._frames.clear()
+            return self._sequence
+
+    def end_recording(self, owner):
+        with self._ready:
+            if owner == self._owner:
+                self._recording = self._pending = None
 
     def frames(self, owner, after):
-        with self._lock:
-            return tuple(f for f in self._frames if f.sequence > after) if self._owner is owner else ()
+        with self._ready:
+            return tuple(f for f in self._frames if f.sequence > after) if owner == self._owner else ()
+
+    def _fit_poses(self):
+        try:
+            detector = _tag_detector()
+            while True:
+                with self._ready:
+                    self._ready.wait_for(lambda: self._stop.is_set() or self._pending is not None)
+                    if self._stop.is_set():
+                        return
+                    recording, sequence, stamp, left, right, rig = self._pending
+                    self._pending = None
+                poses = _stereo_poses(left, right, rig, detector, recording[0])
+                with self._ready:
+                    if self._recording is recording and not self._stop.is_set():
+                        self._frames.append(VisualFrame(sequence, stamp, poses))
+        except Exception as exc:
+            with self._ready:
+                self._error = str(exc)
+                self._stop.set()
 
     def _work(self):
-        error = ''
+        poses = Thread(target=self._fit_poses, name='visual-poses', daemon=True)
         try:
-            params = cv2.aruco.DetectorParameters()
-            params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
-            detector = cv2.aruco.ArucoDetector(cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11), params)
-            frames = _real_frames(self._stop)
-            try:
+            detector = _tag_detector()
+            poses.start()
+            with closing(_real_frames(self._stop)) as frames:
                 for left, right, rig, stamp in frames:
-                    draw, ids, poses = track(left, right, rig, detector)
-                    ok, jpeg = cv2.imencode('.jpg', draw)
-                    with self._lock:
+                    with self._ready:
+                        recording = self._recording
+                    jpeg, ids, corners = _left_preview(left, detector)
+                    with self._ready:
+                        if self._stop.is_set():
+                            break
                         self._sequence += 1
-                        self._frames.append(VisualFrame(self._sequence, stamp, poses))
+                        sequence = self._sequence
+                        self._synced = stamp is not None
                         self._ids.update(ids)
-                        if ok:
-                            self._jpeg = jpeg.tobytes()
-            finally:
-                frames.close()
+                        if jpeg:
+                            self._preview = (sequence, jpeg)
+                    if recording is None or stamp is None or right is None:
+                        continue
+                    palm, selected = recording
+                    hits = _unique_corners(corners, ids, selected)
+                    if palm not in hits or len(hits) < 2:
+                        continue
+                    # Corners are owned by OpenCV. Copy the right image before releasing the SDK frame.
+                    task = (recording, sequence, stamp, hits, right.copy(), rig)
+                    with self._ready:
+                        if self._recording is recording and not self._stop.is_set():
+                            self._pending = task
+                            self._ready.notify()
         except Exception as exc:  # Show SDK errors without exiting the console.
-            error = str(exc)
+            with self._ready:
+                if not self._error:
+                    self._error = str(exc)
         finally:
-            with self._lock:
-                self._error, self._thread = error, None
+            with self._ready:
+                self._stop.set()
+                self._recording = self._pending = None
+                self._ready.notify_all()
+            if poses.ident is not None:
+                poses.join()
+            with self._ready:
+                self._thread = None

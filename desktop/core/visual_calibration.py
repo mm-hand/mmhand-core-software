@@ -1,10 +1,12 @@
 """Pair timestamped observations and fit the optional visual hand model.
 
-职责：配对双目位姿与磁编读数，使用接触标定的参数和 LM 拟合。
+职责：配对并记录双目位姿与磁编读数，使用接触标定的参数和 LM 拟合。
 禁止依赖：不导入 UI，不发送设备指令。
 """
 from bisect import bisect_right
 from collections import deque
+import json
+from os import SEEK_END
 
 import cv2
 import numpy as np
@@ -30,15 +32,26 @@ def relative(palm, tip):
 
 
 class VisualRecording:
-    """Use camera global seconds and recent P4 USB arrival offsets; no extrapolation."""
+    """Pair D435 timestamps with P4 feedback and save the exact solver inputs."""
 
-    def __init__(self, palm, tips, endpoints, started):
+    def __init__(self, palm, tips, endpoints, started, *, path=None):
         self.palm, self.tips = palm, dict(tips)
         self.endpoints = endpoints
         self.samples = {finger: [] for finger in tips}
         self._last_stamp = started
         self._feedback = deque(maxlen=300)
         self._pending = deque(maxlen=90)
+        self.path = path
+        if path is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open('x', encoding='utf-8', newline='\n') as stream:
+                stream.write(json.dumps(dict(
+                    schema='mmhand.visual.recording.v1', started_unix_s=started,
+                    timestamp_source='D435 backend_timestamp', translation_unit='m',
+                    palm_tag_id=palm, tip_tag_ids={FINGERS[i]: tag for i, tag in tips.items()},
+                    joint_indices={FINGERS[i]: contact.FINGER_JOINTS[i] for i in tips},
+                    manual_min_raw=endpoints[0], manual_max_raw=endpoints[1],
+                ), allow_nan=False) + '\n')
 
     def observe(self, feedback, frames):
         for frame in feedback:
@@ -65,6 +78,7 @@ class VisualRecording:
         times, readings = zip(*self._feedback)
         # Least USB delay in the rolling window approximates the P4-to-host clock offset.
         offset = min(frame.received_at - t for t, frame in self._feedback)
+        paired = []
         while self._pending:
             frame = self._pending[0]
             timestamp = frame.stamp - offset
@@ -81,7 +95,18 @@ class VisualRecording:
                     continue
                 counts = self._interpolate(a, b, fraction, contact.FINGER_JOINTS[finger])
                 if counts is not None:
-                    self.samples[finger].append((counts, relative(frame.poses[self.palm], frame.poses[tag])))
+                    pose = relative(frame.poses[self.palm], frame.poses[tag])
+                    paired.append((finger, frame.sequence, frame.stamp, counts, pose))
+        if paired and self.path is not None:
+            # Close each batch so a stopped or interrupted page leaves readable samples.
+            lines = ''.join(json.dumps(dict(finger=FINGERS[i], frame_sequence=seq, t_s=stamp,
+                                            signed_counts=c, palm_T_tip=T.tolist()), allow_nan=False) + '\n'
+                            for i, seq, stamp, c, T in paired)
+            with self.path.open('r+', encoding='utf-8', newline='\n') as stream:
+                stream.seek(0, SEEK_END)
+                stream.write(lines)
+        for finger, _, _, counts, pose in paired:
+            self.samples[finger].append((counts, pose))
 
     def _interpolate(self, a, b, fraction, joints):
         low, high = self.endpoints

@@ -57,8 +57,8 @@ def run_ui(*, ros2_enabled=True, backend=None, show=True, port=8080):
         else:
             hand.set_ros_availability(False, 'Disabled by --no-ros2')
         @ui.page('/')
-        def index():
-            build_page(hand)
+        def index(view: str = ''):
+            build_page(hand, view=view)
 
         async def shutdown():
             try:

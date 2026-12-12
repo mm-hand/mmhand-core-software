@@ -25,7 +25,7 @@ from desktop.core.dual_contact_calibration import (
 from desktop.core.tactile_geometry import FINGER_NAMES, SEGMENT_NAMES, SENSOR_LINKS, SENSOR_ORDER, module_points
 
 from .common import label
-from .hand_scene import SCENE, HandScene, add_force_arrow, draw_force_arrow, make_camera, register_meshes
+from .hand_scene import SCENE, HandScene, add_force_arrow, draw_force_arrow, make_camera
 
 INSTRUCTIONS = (
     'With the hand unloaded, zero the tactile sensors and click Start recording. '
@@ -84,7 +84,6 @@ def build(hand, _act):
     highlighted = ()
     saved_tail = preview_tail = device_id = None
     coverage = []
-    register_meshes()
 
     with ui.row().classes('page-toolbar'):
         zero = ui.button('Tactile sensor force zeroing', color='primary')
