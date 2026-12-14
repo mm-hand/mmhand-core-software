@@ -163,11 +163,21 @@ void sampleCpuUsage()
     for (uint8_t id = 0; id < TASK_RUNTIME_COUNT; id++) handles[id] = g_slots[id].handle;
     portEXIT_CRITICAL(&g_runtimeLock);
 
-    TaskRuntimeCounterType totalRuntime = 0;
     const int8_t scanCore = (int8_t)xPortGetCoreID();
     const uint32_t scanStartUs = (uint32_t)esp_timer_get_time();
-    const UBaseType_t count = uxTaskGetSystemState(
-        g_taskStatusBuffer, kRuntimeStatusCapacity, &totalRuntime);
+    // 只读注册任务和两个 Idle 的运行计数。栈水位已有单独采样，避免在全任务扫描时阻塞 CAN 接收。
+    static_assert(TASK_RUNTIME_COUNT + 2 <= kRuntimeStatusCapacity);
+    UBaseType_t count = 0;
+    auto readCounter = [&](TaskHandle_t handle) {
+        if (!handle) return;
+        // eRunning 仅作占位，后续不用任务状态；pdFALSE 跳过栈水位扫描。
+        vTaskGetInfo(handle, &g_taskStatusBuffer[count++], pdFALSE, eRunning);
+    };
+    for (TaskHandle_t handle : handles) readCounter(handle);
+    readCounter(xTaskGetIdleTaskHandleForCore(0));
+    readCounter(xTaskGetIdleTaskHandleForCore(1));
+    const TaskRuntimeCounterType totalRuntime = portGET_RUN_TIME_COUNTER_VALUE();
+
     const uint32_t scanElapsedUs = (uint32_t)esp_timer_get_time() - scanStartUs;
     portENTER_CRITICAL(&g_runtimeLock);
     g_lastCpuScan = {scanStartUs, scanElapsedUs, scanCore};
