@@ -139,10 +139,12 @@ ROS2 and replay stay independent of UI.
 For each active joint the parameters are (tx, ty, tz, alpha, beta, k, b).
 The rotation vector is alpha and beta along the two axes perpendicular to
 the nominal joint axis. The joint angle in degrees is k times the signed
-encoder count plus b. With N training rows and J active joints, add this
-penalty to the sum of squared data residuals:
+encoder count plus b. With N training rows and J active joints, the loss is
+the mean squared data residual plus a per-joint prior:
 
-    0.3 N/J sum_j (||delta t_j||² / (10 mm)² + ||delta tilt_j||² / (5 deg)²)
+    1/N sum_i ||r_i||² + 0.3/J sum_j (||delta t_j||² / (10 mm)² + ||delta tilt_j||² / (5 deg)²)
+
+r_i is the data residual vector of training row i.
 
 Project every finite-difference probe and trial onto separate per-joint
 balls of radius 5 mm and 8 degrees around the initial geometry. The solver
@@ -163,7 +165,7 @@ Legacy count/pose pairs have no timing for temporal checks.
 
 Contact uses complete slides with a valid release, finite encoders and
 paired centers. For gap d between the closest taxels, contact probability
-is sigmoid((0.8 mm - d) / 0.4 mm). The squared residual sum uses twice
+is sigmoid((0.8 mm - d) / 0.4 mm). Each row contributes twice
 the binary cross-entropy with release weight N_contact/N_release.
 For each touching pair add 8 (sqrt(1 + (D / 2 mm)²) - 1), where D is
 the distance between the two transformed pressure centers. This robust

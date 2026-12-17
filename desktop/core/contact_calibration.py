@@ -151,7 +151,9 @@ def _module_distances(transforms, clouds, a, b):
 def fit_joints(base, joints, sample_count, errors):
     """Fit joint origins, two axis tilts and encoder k/b with a per-joint prior."""
     reference = base[joints]
-    weight = np.sqrt(GEOMETRY_PRIOR * sample_count / len(joints))
+    # LM squares residuals. Average observations per sample and geometry per joint.
+    data_weight = 1. / math.sqrt(sample_count)
+    prior_weight = math.sqrt(GEOMETRY_PRIOR / len(joints))
     scales = np.array([POSITION_SCALE] * 3 + [ROTATION_SCALE] * 2)
 
     def unpack(x):
@@ -169,7 +171,7 @@ def fit_joints(base, joints, sample_count, errors):
 
     def residual(x):
         prior = (x.reshape(-1, 7)[:, :5] - reference[:, :5]) / scales
-        return np.r_[errors(unpack(x)), weight * prior.ravel()]
+        return np.r_[data_weight * errors(unpack(x)), prior_weight * prior.ravel()]
 
     values, used = _levenberg_marquardt(residual, reference.ravel(), np.tile(_STEP_BY_COLUMN, len(joints)),
                                         SOLVE_ITERATIONS, project=project)

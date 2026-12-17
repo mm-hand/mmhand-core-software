@@ -162,6 +162,30 @@ def test_contact_solution_lives_in_the_calibration_bundle(tmp_path, monkeypatch)
     assert payload["joint_calib_results"] == [None] * 21
 
 
+def test_joint_fit_averages_cost_and_preserves_fit_when_samples_repeat(monkeypatch):
+    base = contact_module._geometry_from_mappings(initial_mappings())
+    lm = contact_module._levenberg_marquardt
+    costs = []
+
+    def inspect_cost(residual, x, *args, **kwargs):
+        probe = x.copy()
+        probe[0] += .002
+        r = residual(probe)
+        costs.append(r @ r)
+        return lm(residual, x, *args, **kwargs)
+
+    monkeypatch.setattr(contact_module, '_levenberg_marquardt', inspect_cost)
+
+    def fit(n):
+        def errors(params):
+            return np.tile([(params[0, 0] - .003) / .010, .2], n)
+        return contact_module.fit_joints(base, [0, 1], n, errors)[0]
+
+    np.testing.assert_allclose(fit(1), fit(10), atol=1e-10)
+    expected = .1**2 + .2**2 + .3 / 2 * .2**2
+    assert costs == pytest.approx([expected, expected])
+
+
 def test_projected_joint_fit_limits_all_evaluations_and_regularizes_only_geometry():
     base = contact_module._geometry_from_mappings(initial_mappings())
     base[2, :5] = (.001, .002, 0., .01, .02)
