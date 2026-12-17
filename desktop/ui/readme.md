@@ -5,8 +5,8 @@ If port 8080 is occupied, the app automatically serves on the next free port
 and prints the chosen port. Omit `--no-ros2` when the ROS2 environment is
 available.
 
-`browser_view.py` builds the fixed connection bar, status bar, four main tabs with subpages, dialogs
-and System Log. `web/` has one ordinary build/refresh module per page, and
+`browser_view.py` builds the fixed connection bar, status bar, four main tabs with subpages and dialogs.
+Session logs, including slow UI ticks, go to logs/session_*.log without an on-screen log panel. `web/` has one ordinary build/refresh module per page, and
 `common.py` provides small native component helpers. No page base class or
 separate frontend project is used.
 
@@ -17,8 +17,7 @@ contains Hand and Curves; Settings contains Renumber Motor, Control Parameters a
 calibration pages and Plot > Hand are built on first visit. Plot > Hand splits
 the preview left/right:
 the left pane is the interactive URDF pose scene (gray current pose, light-green
-target pose, Reset view), the right pane is the MMHand palm stereo feed; the
-System Log stays below both. The tactile editor was removed: the
+target pose, Reset view), the right pane is the MMHand palm stereo feed. The tactile editor was removed: the
 PaXini modules on this hand do not accept the documented SPI ID write.
 The motor editor warns that same-bus duplicate IDs cannot be distinguished or
 renamed separately. See `docs/debug/id-reset.md`.
@@ -71,19 +70,26 @@ ROS2 and replay stay independent of UI.
   original mounts, with the same print orientation. Connect Camera, select the
   palm and any fingertips by their visible IDs, and Start Recording with P4 idle
   after Joint Calibration. Move the selected fingers slowly by hand, then Stop
-  Recording and Solve. Only the left IR image is shown; both eyes measure pose.
+  Recording and Solve. The D435 uses only the two infrared streams at
+  848×480 (30 FPS), falling back to 640×480 (30 or 15 FPS). The browser fetches
+  one left IR preview JPEG at a time, at most 512 pixels wide.
+  Both eyes must detect the same unique ID. The worker triangulates the four
+  full-resolution corners and refines the pose against both images (2 px RMS
+  limit per eye). Hold still to check 3 s RMS jitter in left-camera coordinates
+  (mm / degrees). Recording requires the palm and at least one selected tip.
+  Both streams need valid D435 `backend_timestamp` values (Unix milliseconds on
+  Windows) within 12 ms of each other. Otherwise only the left preview is available.
+  A reload returns to Visual Calibration without reopening the camera or recording.
   Gray and light-blue hands show before/after FK with the same encoder readings.
-  The browser fetches and decodes only the latest left preview over local HTTP,
-  one request at a time while the tab is visible. Preview JPEGs are at most 512
-  pixels wide. Left tag detection uses the original image and does not wait for
-  stereo pose fitting. Only while recording, the worker fits the selected
-  tags from the original stereo pair; it skips older unprocessed pairs when busy.
-  A reload returns to Visual Calibration without reconnecting the camera or
-  restarting recording.
-  A lower-bandwidth USB connection can use 640×480 dual IR. Recording uses
-  D435 driver `backend_timestamp` values on both IR streams (Unix milliseconds
-  on Windows). If either timestamp is unusable, only the left preview is shown.
-  Vary the joint angles; a low fit error need not identify every parameter.
+  The five rows show synchronized sample counts, joint spans (1st–99th percentile
+  in degrees using the manual mapping) and fitted RMS on the solver check set.
+  Red/amber flag fewer than 500/1500 samples, less than 30/70 percent of URDF
+  travel, and errors above 12/8 mm or 8/5 degrees. They do not block saving.
+  Use 重新录制 to capture just one mapped finger and 停止录制 to finish.
+  Only fingers with new samples replace prior takes on Stop. Interruptions
+  leave the previous take intact. Solve fits pending fingers and merges them
+  with the other results. A new device, snapshot or manual range starts a
+  separate set of takes. Reloading clears in-memory results.
   Each Start Recording creates a JSON Lines file in `logs/visual_calibration/`
   (under `MMHAND_LOG_DIR` if set). Valid synchronized samples are appended during
   recording, even if you never press Solve or Save Visual Calibration. The first

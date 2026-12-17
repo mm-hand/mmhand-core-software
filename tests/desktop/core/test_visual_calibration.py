@@ -74,9 +74,45 @@ def test_preview_marks_ids_and_stereo_uses_only_unique_pairs():
     hits = visual_camera._unique_corners(corners, ids, selected)
     poses = visual_camera._stereo_poses(hits, right, rig, detector, 17)
     assert set(poses) == selected
+    # Preview can track a single tag, but still requires both eyes.
+    tip = {42: hits[42]}
+    assert set(visual_camera._stereo_poses(tip, right, rig, detector, None)) == {42}
+    assert visual_camera._stereo_poses(tip, np.full_like(right, 255), rig, detector, None) == {}
+    assert visual_camera._stereo_poses(tip, right, rig, detector, 17) == {}
     np.testing.assert_allclose(poses[17][:3, 3], [0, 0, .43], atol=.004)
     assert visual_camera._stereo_poses(hits, np.full_like(right, 255), rig, detector, 17) == {}
     assert set(visual_camera._unique_corners((*corners, corners[0]), (*ids, ids[0]), selected)) == selected - {ids[0]}
+
+
+@pytest.mark.parametrize('background', [0, 255])
+def test_green_id_and_outline_on_scaled_preview(monkeypatch, background):
+    corners = np.float32([[[320, 140], [528, 140], [528, 340], [320, 340]]])
+    monkeypatch.setattr(visual_camera, '_detect', lambda *_: ([corners], (42,)))
+    jpeg, *_ = visual_camera._left_preview(np.full((480, 848), background, np.uint8), None)
+    image = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+    b, g, r = cv2.split(image[125:165, 220:292])
+    assert np.count_nonzero((g > 180) & (b < 100) & (r < 100)) > 50
+    assert np.count_nonzero((g < 60) & (b < 60) & (r < 60)) > 50
+
+
+def test_jitter_rms_wraparound_and_independent_loss():
+    a, b = np.eye(4), np.eye(4)
+    b[:3, 3] = [.006, .008, 0.]
+    for pose, angle in [(a, 179.), (b, -179.)]:
+        pose[:3, :3] = cv2.Rodrigues(np.array([0., 0., np.deg2rad(angle)]))[0]
+    assert visual_camera._pose_rms([a, b]) == pytest.approx((5., 1.))
+    histories = [visual_camera._Jitter(0.) for _ in range(6)]
+    for i in range(25):
+        for history in histories:
+            history.add(i / 8, b if i == 0 else a)
+    assert histories[0].window(2.9) == ()
+    assert len(histories[0].window(3.)) == 25
+    for history in histories[1:]:
+        history.add(3.25, a)
+        assert visual_camera._pose_rms(history.window(3.5)) == pytest.approx((0., 0.), abs=2e-6)
+    assert histories[0].window(3.5) is None
+    histories[0].add(3.6, a)
+    assert histories[0].window(3.6) == ()
 
 
 @pytest.mark.parametrize('bit_errors', [0, 1, 2])
@@ -149,7 +185,7 @@ def test_single_camera_owner_and_preview_without_timestamp(monkeypatch):
     assert closed.is_set() and not camera.snapshot(owner)[0]
 
 
-@pytest.mark.parametrize('restart', [False, True])
+@pytest.mark.parametrize('restart', [False, True, 'preview'])
 def test_recording_uses_latest_owned_pair_without_blocking_preview(monkeypatch, restart):
     inputs, consumed = Queue(), Queue()
     entered, release = threading.Event(), threading.Event()
@@ -188,14 +224,18 @@ def test_recording_uses_latest_owned_pair_without_blocking_preview(monkeypatch, 
         assert camera.start(owner)
         send(1)
         assert not fits and not camera.frames(owner, 0)
-        assert camera.begin_recording(owner, 17, [42]) == 1
+        if restart == 'preview':
+            assert camera.preview_jitter(owner, [42]) == {}
+        else:
+            assert camera.begin_recording(owner, 17, [42]) == 1
         send(2)
         assert entered.wait(2)
         send(3)
         send(4)
         assert not fits and not camera.frames(owner, 0)
         if restart:
-            camera.end_recording(owner)
+            if restart != 'preview':
+                camera.end_recording(owner)
             assert camera.begin_recording(owner, 17, [99]) == 4
             send(5)
         release.set()
@@ -205,7 +245,7 @@ def test_recording_uses_latest_owned_pair_without_blocking_preview(monkeypatch, 
             time.sleep(.005)
         rows = camera.frames(owner, 0)
         assert [(f.sequence, f.stamp) for f in rows] == [(n, float(n)) for n in expected]
-        assert fits == [(17, {17: 2, 42: 2}, 2),
+        assert fits == [(None, {42: 2}, 2) if restart == 'preview' else (17, {17: 2, 42: 2}, 2),
                         (17, {17: 5, 99: 5}, 5) if restart else (17, {17: 4, 42: 4}, 4)]
         assert camera.frames('another-tab', 0) == ()
         camera.end_recording(owner)

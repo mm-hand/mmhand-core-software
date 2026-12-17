@@ -72,7 +72,7 @@ def build(hand, act, load_calibration, confirm):
                         min_value.set_value(show(row['manual_min']))
                         max_value.set_value(show(row['manual_max']))
                         if 'FAILED' in row['joint_quality']:
-                            hint = 'Transaction failed. See System Log and Operation History for the actual reason.'
+                            hint = 'Transaction failed. See Operation History and the session log file for details.'
                         else:
                             hint = (f"Manual span {show(row['span'])} vs URDF span {row['urdf_span']} counts; "
                                     f"difference {show(row['difference'])} counts. Installation warning threshold >360 counts. "

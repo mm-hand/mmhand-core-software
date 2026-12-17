@@ -61,7 +61,7 @@ def build(hand, act, load_calibration):
                         manual_suspect = (bool(result.get('assemblyWarningReason'))
                                           or (offset or 0) >= 350 or (shortfall or 0) >= 300)
                         if 'FAILED' in row['motor_quality']:
-                            hint = 'Transaction failed. See System Log and Operation History for the actual reason.'
+                            hint = 'Transaction failed. See Operation History and the session log file for details.'
                         elif manual_suspect:
                             hint = (f"Manual endpoints look wrong for J{j:02d} (offset {show(offset)}, "
                                     f"shortfall {show(shortfall)}). Re-capture this joint's Manual Min/Max, "

@@ -2,6 +2,7 @@
 import asyncio
 import time
 from unittest.mock import Mock
+import numpy as np
 import pytest
 from nicegui import Client, core, ui
 from nicegui.events import GenericEventArguments
@@ -577,13 +578,12 @@ def test_shell_has_one_stop_default_recording_and_exact_navigation(page):
     assert sum('STOP' in e.text for e in buttons) == 1
     assert not next(e for e in buttons if 'STOP' in e.text).enabled
     assert not any('Save Data:' in e.text for e in buttons)
-    assert len([e for e in client.elements.values() if isinstance(e, ui.log)]) == 1
+    assert not any(isinstance(e, (ui.log, ui.splitter)) for e in client.elements.values())
     navigation, calibration, _, plot, _ = [e for e in client.elements.values() if isinstance(e, ui.tabs)]
     assert navigation.value == 'Calibration'
     assert calibration.value == 'Joint Calibration'
     panels = next(e for e in client.elements.values() if isinstance(e, ui.tab_panels))
-    workspace = next(e for e in client.elements.values() if isinstance(e, ui.splitter))
-    assert panels.parent_slot is workspace.before
+    assert 'console-shell' in panels.parent_slot.parent.classes
 
     def toolbars():
         rows = [e for e in client.elements.values() if 'page-toolbar' in e.classes]
@@ -638,6 +638,43 @@ def test_calibration_view_is_restored_without_reopening_camera(page, monkeypatch
     else:
         assert not previews
         camera.snapshot.assert_not_called()
+
+
+def test_visual_connect_waits_for_first_frame_and_tag_selection(page):
+    hand, client = page
+    camera = Mock(spec=VisualCamera)
+    camera.snapshot.return_value = (True, False, '', False, ())
+    refresh = visual_view.build(hand, camera)
+    snapshot = idle_snapshot(hand)
+    refresh(snapshot)
+    preview, = (e for e in client.elements.values() if isinstance(e, visual_view.VisualPreview))
+    assert not preview._props['endpoint']
+    assert 'Left infrared · AprilTag ID' in label_texts(client)
+    camera.snapshot.return_value = (True, True, '', True, (0, 1))
+    refresh(snapshot)
+    assert preview._props['endpoint'].startswith('/visual-preview/')
+    assert any('D435 connected' in text for text in label_texts(client))
+    camera.preview_jitter.assert_not_called()
+    palm = next(e for e in client.elements.values() if isinstance(e, ui.select) and e._props['label'] == 'Palm')
+    camera.preview_jitter.return_value = {}
+    run_ui_action(lambda: palm.set_value(0))
+    camera.preview_jitter.assert_called_once()
+    assert camera.preview_jitter.call_args.args[1] == [0]
+    camera.preview_jitter.reset_mock()
+    run_ui_action(lambda: palm.set_value(1))
+    camera.preview_jitter.assert_called_once()
+    assert camera.preview_jitter.call_args.args[1] == [1]
+    camera.preview_jitter.reset_mock()
+    run_ui_action(lambda: palm.set_value(None))
+    camera.preview_jitter.assert_called_once()
+    assert camera.preview_jitter.call_args.args[1] == ()
+    camera.preview_jitter.reset_mock()
+    run_ui_action(lambda: (palm.set_value(0), palm.set_value(1)))
+    camera.preview_jitter.assert_called_once()
+    assert camera.preview_jitter.call_args.args[1] == [1]
+    camera.preview_jitter.reset_mock()
+    run_ui_action(lambda: (palm.set_value(0), refresh(None)))
+    camera.preview_jitter.assert_not_called()
 
 
 def test_visual_scene_batches_creation_and_pose(page, monkeypatch):
@@ -1507,8 +1544,9 @@ def test_visual_page_selects_palm_records_one_finger_and_compares_the_same_count
     camera = Mock(spec=VisualCamera)
     camera.snapshot.return_value = (True, True, '', True, (17, 42))
     camera.begin_recording.return_value = 1
+    camera.preview_jitter.return_value = {17: (.12, .31), 42: None}
     camera.frames.return_value = ()
-    models = Mock(models={'gray': {}, 'fitted': {}})
+    models = Mock(models={'gray': {}})
     monkeypatch.setattr(visual_view, 'HandScene', lambda _: models)
     refresh = visual_view.build(hand, camera, opening_from_url=True)
     refresh(snapshot)
@@ -1517,13 +1555,14 @@ def test_visual_page_selects_palm_records_one_finger_and_compares_the_same_count
         'Disconnect Camera', 'Start Recording', 'Stop Recording', 'Solve', 'Save Visual Calibration']
     preview, = (e for e in client.elements.values() if isinstance(e, visual_view.VisualPreview))
     scene, = (e for e in client.elements.values() if isinstance(e, ui.scene))
-    summary = next(e for e in client.elements.values() if isinstance(e, ui.label) and e.text == 'No samples recorded.')
+    summary = next(e for e in client.elements.values() if isinstance(e, ui.label) and e.text.startswith('Use 50 mm AprilTags'))
     notices = summary.parent_slot.parent
     preview_row = scene.parent_slot.parent.parent_slot.parent
     assert preview.parent_slot.parent.parent_slot.parent.parent_slot.parent is preview_row
     siblings = preview_row.parent_slot.children
     assert siblings.index(notices) < siblings.index(preview_row)
     texts = [e.text for e in notices.default_slot.children]
+    assert len(texts) == 2
     assert any('Interrupted recordings' in text for text in texts)
     assert any(text.startswith('Use 50 mm AprilTags') for text in texts)
     first_source = preview._props['endpoint']
@@ -1536,6 +1575,8 @@ def test_visual_page_selects_palm_records_one_finger_and_compares_the_same_count
     run_ui_action(lambda: pickers['Thumb'].set_value(17))
     assert pickers['Palm'].value == 17 and pickers['Thumb'].value is None
     run_ui_action(lambda: pickers['Index'].set_value(42))
+    assert summary.text == 'Palm: 0.12/0.31    Thumb: --    Index: Lost    Middle: --    Ring: --    Little: --'
+    assert any('Jitter (3s RMS)' in text for text in label_texts(client))
     camera.snapshot.return_value = (True, False, '', True, (17, 42))
     refresh(snapshot)
     assert not button(client, 'Start Recording').enabled
@@ -1548,7 +1589,8 @@ def test_visual_page_selects_palm_records_one_finger_and_compares_the_same_count
     click_async(button(client, 'Start Recording'))
     assert button(client, 'Stop Recording').enabled and not pickers['Palm'].enabled
     recording, = (tmp_path / 'visual_calibration').glob('visual_*.jsonl')
-    assert f'Raw samples: {recording}' in label_texts(client)
+    assert not any('Raw samples:' in text or str(recording) in text for text in label_texts(client))
+    assert summary.text == 'Palm ID: 17    Index: 0'
     for ms, raw in [(10, 1010), (30, 1030)]:
         history.record('encoder_raw', ms, (raw,) * 21, (1 << 21) - 1, 100 + ms / 1000)
     poses = {17: np.eye(4), 42: np.eye(4)}
@@ -1558,7 +1600,7 @@ def test_visual_page_selects_palm_records_one_finger_and_compares_the_same_count
         refresh(snapshot)  # A periodic capture writes before any Stop or Solve.
     else:
         click(button(client, 'Stop Recording'))
-    assert summary.text == 'Index: 1'
+    assert summary.text == ('Palm ID: 17    Index: 1' if interrupted else 'Index: 1')
     assert camera.begin_recording.call_args.args[1] == 17
     assert tuple(camera.begin_recording.call_args.args[2]) == (42,)
     saved_samples = recording.read_text(encoding='utf-8')
@@ -1584,18 +1626,101 @@ def test_visual_page_selects_palm_records_one_finger_and_compares_the_same_count
                     metrics={3: dict(samples=1, holdout=0, before=[2., 1.], after=[.4, .3])})
 
     monkeypatch.setattr(visual_view.run, 'cpu_bound', fit)
+    models.add_model.assert_not_called()
     click_async(button(client, 'Solve'))
+    models.add_model.assert_called_once_with('fitted', '#93c5fd', .55)
     assert button(client, 'Save Visual Calibration').enabled
     gray, fitted = [call.args[1] for call in models.apply.call_args_list[-2:]]
     assert fitted[12] - gray[12] == pytest.approx(2.)
     assert gray[16] is fitted[16] is None
-    assert summary.text.splitlines() == [
-        'Joint Calibration → Fitted',
-        'Index (1 samples, no holdout): Position RMS: 2.00 → 0.40 mm · Orientation RMS: 1.00° → 0.30°',
-    ]
+    assert 'Index (no holdout) 2.00/1.00 → 0.40/0.30' in summary.text
     saver = Mock()
     monkeypatch.setattr(visual_view, 'save_contact', saver)
     click(button(client, 'Save Visual Calibration'))
     assert saver.call_args.kwargs['device_id'] == '1234567812345678'
     refresh(None)
     camera.stop.assert_called_once()
+
+
+def test_visual_rerecord_keeps_other_fingers_and_recovers_empty_or_interrupted_take(page, monkeypatch, tmp_path):
+    hand, client = page
+    snapshot = idle_snapshot(hand)
+    state = hand.get_state_snapshot()
+    state.product_fingerprint = {'device_id': '1234567812345678'}
+    state.manual_reference_valid_bitmap = (1 << 21) - 1
+    state.manual_reference_min_raw = [1000] * 21
+    state.manual_reference_max_raw = [5000] * 21
+    monkeypatch.setattr(hand, 'get_state_snapshot', lambda: state)
+    monkeypatch.setattr(hand, 'application_snapshot', lambda **_: snapshot)
+    monkeypatch.setattr(hand, 'read_contact_feedback', lambda *_: ((hand, 0), ()))
+    monkeypatch.setattr(visual_view, 'LOG_DIR', tmp_path)
+    monkeypatch.setattr(visual_view, 'HandScene', lambda _: Mock(models={}))
+    camera = Mock(spec=VisualCamera)
+    camera.snapshot.return_value = (True, True, '', True, (1, 2, 5))
+    camera.preview_jitter.return_value = {}
+    camera.frames.return_value = ()
+    camera.begin_recording.return_value = 0
+    takes = []
+    def observe(take, *_):
+        if take not in takes:
+            takes.append(take)
+    monkeypatch.setattr(visual_view.VisualRecording, 'observe', observe)
+    refresh = visual_view.build(hand, camera)
+    refresh(snapshot)
+    assert not any(isinstance(e, ui.dialog) for e in client.elements.values())
+    pickers = {e._props['label']: e for e in client.elements.values() if isinstance(e, ui.select)}
+    for name, tag in [('Palm', 1), ('Ring', 2), ('Index', 5)]:
+        run_ui_action(lambda: pickers[name].set_value(tag))
+    calls = []
+    async def fit(fn, rows, mappings):
+        calls.append(set(rows))
+        js = [j for i in rows for j in visual_view.FINGER_JOINTS[i]]
+        return dict(joints=js, names=list(map(str, range(21))), k=[1]*21, b=[len(calls)]*21,
+                    params=[[len(calls)]]*21, origins={str(j): len(calls) for j in js},
+                    metrics={i: dict(holdout=1, before=[5., 4.], after=[2., 3.]) for i in rows})
+    monkeypatch.setattr(visual_view.run, 'cpu_bound', fit)
+    saver = Mock()
+    monkeypatch.setattr(visual_view, 'save_contact', saver)
+    save = button(client, 'Save Visual Calibration')
+    solve = button(client, 'Solve')
+    click_async(button(client, 'Start Recording'))
+    for rows in takes[-1].samples.values():
+        rows.append(([0]*4, np.eye(4)))
+    click(button(client, 'Stop Recording'))
+    click_async(solve)
+    assert save.enabled and not solve.enabled
+    ring = [e for e in client.elements.values() if isinstance(e, ui.button) and e.text == '重新录制'][3]
+    camera.snapshot.return_value = (True, True, '', True, (1, 2))
+    refresh(snapshot)
+    assert not button(client, 'Start Recording').enabled and ring.enabled
+    click(ring)
+    assert ring.text == '停止录制' and tuple(camera.begin_recording.call_args.args[2]) == (2,)
+    click(ring)
+    assert save.enabled and not solve.enabled
+    click(ring)
+    takes[-1].samples[1].append(([42]*4, np.eye(4)))
+    refresh(None)
+    refresh(snapshot)
+    assert save.enabled and not solve.enabled
+    click(ring)
+    takes[-1].samples[1].append(([100]*4, np.eye(4)))
+    click(ring)
+    assert not save.enabled and solve.enabled
+    click_async(solve)
+    assert calls == [{1, 3}, {1}]
+    click(save)
+    result = saver.call_args.args[1]
+    assert result['joints'] == [4, 5, 6, 7, 12, 13, 14, 15]
+    assert result['b'][4] == 2 and result['b'][12] == 1
+    assert result['origins']['4'] == 2 and result['origins']['12'] == 1
+    assert len(list((tmp_path / 'visual_calibration').glob('*.jsonl'))) == 4
+
+
+def test_visual_motion_coverage_maps_thumb_cmc_and_rejects_spike():
+    mappings = visual_view.initial_mappings([0]*21, [4000]*21)
+    rows = [([i, 0, 0, 0, 2*i], None) for i in range(1001)]
+    rows.append(([0, 0, 0, 0, 16000], None))
+    coverage = visual_view._coverage(4, rows, mappings)
+    assert coverage[16][1] == pytest.approx(.245, abs=.002)
+    assert coverage[20][1] == pytest.approx(.49, abs=.002)
+    assert coverage[19][0] == 0

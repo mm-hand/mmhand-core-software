@@ -18,7 +18,7 @@ PLOT_LEAVES = ('Curves',)
 # Only this leaf consumes snapshot['curves'] / snapshot['control_components'].
 CURVE_LEAVES = ('Curves',)
 
-# A tick blocking the event loop longer than this is logged to System Log.
+# A tick blocking the event loop longer than this is recorded in the session log file.
 SLOW_TICK_LIMIT_MS = 50.0
 
 # Hidden heartbeat label class shared by browser_view and the injected JS.

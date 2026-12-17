@@ -13,6 +13,7 @@ from fastapi.responses import Response
 from nicegui import app, core, run, ui
 from desktop.core.palm_camera import PalmCamera, camera_devices
 from desktop.core.visual_camera import VisualCamera
+from desktop.core.session_log import log_session
 from desktop.core.user_issues import issue_text, operation_issue
 from desktop.core.data_recording.topic_schema import CSV_TOPIC_FILENAMES, DEFAULT_TOPICS
 from . import refresh_policy as policy
@@ -119,12 +120,6 @@ body {background:#F5F7FA;color:#1e293b}
 .finger-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
 .q-card {border-radius:10px;box-shadow:0 1px 4px #182b4410;padding:12px;gap:8px}
 .joint-row {border-top:1px solid #e8edf3;padding-top:8px}
-.console-workspace {flex:1;min-height:0;width:100%}
-.console-workspace > .q-splitter__before {display:flex;flex-direction:column;min-height:0}
-.console-workspace > .q-splitter__separator {height:8px;background:#e2e8f0;cursor:row-resize}
-.log-resize-grip {width:40px;height:3px;border-radius:2px;background:#94a3b8}
-.system-log {height:100%;min-height:0;background:white;padding:6px 12px;gap:4px;overflow:hidden}
-.system-log .nicegui-log {flex:1;min-height:0;width:100%;font:11px ui-monospace,monospace;color:#475569}
 .ui-heartbeat {display:none}
 .q-btn {text-transform:none;border-radius:6px;font-size:12px}
 .tactile-grid {display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px}
@@ -294,7 +289,7 @@ def build_page(hand, palm=None, *, view=''):
         ui.run_javascript(self_heal_script())
     # The heartbeat should not depend on a successful status/preview refresh.
     heartbeat = ui.label('0').classes(policy.HEARTBEAT_LABEL_CLASS)
-    preview_token, inspect_operation, log_sequence = [None], [None], [0]
+    preview_token, inspect_operation = [None], [None]
     displayed_calibration_alerts = set()
     pending_calibration_alerts = []
     with ui.dialog().props('persistent') as calibration_dialog, ui.card().classes('w-[600px] max-w-full'):
@@ -527,7 +522,7 @@ def build_page(hand, palm=None, *, view=''):
 
     with ui.element('div').classes('console-shell'):
         with ui.row().classes('connection-bar items-center w-full'):
-            ui.label('MM-Hand Console').classes('font-semibold text-base whitespace-nowrap')
+            ui.label('MM-Hand').classes('font-semibold text-base whitespace-nowrap')
             selectors, buttons, ages = {}, {}, {}
             for name in ('p4', 's3'):
                 ui.label(name.upper()).classes('text-xs font-semibold')
@@ -558,35 +553,26 @@ def build_page(hand, palm=None, *, view=''):
         for badge in badges.values(): badge.on('click', lambda: tabs.set_value('Settings'))
         refreshers, deferred = {}, {}
         subtabs = {}
-        with ui.splitter(horizontal=True, reverse=True, value=18, limits=(10, 70)).classes('console-workspace') as workspace:
-            with workspace.before:
-                with ui.tab_panels(tabs, value=TABS[0], animated=False).classes('page-panels').props('keep-alive') as panels:
-                    for group in TABS:
-                        with ui.tab_panel(group).classes('w-full'):
-                            initial = visual_view.PAGE if group == 'Calibration' and on_visual else SUBTABS[group][0]
-                            with ui.tabs(value=initial).classes('console-subtabs w-full').props('dense no-caps active-color=primary') as child_tabs:
-                                for name in SUBTABS[group]: ui.tab(name)
-                            subtabs[group] = child_tabs
-                            with ui.tab_panels(child_tabs, value=initial, animated=False).classes('w-full').props('keep-alive'):
-                                for name in SUBTABS[group]:
-                                    with ui.tab_panel(name) as panel:
-                                        if name in LIVE_CALIBRATION or name == 'Hand': deferred[name] = panel
-                                        elif name == 'Joint Calibration': refreshers[name] = joint_calibration.build(hand, act, open_import, confirm)
-                                        elif name == 'Motor Calibration': refreshers[name] = motor_calibration.build(hand, act, open_import)
-                                        elif name == 'Feedback Control': refreshers[name] = feedback_control.build(hand, act)
-                                        elif name == 'Direct Control': refreshers[name] = direct_control.build(hand, act, confirm, leave_direct_control)
-                                        elif name == 'Replay': refreshers[name] = replay.build(hand, act)
-                                        elif name == 'Curves': refreshers[name] = plots.build()
-                                        elif name == 'Renumber Motor': refreshers[name] = renumber_motors.build(hand, act)
-                                        elif name == 'Diagnostics': refreshers[name] = diagnostics.build(hand, act)
-                                        elif name == 'Control Parameters': refreshers[name] = control_parameters.build(hand, act)
-            with workspace.separator:
-                with ui.element('div').classes('log-resize-grip'):
-                    ui.tooltip('Drag up or down to resize System Log')
-            with workspace.after:
-                with ui.column().classes('system-log w-full'):
-                    log_title = ui.label('System Log').classes('text-xs font-semibold')
-                    output = ui.log(max_lines=2000)
+        with ui.tab_panels(tabs, value=TABS[0], animated=False).classes('page-panels').props('keep-alive') as panels:
+            for group in TABS:
+                with ui.tab_panel(group).classes('w-full'):
+                    initial = visual_view.PAGE if group == 'Calibration' and on_visual else SUBTABS[group][0]
+                    with ui.tabs(value=initial).classes('console-subtabs w-full').props('dense no-caps active-color=primary') as child_tabs:
+                        for name in SUBTABS[group]: ui.tab(name)
+                    subtabs[group] = child_tabs
+                    with ui.tab_panels(child_tabs, value=initial, animated=False).classes('w-full').props('keep-alive'):
+                        for name in SUBTABS[group]:
+                            with ui.tab_panel(name) as panel:
+                                if name in LIVE_CALIBRATION or name == 'Hand': deferred[name] = panel
+                                elif name == 'Joint Calibration': refreshers[name] = joint_calibration.build(hand, act, open_import, confirm)
+                                elif name == 'Motor Calibration': refreshers[name] = motor_calibration.build(hand, act, open_import)
+                                elif name == 'Feedback Control': refreshers[name] = feedback_control.build(hand, act)
+                                elif name == 'Direct Control': refreshers[name] = direct_control.build(hand, act, confirm, leave_direct_control)
+                                elif name == 'Replay': refreshers[name] = replay.build(hand, act)
+                                elif name == 'Curves': refreshers[name] = plots.build()
+                                elif name == 'Renumber Motor': refreshers[name] = renumber_motors.build(hand, act)
+                                elif name == 'Diagnostics': refreshers[name] = diagnostics.build(hand, act)
+                                elif name == 'Control Parameters': refreshers[name] = control_parameters.build(hand, act)
 
     def current_leaf():
         group = tabs.value or TABS[0]
@@ -660,8 +646,7 @@ def build_page(hand, palm=None, *, view=''):
             if policy.slow_tick(elapsed_ms):
                 slow_ticks[kind] += 1
                 total = sum(slow_ticks.values())
-                output.push(f'UI slow tick: {kind} {elapsed_ms:.0f} ms (slow ticks: {total})')
-                set_text('slow_ticks', log_title, f'System Log · slow ticks: {total}')
+                log_session('UI', f'Slow tick: {kind} {elapsed_ms:.0f} ms (slow ticks: {total})')
 
     def refresh_body():
         snapshot = hand.application_snapshot(include_curves=False)
@@ -739,9 +724,6 @@ def build_page(hand, palm=None, *, view=''):
                 inspect_operation[0] = None
                 import_info.set_text('Validation did not produce a preview. Close and reopen this dialog, then retry.')
                 load.set_enabled(False)
-        events = hand.log_since(log_sequence[0])
-        for line in events['lines']: output.push(line)
-        log_sequence[0] = events['sequence']
 
     def pulse():
         heartbeat.set_text(f'{time.time():.3f}')
