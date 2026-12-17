@@ -65,6 +65,26 @@ ROS2 and replay stay independent of UI.
   different fingers. Connect P4 and S3 over USB, complete Joint Calibration,
   and keep P4 idle. Zero the unloaded sensors, start recording, then slide one
   pad along the other and lift. Each completed slide includes a measured release.
+  The five rows show completed sample counts (including releases), joint angle spans
+  in degrees and P90 gap and pressure-center separation in mm. The angle cells
+  include the slide in progress. Amber means more coverage is needed.
+  Re-record accepts only pairs involving that finger. Stop Recording replaces
+  all its old paired slides if at least one new slide was completed. Both fingers
+  share a slide, so the other finger's counts can change too. Unrelated pairs
+  remain intact. An empty or interrupted retake keeps the previous dataset.
+  Solve refits the joint model using all retained slides. A holdout consists of
+  entire slides covering all recorded fingers if the training set also covers
+  those fingers. Otherwise the table shows training metrics.
+  Each Start recording or Re-record creates a separate JSON Lines file under `logs/contact_calibration/`
+  (under `MMHAND_LOG_DIR` if set); **Raw samples** shows its path. Batches are
+  written as they arrive, even without Solve or Save Contact Calibration.
+  They include P4 magnetic encoders and tactile summaries, S3 per-taxel normal pressure,
+  frame timestamps, validity masks and batch IDs, and the completed trajectories
+  used by the solver. This includes feedback during the unloaded baseline and
+  frames not selected for fitting. The header records P4 identity, Manual Min/Max
+  and the selected finger index (null or absent for all fingers).
+  Stopping, deleting an in-page trajectory, clearing optional calibration, or
+  closing the page does not remove previously written batches.
 - Visual Calibration needs a D435 and `python -m pip install pyrealsense2` in the
   console's Python environment. Use 50 mm AprilTag 36h11 black borders on the
   original mounts, with the same print orientation. Connect Camera, select the
@@ -85,7 +105,7 @@ ROS2 and replay stay independent of UI.
   in degrees using the manual mapping) and fitted RMS on the solver check set.
   Red/amber flag fewer than 500/1500 samples, less than 30/70 percent of URDF
   travel, and errors above 12/8 mm or 8/5 degrees. They do not block saving.
-  Use 重新录制 to capture just one mapped finger and 停止录制 to finish.
+  Use Re-record to capture just one mapped finger and Stop Recording to finish.
   Only fingers with new samples replace prior takes on Stop. Interruptions
   leave the previous take intact. Solve fits pending fingers and merges them
   with the other results. A new device, snapshot or manual range starts a
@@ -97,9 +117,9 @@ ROS2 and replay stay independent of UI.
   stores the finger, camera timestamp `t_s` (Unix seconds), signed encoder counts
   and `palm_T_tip`, a 4×4 fingertip Tag pose in the palm Tag frame, with position
   in metres. No images are saved. An interruption leaves completed batches on disk.
-- Contact and Visual use the same unconstrained LM. Visual fits fingertip position
-  and full rotation relative to the palm and reports errors on the last part of
-  the recording. Save stores the fitted joints on this PC; the last save for a
+- Contact and Visual share projected LM. Both fit translation, two joint-axis
+  tilt components and encoder gain and offset. The joint origin is corrected
+  in its local frame. Save stores the fitted joints on this PC. The last save for a
   joint wins. Motor Calibration applies only values accepted by its existing
   mapping checks. Clear Optional Calibration on the Contact page clears both
   methods' saved results without commanding motors.
@@ -113,3 +133,64 @@ ROS2 and replay stay independent of UI.
   control owner. A latched STOP is never cleared automatically.
 - Calibration failure dialogs are scoped to the page that started the operation
   and are acknowledged once; they do not replay on page reloads or other tabs.
+
+## Shared calibration solver
+
+For each active joint the parameters are (tx, ty, tz, alpha, beta, k, b).
+The rotation vector is alpha and beta along the two axes perpendicular to
+the nominal joint axis. The joint angle in degrees is k times the signed
+encoder count plus b. With N training rows and J active joints, add this
+penalty to the sum of squared data residuals:
+
+    0.3 N/J sum_j (||delta t_j||² / (10 mm)² + ||delta tilt_j||² / (5 deg)²)
+
+Project every finite-difference probe and trial onto separate per-joint
+balls of radius 5 mm and 8 degrees around the initial geometry. The solver
+uses scaled damped least squares for up to 12 iterations, with projected
+gradient backtracking if the LM trials fail. Only cost reductions are accepted.
+The prior and projection leave k and b free.
+
+Visual uses palm-relative tag translations divided by 10 mm and rotation
+log vectors divided by 5 degrees. The GUI reserves the last 20% per finger
+for checking. On the training portion, reject isolated jumps between stable
+neighbors and outliers against a local consensus within 1.5 s and 0.5 degrees.
+Two fingers disagreeing with their local consensus invalidate the entire
+shared training frame. Capture rejects all-zero raw finger packets before
+interpolation. There is no smoothing. For a separate validation recording use
+`solve_visual(samples, mappings, holdout_fraction=0)` with rows of
+`(signed_counts, palm_T_tip, t_s, frame_sequence)` from the training file.
+Legacy count/pose pairs have no timing for temporal checks.
+
+Contact uses complete slides with a valid release, finite encoders and
+paired centers. For gap d between the closest taxels, contact probability
+is sigmoid((0.8 mm - d) / 0.4 mm). The squared residual sum uses twice
+the binary cross-entropy with release weight N_contact/N_release.
+For each touching pair add 8 (sqrt(1 + (D / 2 mm)²) - 1), where D is
+the distance between the two transformed pressure centers. This robust
+loss limits the influence of large center errors. Both P90 metrics are
+computed on touching rows only. They measure pairs, not individual pose errors.
+
+## Replaying Contact Calibration offline
+
+Run from the repository root in the desktop Python environment:
+
+```python
+from desktop.core.contact_calibration import initial_mappings
+from desktop.core.contact_recording import read_contact_recording
+from desktop.core.dual_contact_calibration import solve_dual_contact
+
+header, endpoints, events = read_contact_recording("path/to/contact_recording.jsonl")
+if events:
+    result = solve_dual_contact(events, initial_mappings(*endpoints))
+```
+
+The default reader returns the solver inputs originally written during recording.
+Pass `recapture=True` to rerun synchronization, pressure-baseline estimation, and
+trajectory selection from the recorded feedback with the current capture code.
+Replay does not connect to hardware or change the active calibration bundle.
+
+Each batch stores `now` and frame `received_at` in Unix seconds, and P4 frames
+also store the device timestamp `p4_time_ms`. For S3, `values` contains 45 force
+summary components followed by 510 normal-pressure values in hardware taxel
+order. The archive stores decoded feedback, not USB packets. Sample centers are
+in their respective sensor frames in metres; a release sample has no centers.

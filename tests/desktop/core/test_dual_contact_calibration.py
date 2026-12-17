@@ -177,28 +177,32 @@ def test_joint_coverage_uses_contact_angles_without_nominal_ranges():
     assert complete.progress == 1 and complete.target == pytest.approx(26)
 
 
-@pytest.mark.parametrize('geometry', [False, True])
-def test_dual_keeps_samples_and_fits_without_parameter_bounds(monkeypatch, geometry):
+def test_dual_fits_geometry_and_removes_invalid_slides():
     mappings = contact.initial_mappings()
-    events = [sample(0, True, -40 / mappings[20]['k']), sample(0, False, 4000)]
-    predict = dual._predict
-
-    def check(model, clouds, data, params):
-        np.testing.assert_array_equal(data[0], [event['c'] for event in events])
-        return predict(model, clouds, data, params)
-
-    def lm(residual, x, steps, iterations):
-        trial = x + .1
-        assert np.isfinite(residual(trial)).all()
-        return trial, 1
-
-    monkeypatch.setattr(dual, '_predict', check)
-    monkeypatch.setattr(contact, '_levenberg_marquardt', lm)
-    result = dual.solve_dual_contact(events, mappings, optimize_geometry=geometry)
-    assert result['k'][20] == pytest.approx(mappings[20]['k'] + .1)
-    assert bool(result['origins']) == geometry
+    events = [sample(0, True, -40 / mappings[20]['k']), sample(0, False, 4000),
+              sample(1, True, float('nan')), sample(1, False), sample(2, True)]
+    result = dual.solve_dual_contact(events, mappings)
+    assert result['rejected'] == 3 and not result['held_out']
+    assert set(result['metrics']) == {3, 4}
+    assert result['origins']
+    params = np.array(result['params'])
+    assert np.linalg.norm(params[:, :3], axis=1).max() <= .005000001
+    assert np.rad2deg(np.linalg.norm(params[:, 3:5], axis=1)).max() <= 8.000001
+    assert result['k'][20] != mappings[20]['k']
+    assert result['k'][0] == mappings[0]['k']
 
 
 def test_dual_rejects_nonfinite_encoder_data():
     with pytest.raises(ValueError, match='finite encoder counts'):
         dual.solve_dual_contact([sample(0, True, float('nan')), sample(0, False)], contact.initial_mappings())
+
+
+def test_contact_retake_ignores_unrelated_pads():
+    capture = dual.DualContactCapture(finger=1)
+    capture.baseline = np.zeros(510), np.ones(15)
+    for batch in range(4):
+        pressure = np.zeros(510)
+        pressure[0] = pressure[capture.cuts[5]] = 12
+        summary = SimpleNamespace(p4_time_ms=batch * 30, batch=batch, valid_mask=0x7fff, values=np.zeros(45))
+        capture._observe_frame(summary, pressure, (1400,)*21)
+    assert not capture.samples and capture.pair is None

@@ -522,7 +522,7 @@ def build_page(hand, palm=None, *, view=''):
 
     with ui.element('div').classes('console-shell'):
         with ui.row().classes('connection-bar items-center w-full'):
-            ui.label('MM-Hand').classes('font-semibold text-base whitespace-nowrap')
+            ui.label('MM-Hand GUI').classes('font-semibold text-base whitespace-nowrap')
             selectors, buttons, ages = {}, {}, {}
             for name in ('p4', 's3'):
                 ui.label(name.upper()).classes('text-xs font-semibold')

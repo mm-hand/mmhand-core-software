@@ -16,7 +16,7 @@ from desktop.core.angle_mapping import get_spec
 from desktop.paths import LOG_DIR
 from desktop.core.contact_calibration import FINGER_JOINTS, initial_mappings, save_contact, signed_counts
 from desktop.core.visual_calibration import FINGERS, VisualRecording, solve_visual
-from .common import label
+from .common import ANGLE_COLUMNS, calibration_table, label
 from .hand_scene import HandScene, make_camera
 
 PAGE = 'Visual Calibration (optional)'
@@ -34,7 +34,7 @@ def _manual(state):
 
 def _coverage(i, rows, mappings):
     # Only synchronized samples count. Ignore isolated encoder spikes.
-    low, high = np.percentile([counts for counts, _ in rows], [1, 99], axis=0)
+    low, high = np.percentile([row[0] for row in rows], [1, 99], axis=0)
     result = {}
     for j, span in zip(FINGER_JOINTS[i], high - low):
         lo, hi = get_spec(j).urdf_range_deg
@@ -94,7 +94,7 @@ def build(hand, camera, *, opening_from_url=False):
         message = text
         live.set_text(text)
 
-    preview_height = 'height:clamp(125px,calc(100dvh - 620px),350px)'
+    preview_height = 'height:clamp(300px, 42dvh, 540px)'
     with ui.row().classes('w-full items-start gap-3'):
         with ui.column().classes('grow basis-80 gap-1 min-w-0'):
             ui.label('Left infrared · AprilTag ID').classes('text-sm')
@@ -103,29 +103,10 @@ def build(hand, camera, *, opening_from_url=False):
         with ui.column().classes('grow basis-80 gap-1 min-w-0'):
             ui.label('Gray: Joint Calibration · Light blue: fitted pose').classes('text-sm')
             scene = ui.scene(grid=False, camera=make_camera(), background_color='#ffffff',
-                             width=620, height=350).classes('w-full').style(preview_height)
+                             width=620, height=460).classes('w-full').style(preview_height)
             view = HandScene(scene)
 
-    cells, actions = {}, {}
-    columns = ('CMC', 'AA', 'MCP', 'PIP', 'DIP')
-    with ui.element('div').classes('w-full overflow-x-auto shrink-0'):
-        with ui.element('table').classes('w-full text-center text-xs bg-white tabular-nums'):
-            with ui.element('thead').classes('bg-slate-100'):
-                with ui.element('tr'):
-                    for title in ('Finger', 'Samples', *(x+' °' for x in columns), 'Pos. mm', 'Rot. °', 'Action'):
-                        with ui.element('th').classes('p-1 whitespace-nowrap'):
-                            ui.label(title)
-            with ui.element('tbody'):
-                for i in reversed(range(len(FINGERS))):
-                    with ui.element('tr').classes('border-t border-slate-200'):
-                        with ui.element('td'):
-                            ui.label(FINGERS[i])
-                        cells[i] = []
-                        for _ in range(8):
-                            with ui.element('td').classes('px-1'):
-                                cells[i].append(ui.label('—').classes('rounded px-1'))
-                        with ui.element('td'):
-                            actions[i] = ui.button('重新录制', on_click=lambda _, i=i: record_one(i)).props('flat dense')
+    cells, actions = calibration_table(FINGERS, ('Pos. mm', 'Rot. °'), lambda i: record_one(i))
 
     def current():
         return hand.application_snapshot(include_curves=False)
@@ -262,7 +243,7 @@ def build(hand, camera, *, opening_from_url=False):
             for i, rows in session.samples.items():
                 for j, (angle, fraction) in update_row(i, rows).items():
                     if fraction < .7:
-                        name = 'CMC' if j == 20 else columns[1 + j % 4]
+                        name = 'CMC' if j == 20 else ANGLE_COLUMNS[1 + j % 4]
                         worst.append((fraction, f'{FINGERS[i]} {name}: {angle:.1f}° · Please move this joint independently.'))
             hint = min(worst)[1] if worst else 'Move selected fingers slowly by hand'
             elapsed = int(now - started_at)
@@ -378,7 +359,7 @@ def build(hand, camera, *, opening_from_url=False):
             for i in changed:
                 m = solution['metrics'][i]
                 holdout = f"{m['holdout']} held out" if m['holdout'] else 'no holdout'
-                rows.append(f"{FINGERS[i]} ({holdout}) {m['before'][0]:.2f}/{m['before'][1]:.2f}"
+                rows.append(f"{FINGERS[i]} ({holdout}, {m.get('rejected', 0)} removed) {m['before'][0]:.2f}/{m['before'][1]:.2f}"
                             f" → {m['after'][0]:.2f}/{m['after'][1]:.2f}")
             summary.set_text('    '.join(rows))
         except (ValueError, ArithmeticError, RuntimeError) as exc:
@@ -467,7 +448,7 @@ def build(hand, camera, *, opening_from_url=False):
         stop.set_enabled(stream is not None)
         for i, action in actions.items():
             active = stream is not None and i in session.samples
-            title = '停止录制' if active else '重新录制'
+            title = 'Stop Recording' if active else 'Re-record'
             if action.text != title:
                 action.set_text(title)
                 action.props('color=negative' if active else 'color=primary')

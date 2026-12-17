@@ -1,5 +1,6 @@
 """Native component and interaction regression; no serial devices or GUI runtime."""
 import asyncio
+import json
 import time
 from unittest.mock import Mock
 import numpy as np
@@ -9,6 +10,7 @@ from nicegui.events import GenericEventArguments
 from desktop.core.hand_backend import HandBackend
 from desktop.core.application_actions import OperationResult
 from desktop.core.communication.feedback_history import TimestampedFeedbackHistory
+from desktop.core.contact_recording import read_contact_recording
 from desktop.core.data_recording.topic_schema import CSV_TOPIC_FILENAMES, DEFAULT_TOPICS
 from desktop.core.tactile_geometry import SENSOR_LINKS
 from desktop.ui.web import renumber_motors, joint_calibration, motor_calibration, feedback_control, direct_control
@@ -1173,8 +1175,13 @@ def click_async(button):
     run_ui_action(lambda: click(button))
 
 
+def contact_cells(client, name):
+    label = next(e for e in client.elements.values() if isinstance(e, ui.label) and e.text == name)
+    return [cell.default_slot.children[0] for cell in label.parent_slot.parent.parent_slot.parent.default_slot.children]
+
+
 def recorded_counts(client):
-    return next(text for text in label_texts(client) if text.startswith('Recorded samples ·'))
+    return [int(contact_cells(client, name)[1].text) for name in reversed(contact_view.FINGER_NAMES)]
 
 
 def test_contact_page_has_zeroing_and_recording_controls(page):
@@ -1185,22 +1192,22 @@ def test_contact_page_has_zeroing_and_recording_controls(page):
     assert buttons == [
         'Tactile sensor force zeroing', 'Start recording', 'Stop recording',
         'Delete Last Contact Trajectory', 'Solve',
-        'Save Contact Calibration', 'Clear Optional Calibration']
+        'Save Contact Calibration', 'Clear Optional Calibration', *(['Re-record'] * 5)]
     assert not any(isinstance(element, ui.select)
                    for element in client.elements.values())
     checkboxes = [element for element in client.elements.values()
                   if isinstance(element, ui.checkbox)]
-    geometry, = checkboxes
-    assert geometry.text == 'Joint axis translation & rotation' and not geometry.value
+    assert not checkboxes
     texts = ' '.join(element.text for element in client.elements.values()
                      if isinstance(element, ui.label) and isinstance(element.text, str))
     assert 'Blue: contact pair' in texts
     assert 'lift to finish the trajectory' in texts
-    assert recorded_counts(client) == 'Recorded samples · Thumb 0 · Index 0 · Middle 0 · Ring 0 · Pinky 0'
+    assert recorded_counts(client) == [0, 0, 0, 0, 0]
     assert '\n' not in contact_view.INSTRUCTIONS
 
 
-def test_contact_page_captures_dual_pad_slides_and_solves_with_holdout(page, monkeypatch):
+def test_contact_page_captures_dual_pad_slides_and_solves_with_holdout(page, monkeypatch, tmp_path):
+    monkeypatch.setattr(contact_view, 'LOG_DIR', tmp_path)
     hand, client = page
     refresh = contact_view.build(hand, Mock())
     snapshot = _contact_snapshot(hand)
@@ -1239,29 +1246,25 @@ def test_contact_page_captures_dual_pad_slides_and_solves_with_holdout(page, mon
     def blue_patches():
         return [obj for obj in scene.objects.values() if isinstance(obj, ui.scene.point_cloud) and obj.visible_]
 
-    dots = [obj for obj in scene.objects.values() if isinstance(obj, contact_view.CoverageDot)]
-    pinky_mcp = next(dot for dot in dots if dot.name == 'J01 coverage')
-    legend_title = next(element for element in client.elements.values()
-                        if isinstance(element, ui.label) and element.text == 'Joint angle coverage')
-    legend = legend_title.parent_slot.parent
-    assert legend.visible
-    assert [element.text for element in legend.default_slot.children if isinstance(element, ui.label)] == [
-        'Joint angle coverage', 'No samples', 'Target reached']
-    assert len(dots) == 21 and not any(dot.visible_ for dot in dots)
+    pinky_mcp = contact_cells(client, 'Pinky')[4]
+    assert 'Joint angle coverage' not in label_texts(client)
+    assert not any(obj.name and obj.name.endswith(' coverage') for obj in scene.objects.values())
     for point in range(5):
         frame(point, 24 - point)
     frame()
     frame()
     refresh(snapshot)
-    assert not blue_patches() and recorded_counts(client).endswith('Pinky 0')
+    assert not blue_patches() and recorded_counts(client)[-1] == 0
     click(start)
     assert not start.enabled and button(client, 'Stop recording').enabled
-    assert all(dot.visible_ and dot.color == '#b91c1c' for dot in dots)
+    recording, = (tmp_path / 'contact_calibration').glob('contact_*.jsonl')
+    assert f'Raw samples: {recording}' in label_texts(client)
+    assert pinky_mcp.text == '—'
     frame(0, 24, missing_pressure=True)
     frame(1, 23, missing_pressure=True)
     refresh(snapshot)
     assert 'Waiting for synchronized P4 encoder and S3 pressure data.' in label_texts(client)
-    assert not blue_patches() and recorded_counts(client).endswith('Pinky 0')
+    assert not blue_patches() and recorded_counts(client)[-1] == 0
     for _ in range(68):
         frame()
     refresh(snapshot)
@@ -1269,7 +1272,7 @@ def test_contact_page_captures_dual_pad_slides_and_solves_with_holdout(page, mon
     frame(0)
     frame(1)
     refresh(snapshot)
-    assert not blue_patches() and recorded_counts(client).endswith('Pinky 0')
+    assert not blue_patches() and recorded_counts(client)[-1] == 0
     for point in range(5):
         frame(point, 24 - point)
     refresh(snapshot)
@@ -1277,7 +1280,7 @@ def test_contact_page_captures_dual_pad_slides_and_solves_with_holdout(page, mon
     assert all(patch.color == '#153BA8' and patch.args[2] == .005 and len(patch.args[0]) == 25
                for patch in blue_patches())
     assert 'Pinky distal / Middle proximal' in label_texts(client)
-    assert pinky_mcp.color != '#b91c1c'
+    assert pinky_mcp.text != '—'
     assert sum('slide again.' in text for text in label_texts(client)) == 1
     for _ in range(2):
         frame(valid_mask=0x7fff ^ (1 << 8))
@@ -1295,18 +1298,18 @@ def test_contact_page_captures_dual_pad_slides_and_solves_with_holdout(page, mon
     frame()
     refresh(snapshot)
     assert not blue_patches()
-    saved_color = pinky_mcp.color
+    saved_span = pinky_mcp.text
     for offset in (0, 600, 1200):
         frame(0, 24, pinky_mcp_offset=offset)
     refresh(snapshot)
-    assert len(blue_patches()) == 2 and pinky_mcp.color == '#fecaca'
+    assert len(blue_patches()) == 2 and 'bg-green-100' in pinky_mcp._classes
     index += 20
     refresh(snapshot)
-    assert not blue_patches() and pinky_mcp.color == saved_color
+    assert not blue_patches() and pinky_mcp.text == saved_span
     for offset in (0, 600, 1200):
         frame(0, 24, pinky_mcp_offset=offset)
     refresh(snapshot)
-    assert len(blue_patches()) == 2 and pinky_mcp.color == '#fecaca'
+    assert len(blue_patches()) == 2 and 'bg-green-100' in pinky_mcp._classes
     snapshot['connections']['s3']['connected'] = False
     refresh(snapshot)
     assert not blue_patches() and 'Required: S3 connected' in label_texts(client)
@@ -1318,23 +1321,36 @@ def test_contact_page_captures_dual_pad_slides_and_solves_with_holdout(page, mon
     assert 'Keep both sensors unloaded for about 2 seconds.' in label_texts(client)
     click(button(client, 'Stop recording'))
     assert not blue_patches() and not button(client, 'Stop recording').enabled
-    assert pinky_mcp.color == saved_color and pinky_mcp.visible_
-    assert recorded_counts(client) == 'Recorded samples · Thumb 0 · Index 0 · Middle 12 · Ring 0 · Pinky 12'
+    assert pinky_mcp.text == saved_span
+    assert recorded_counts(client) == [0, 0, 12, 0, 12]
+    before_solve = recording.read_bytes()
+    header, endpoints, archived = read_contact_recording(recording)
+    _, replay_endpoints, recaptured = read_contact_recording(recording, recapture=True)
+    assert header['schema'] == 'mmhand.contact.recording.v1'
+    assert endpoints == replay_endpoints == ((1000,) * 21, (5000,) * 21)
+    batches = [json.loads(line) for line in before_solve.splitlines()[1:]]
+    assert any(not batch['active'] for batch in batches)
+    assert any(len(frame['values']) == 555 for batch in batches for frame in batch.get('s3', []))
+    assert any(frame['kind'] == 'encoder_raw' for batch in batches for frame in batch.get('p4', []))
     fits = []
 
     async def solve(callback, *args, **kwargs):
         result = callback(*args, **kwargs)
-        fits.append((kwargs, result))
+        fits.append((kwargs, result, args[0]))
         return result
 
     monkeypatch.setattr(contact_view.run, 'cpu_bound', solve)
-    geometry = next(el for el in client.elements.values() if isinstance(el, ui.checkbox))
-    geometry.set_value(True)
     click_async(button(client, 'Solve'))
-    assert len(fits) == 1 and fits[0][0] == {'optimize_geometry': True}
+    assert len(fits) == 1 and fits[0][0] == {}
     assert fits[0][1]['held_out'] and fits[0][1]['released'] == 1
-    assert 'Fit complete.' in label_texts(client)
-    assert not any('Gap P90' in text or 'Trajectories (' in text for text in label_texts(client))
+    for events in (archived, recaptured):
+        assert len(events) == len(fits[0][2]) == 12
+        for actual, expected in zip(events, fits[0][2]):
+            assert {k: v for k, v in actual.items() if k != 'centers'} == {
+                k: v for k, v in expected.items() if k != 'centers'}
+            np.testing.assert_array_equal(actual['centers'], expected['centers'])
+    assert any('Fit complete. Held out' in text for text in label_texts(client))
+    assert contact_cells(client, 'Pinky')[7].text != '—'
     save = Mock()
     monkeypatch.setattr(contact_view, 'save_contact', save)
     refresh(snapshot)
@@ -1343,9 +1359,64 @@ def test_contact_page_captures_dual_pad_slides_and_solves_with_holdout(page, mon
     save.assert_called_once()
     assert save.call_args.args[1] is fits[0][1]
     click(button(client, 'Delete Last Contact Trajectory'))
-    assert recorded_counts(client) == 'Recorded samples · Thumb 0 · Index 0 · Middle 6 · Ring 0 · Pinky 6'
+    assert recorded_counts(client) == [0, 0, 6, 0, 6]
     click(button(client, 'Delete Last Contact Trajectory'))
-    assert all(dot.color == '#b91c1c' and not dot.visible_ for dot in dots)
+    assert pinky_mcp.text == '—'
+    assert recording.read_bytes() == before_solve
+
+
+def test_contact_recordings_survive_interruption_and_do_not_overwrite(page, monkeypatch, tmp_path):
+    monkeypatch.setattr(contact_view, 'LOG_DIR', tmp_path)
+    hand, client = page
+    refresh = contact_view.build(hand, Mock())
+    snapshot = _contact_snapshot(hand)
+    snapshot['connections']['s3']['connected'] = True
+    p4 = _contact_stream(hand, refresh, snapshot)
+    hand.tactile_comm = Mock(feedback_history=TimestampedFeedbackHistory())
+    started = time.time()
+    monkeypatch.setattr(contact_view, 'time', Mock(time=lambda: started))
+    start, stop = button(client, 'Start recording'), button(client, 'Stop recording')
+    click(start)
+    first, = (tmp_path / 'contact_calibration').glob('*.jsonl')
+    p4.record('encoder_raw', 42, (123,) * 21, 0x1fffff, started)
+    refresh(snapshot)
+    refresh(None)
+    original = first.read_bytes()
+    assert b'"p4_time_ms":42' in original
+    assert read_contact_recording(first, recapture=True)[2] == []
+    refresh(snapshot)
+    click(start)
+    second, = set(first.parent.glob('*.jsonl')) - {first}
+    click(stop)
+    assert first.read_bytes() == original and second.name != first.name
+    with second.open('ab') as stream:
+        stream.write(b'{"now":')
+    assert read_contact_recording(second, recapture=True)[2] == []
+
+
+def test_contact_recording_does_not_continue_on_write_failure(page, monkeypatch, tmp_path):
+    hand, client = page
+    refresh = contact_view.build(hand, Mock())
+    snapshot = _contact_snapshot(hand)
+    snapshot['connections']['s3']['connected'] = True
+    hand.tactile_comm = Mock(feedback_history=TimestampedFeedbackHistory())
+    _contact_stream(hand, refresh, snapshot)
+    start, stop = button(client, 'Start recording'), button(client, 'Stop recording')
+    blocked = tmp_path / 'not-a-directory'
+    blocked.touch()
+    monkeypatch.setattr(contact_view, 'LOG_DIR', blocked)
+    click(start)
+    assert start.enabled and not stop.enabled
+    assert any(text.startswith('Cannot start raw contact recording:') for text in label_texts(client))
+    monkeypatch.setattr(contact_view, 'LOG_DIR', tmp_path)
+    click(start)
+    recording, = (tmp_path / 'contact_calibration').glob('*.jsonl')
+    before = recording.read_bytes()
+    monkeypatch.setattr(contact_view.ContactRecording, 'append', Mock(side_effect=OSError('disk full')))
+    click(stop)
+    assert start.enabled and not stop.enabled
+    assert any('Raw contact recording stopped: disk full' in text for text in label_texts(client))
+    assert recording.read_bytes() == before
 
 
 def test_contact_page_zero_waits_for_matching_operation_result(page):
@@ -1633,7 +1704,7 @@ def test_visual_page_selects_palm_records_one_finger_and_compares_the_same_count
     gray, fitted = [call.args[1] for call in models.apply.call_args_list[-2:]]
     assert fitted[12] - gray[12] == pytest.approx(2.)
     assert gray[16] is fitted[16] is None
-    assert 'Index (no holdout) 2.00/1.00 → 0.40/0.30' in summary.text
+    assert 'Index (no holdout, 0 removed) 2.00/1.00 → 0.40/0.30' in summary.text
     saver = Mock()
     monkeypatch.setattr(visual_view, 'save_contact', saver)
     click(button(client, 'Save Visual Calibration'))
@@ -1689,12 +1760,12 @@ def test_visual_rerecord_keeps_other_fingers_and_recovers_empty_or_interrupted_t
     click(button(client, 'Stop Recording'))
     click_async(solve)
     assert save.enabled and not solve.enabled
-    ring = [e for e in client.elements.values() if isinstance(e, ui.button) and e.text == '重新录制'][3]
+    ring = [e for e in client.elements.values() if isinstance(e, ui.button) and e.text == 'Re-record'][3]
     camera.snapshot.return_value = (True, True, '', True, (1, 2))
     refresh(snapshot)
     assert not button(client, 'Start Recording').enabled and ring.enabled
     click(ring)
-    assert ring.text == '停止录制' and tuple(camera.begin_recording.call_args.args[2]) == (2,)
+    assert ring.text == 'Stop Recording' and tuple(camera.begin_recording.call_args.args[2]) == (2,)
     click(ring)
     assert save.enabled and not solve.enabled
     click(ring)
@@ -1724,3 +1795,51 @@ def test_visual_motion_coverage_maps_thumb_cmc_and_rejects_spike():
     assert coverage[16][1] == pytest.approx(.245, abs=.002)
     assert coverage[20][1] == pytest.approx(.49, abs=.002)
     assert coverage[19][0] == 0
+
+
+def test_contact_retake_replaces_only_selected_pairs_after_stop(page, monkeypatch, tmp_path):
+    hand, client = page
+    monkeypatch.setattr(contact_view, 'LOG_DIR', tmp_path)
+    snapshot = _contact_snapshot(hand)
+    snapshot['connections']['s3']['connected'] = True
+    hand.tactile_comm = Mock(feedback_history=TimestampedFeedbackHistory())
+    refresh = contact_view.build(hand, Mock())
+    _contact_stream(hand, refresh, snapshot)
+    queue = []
+
+    def observe(capture, *_):
+        slides = queue[:]
+        queue.clear()
+        return slides
+
+    monkeypatch.setattr(contact_view.DualContactCapture, 'observe', observe)
+    raw = (1500,) * 21
+    slide = [(raw, np.zeros((2, 3))), (raw, None)]
+    queue.extend([((3, 12), slide), ((0, 9), slide)])
+    click(button(client, 'Start recording'))
+    click(button(client, 'Stop recording'))
+    assert recorded_counts(client) == [2, 2, 0, 2, 2]
+    ring = contact_cells(client, 'Ring')[-1]
+    click(ring)
+    assert ring.text == 'Stop Recording'
+    click(ring)
+    assert recorded_counts(client) == [2, 2, 0, 2, 2]
+    queue.append(((3, 6), slide))
+    click(ring)
+    refresh(None)
+    refresh(snapshot)
+    assert recorded_counts(client) == [2, 2, 0, 2, 2]
+    queue.append(((3, 6), slide))
+    click(ring)
+    click(ring)
+    assert recorded_counts(client) == [0, 2, 2, 2, 2]
+    assert ring.text == 'Re-record'
+    fitted = []
+
+    async def solve(fn, events, mappings):
+        fitted.extend(events)
+        return None
+
+    monkeypatch.setattr(contact_view.run, 'cpu_bound', solve)
+    click_async(button(client, 'Solve'))
+    assert [(e['traj'], e['pair']) for e in fitted if e['y']] == [(1, (0, 9)), (2, (3, 6))]

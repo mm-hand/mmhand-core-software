@@ -36,7 +36,8 @@ def _counts(raw, endpoints):
 
 
 class DualContactCapture:
-    def __init__(self, endpoints=None):
+    def __init__(self, endpoints=None, *, finger=None):
+        self.finger = finger
         self.endpoints = endpoints
         self.slopes = (None if endpoints is None else
                        np.array([mapping['k'] for mapping in contact.initial_mappings(*endpoints)]))
@@ -125,6 +126,14 @@ class DualContactCapture:
         if (scores[first] > thresholds[first] and scores[second] > thresholds[second]
                 and scores[second] > scores[third] and first // 3 != second // 3):
             pair = tuple(sorted((int(first), int(second))))
+        if pair and self.finger is not None and self.finger not in (pair[0] // 3, pair[1] // 3):
+            pair = None
+        # Only check raw packets for the two participating fingers.
+        if self.endpoints is not None and any(
+                all(raw[j] == 0 for j in contact.FINGER_JOINTS[sensor // 3])
+                for sensor in (self.pair or pair or ())):
+            self.pending = self.release = None
+            return None
         if self.pending is not None and self.pending[0] != pair:
             self.pending = None
 
@@ -282,35 +291,36 @@ def joint_coverage(events, mappings):
     return coverage
 
 
-def solve_dual_contact(events, mappings, *, optimize_geometry=False):
+def _valid_slide(rows):
+    """A release belongs to its slide. Never train on a partial pair."""
+    pair = rows[0]['pair']
+    if len(rows) < 2 or rows[-1]['y'] or rows[-1]['centers'] is not None:
+        return False
+    if len(pair) != 2 or pair[0] // 3 == pair[1] // 3 or not all(0 <= i < 15 for i in pair):
+        return False
+    for event in rows:
+        if event['pair'] != pair or np.shape(event['c']) != (21,) or not np.isfinite(np.asarray(event['c'], float)).all():
+            return False
+    return all(e['y'] == 1 and np.shape(e['centers']) == (2, 3)
+               and np.isfinite(e['centers']).all() for e in rows[:-1])
+
+
+def solve_dual_contact(events, mappings):
     model, clouds = contact.Kinematics(DEFAULT_URDF_PATH), contact._clouds()
     base = contact._geometry_from_mappings(mappings)
-    if {event['y'] for event in events} != {0, 1}:
-        raise ValueError('Need a valid contact and release.')
-    counts = np.asarray([event['c'] for event in events], float)
-    if counts.shape != (len(events), 21) or not np.isfinite(counts).all():
-        raise ValueError('Contact samples need 21 finite encoder counts.')
     trajectories = {}
     for event in events:
         trajectories.setdefault(event['traj'], []).append(event)
-    slides = list(trajectories.values())
+    slides = [rows for rows in trajectories.values() if _valid_slide(rows)]
+    if not slides:
+        raise ValueError('Need a valid contact and release with 21 finite encoder counts.')
     train, holdout = split_trajectories(slides)
-    if any({event['y'] for rows in group for event in rows} != {0, 1} for group in (train, holdout)):
-        train, holdout = slides, []
     data = _observations([event for rows in train for event in rows])
     labels = data[1]
 
     joints = pair_joints(np.unique(data[2]))
-    columns = contact._PARAM_COLUMNS[joints]
-    free = (columns if optimize_geometry else columns[:, 5:]).ravel()
 
-    def geometry_at(values):
-        geometry = base.copy()
-        geometry.ravel()[free] = values
-        return geometry
-
-    def residual(values):
-        geometry = geometry_at(values)
+    def residual(geometry):
         gap, offset = _predict(model, clouds, data, geometry)
         logit = (contact.CONTACT_MARGIN_M - gap) / contact.CONTACT_SLOPE_M
         bce = np.logaddexp(0, np.where(labels, -logit, logit))
@@ -319,18 +329,24 @@ def solve_dual_contact(events, mappings, *, optimize_geometry=False):
         weight = np.sqrt(2 / (np.sqrt(1 + np.sum((u / 2) ** 2, axis=1)) + 1))
         return np.r_[np.sqrt(2 * bce), (u * weight[:, None]).ravel()]
 
-    fitted, used = contact._levenberg_marquardt(residual, base.ravel()[free],
-        contact._STEP_BY_COLUMN[free % 7], contact.SOLVE_ITERATIONS if optimize_geometry else 6)
-    geometry = geometry_at(fitted)
+    geometry, used = contact.fit_joints(base, joints, len(labels), residual)
     evaluation = _observations([event for rows in holdout for event in rows]) if holdout else data
     touching = evaluation[1]
     before, _ = _predict(model, clouds, evaluation, base)
     after, offsets = _predict(model, clouds, evaluation, geometry)
+    alignment = np.linalg.norm(offsets, axis=1) * 1000
+    fingers = evaluation[2][touching] // 3
+    metrics = {}
+    for i in np.unique(fingers):
+        selected = (fingers == i).any(axis=1)
+        metrics[int(i)] = dict(gap_mm=float(np.quantile(after[touching][selected], .9) * 1000),
+                               alignment_mm=float(np.quantile(alignment[selected], .9)))
     return contact._solution(model, geometry, base) | dict(
+        metrics=metrics, rejected=len(events) - sum(map(len, slides)),
         iterations_used=used, joints=joints, held_out=bool(holdout),
         gap_before_mm=float(np.quantile(before[touching], .9) * 1000),
         gap_after_mm=float(np.quantile(after[touching], .9) * 1000),
-        alignment_mm=float(np.quantile(np.linalg.norm(offsets, axis=1), .9) * 1000),
+        alignment_mm=float(np.quantile(alignment, .9)),
         released=int((~touching).sum()),
         false_contacts=int(np.sum(after[~touching] <= contact.CONTACT_MARGIN_M)),
     )

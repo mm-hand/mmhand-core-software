@@ -279,7 +279,8 @@ def test_visual_recording_matches_frame_time_and_handles_wrap_and_occlusion(tmp_
     assert capture.samples == {3: [], 4: []}
     assert len(path.read_text(encoding='utf-8').splitlines()) == 1
     capture.observe([_encoder(12, 6, 100.024)], [])
-    [(counts, transform)] = capture.samples[3]
+    [(counts, transform, stamp, seq)] = capture.samples[3]
+    assert (stamp, seq) == (100.010, 7)
     assert counts == pytest.approx([15.] * 4)
     np.testing.assert_allclose(transform, np.linalg.inv(palm) @ tip)
     assert not capture.samples[4]
@@ -305,7 +306,7 @@ def test_visual_recording_drops_bad_timing_or_feedback_per_finger():
         capture.observe([_encoder(8, 90, 100.06)], [])
 
 
-def test_visual_fit_is_unconstrained_and_improves_independent_end_of_trajectory():
+def test_visual_fit_is_projected_and_improves_independent_end_of_trajectory():
     model = Kinematics(DEFAULT_URDF_PATH)
     mappings = contact.initial_mappings()
     base = contact._geometry_from_mappings(mappings)
@@ -319,9 +320,42 @@ def test_visual_fit_is_unconstrained_and_improves_independent_end_of_trajectory(
     poses = tag_predictions(model, truth, counts, 3)
     result = solve_visual({3: list(zip(counts[:, joints], poses)), 4: []}, mappings)
     assert result['joints'] == joints
-    assert result['k'][joints[0]] / base[joints[0], 5] == pytest.approx(1.2, abs=.003)
+    # The synthetic 7.28 mm translation lies outside the 5 mm ball.
+    assert result['k'][joints[0]] / base[joints[0], 5] == pytest.approx(1.2, abs=.015)
     assert result['k'][0] == result['base_k'][0] and model.names[0] not in result['origins']
     metrics = result['metrics'][3]
+    params = np.asarray(result['params'])
+    assert np.linalg.norm(params[:, :3], axis=1).max() <= .005000001
+    assert np.rad2deg(np.linalg.norm(params[:, 3:5], axis=1)).max() <= 8.000001
     assert metrics['holdout'] == 8
     assert metrics['after'][0] < metrics['before'][0] * .05
     assert metrics['after'][1] < metrics['before'][1] * .05
+
+
+def test_visual_cleaning_rejects_shared_frame_and_single_jump_without_touching_holdout():
+    base = contact._geometry_from_mappings(contact.initial_mappings())
+    samples = {}
+    for i in range(3):
+        rows = []
+        for j in range(20):
+            pose = np.eye(4)
+            if (j == 7 and i < 2) or j == 18:
+                pose[0, 3] = .025
+            if j == 12 and i == 0:
+                pose[1, 3] = .012
+            rows.append(([1000]*4, pose, j*.05, j))
+        samples[i] = rows
+    from desktop.core.visual_calibration import _training_rows
+    for i, _, _, target, train, split in _training_rows(samples, base, .2):
+        assert split == 16 and target[18, 0, 3] == .025
+        assert set(range(split)) - set(train) == ({7, 12} if i == 0 else {7})
+
+
+def test_visual_zero_packet_is_rejected_before_interpolation():
+    take = VisualRecording(17, {3: 42, 4: 32}, ((1000,) * 21, (5000,) * 21), 99.)
+    bad = _encoder(0, 1150, 100.)
+    from dataclasses import replace
+    bad = replace(bad, values=(1150,)*12 + (0,)*4 + (1150,)*5)
+    take.observe([bad, _encoder(20, 1200, 100.02)],
+                 [VisualFrame(1, 100.01, dict.fromkeys((17, 42, 32), np.eye(4)))])
+    assert not take.samples[3] and len(take.samples[4]) == 1

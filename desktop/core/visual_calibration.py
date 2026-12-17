@@ -4,7 +4,7 @@
 禁止依赖：不导入 UI，不发送设备指令。
 """
 from bisect import bisect_right
-from collections import deque
+from collections import Counter, deque
 import json
 from os import SEEK_END
 
@@ -23,8 +23,6 @@ _TAG = np.eye(4)
 _TAG[:3, :3] = [[0., -1., 0.], [0., 0., 1.], [-1., 0., 0.]]
 PALM_TAG = origin_matrix((.013026, -.059043, .046275), (3.141593, -1.570796, 0.)) @ _TAG
 TIP_TAG = origin_matrix((-.000022, .057609, .007843), (1.570796, -.20944, 1.570796)) @ _TAG
-POSITION_SCALE = .0005
-ROTATION_SCALE = np.deg2rad(1.)
 
 
 def relative(palm, tip):
@@ -105,10 +103,13 @@ class VisualRecording:
             with self.path.open('r+', encoding='utf-8', newline='\n') as stream:
                 stream.seek(0, SEEK_END)
                 stream.write(lines)
-        for finger, _, _, counts, pose in paired:
-            self.samples[finger].append((counts, pose))
+        for finger, seq, stamp, counts, pose in paired:
+            self.samples[finger].append((counts, pose, stamp, seq))
 
     def _interpolate(self, a, b, fraction, joints):
+        # A zero packet is identifiable before interpolation, not from signed counts.
+        if any(all(frame.values[j] == 0 for j in joints) for frame in (a, b)):
+            return None
         low, high = self.endpoints
         counts = []
         for j in joints:
@@ -140,49 +141,90 @@ def _rotation_vectors(rotation):
     return vectors
 
 
-def solve_visual(samples, mappings, *, urdf_path=DEFAULT_URDF_PATH):
-    model = Kinematics(urdf_path)
-    base = contact._geometry_from_mappings(mappings)
-    geometry, updated, metrics = base.copy(), [], {}
+def _bad_poses(t, q, poses):
+    """Test only stationary neighbourhoods within the training take."""
+    p, r = poses[:, :3, 3] * 1000, poses[:, :3, :3]
+
+    def angle(a, b):
+        return np.rad2deg(np.linalg.norm(_rotation_vectors(r[a] @ r[b].swapaxes(-1, -2)), axis=1))
+
+    near = (np.diff(t) > 0) & (np.diff(t) <= .150) & (np.max(abs(np.diff(q, axis=0)), axis=1) <= .5)
+    i = np.flatnonzero(near[:-1] & near[1:]) + 1
+    stable = (np.linalg.norm(p[i-1] - p[i+1], axis=1) <= 5) & (angle(i-1, i+1) <= 3 + 1e-12)
+    jump = ((np.linalg.norm(p[i] - p[i-1], axis=1) > 10) & (np.linalg.norm(p[i] - p[i+1], axis=1) > 10))
+    jump |= (angle(i, i-1) > 8 + 1e-12) & (angle(i, i+1) > 8 + 1e-12)
+    local = np.zeros(len(t), bool)
+    for j, (a, b) in enumerate(zip(np.searchsorted(t, t-1.5), np.searchsorted(t, t+1.5, side='right'))):
+        nb = np.arange(a, b)
+        nb = nb[(nb != j) & (np.max(abs(q[nb] - q[j]), axis=1) <= .5)]
+        if len(nb) < 4:
+            continue
+        score = np.linalg.norm(p[nb] - np.median(p[nb], axis=0), axis=1) / 7.5
+        score += np.linalg.norm(r[nb] - np.median(r[nb], axis=0), axis=(1, 2)) / .10
+        center = nb[score.argmin()]
+        agree = (np.linalg.norm(p[nb] - p[center], axis=1) <= 7.5) & (angle(nb, center) <= 4)
+        if agree.mean() >= .6:
+            local[j] = np.linalg.norm(p[j] - p[center]) > 15 or angle([j], center)[0] > 8
+    return local, i[stable & jump]
+
+
+def _training_rows(samples, base, holdout_fraction):
+    votes, groups = Counter(), {}
     for finger, rows in samples.items():
         if not rows:
             continue
         joints = list(contact.FINGER_JOINTS[finger])
-        counts = np.zeros((len(rows), len(model.names)))
-        counts[:, joints] = [c for c, _ in rows]
-        target = np.asarray([T for _, T in rows])
+        counts = np.zeros((len(rows), len(base)))
+        counts[:, joints] = [row[0] for row in rows]
+        target = np.asarray([row[1] for row in rows])
         if target.shape != (len(rows), 4, 4) or not np.isfinite(target).all() or not np.isfinite(counts).all():
             raise ValueError(f'Invalid {FINGERS[finger]} observations.')
-        n_train = max(1, int(.8 * len(rows)))
-        train = slice(0, n_train)
-        check = slice(n_train, None) if n_train < len(rows) else train
-        columns = contact._PARAM_COLUMNS[joints].ravel()
+        n = max(1, int((1 - holdout_fraction) * len(rows)))
+        # Legacy count/pose pairs lack timestamps and cannot establish shared frames.
+        frames = [tuple(row[2:]) for row in rows[:n]]
+        bad = np.zeros(n, bool)
+        if all(frames):
+            t = np.array([frame[0] for frame in frames])
+            q = counts[:n, joints] * base[joints, 5] + base[joints, 6]
+            bad, jumps = _bad_poses(t, q, target[:n])
+            votes.update({frames[j] for j in np.flatnonzero(bad)})
+            bad[jumps] = True
+        groups[finger] = joints, counts, target, frames, bad
+    for finger, (joints, counts, target, frames, bad) in groups.items():
+        train = np.array([i for i, frame in enumerate(frames) if not bad[i] and votes[frame] < 2], int)
+        if not len(train):
+            raise ValueError(f'No clean {FINGERS[finger]} samples. Re-record this finger.')
+        yield finger, joints, counts, target, train, len(frames)
+
+
+def solve_visual(samples, mappings, *, urdf_path=DEFAULT_URDF_PATH, holdout_fraction=.2):
+    if not 0 <= holdout_fraction < 1:
+        raise ValueError('Invalid holdout fraction.')
+    model = Kinematics(urdf_path)
+    base = contact._geometry_from_mappings(mappings)
+    geometry, updated, metrics = base.copy(), [], {}
+    for finger, joints, counts, target, train, n in _training_rows(samples, base, holdout_fraction):
+        check = slice(n, None) if n < len(counts) else train
 
         def errors(params, group):
             T = tag_predictions(model, params, counts[group], finger)
             obs = target[group]
             return T[:, :3, 3] - obs[:, :3, 3], _rotation_vectors(obs[:, :3, :3].transpose(0, 2, 1) @ T[:, :3, :3])
 
-        def unpack(values):
-            params = geometry.copy()
-            params.ravel()[columns] = values
-            return params
+        def residual(params):
+            p, r = errors(params, train)
+            return np.r_[(p / contact.POSITION_SCALE).ravel(), (r / contact.ROTATION_SCALE).ravel()]
 
-        def residual(values):
-            p, r = errors(unpack(values), train)
-            return np.r_[(p / POSITION_SCALE).ravel(), (r / ROTATION_SCALE).ravel()]
-
-        values, _ = contact._levenberg_marquardt(residual, base.ravel()[columns],
-                                                 contact._STEP_BY_COLUMN[columns % 7], contact.SOLVE_ITERATIONS)
-        geometry = unpack(values)
+        geometry, _ = contact.fit_joints(geometry, joints, len(train), residual)
         updated.extend(joints)
 
-        def rms(params):
-            p, r = errors(params, check)
+        def rms(params, group):
+            p, r = errors(params, group)
             return [float(np.sqrt(np.mean(np.sum(e * e, axis=1))) * scale)
                     for e, scale in ((p, 1000.), (r, 180. / np.pi))]
 
-        metrics[finger] = dict(before=rms(base), after=rms(geometry), samples=len(rows), holdout=len(rows) - n_train)
+        metrics[finger] = dict(before=rms(base, check), after=rms(geometry, check), train=rms(geometry, train),
+                               samples=len(counts), rejected=n-len(train), holdout=len(counts)-n)
     if not updated:
         raise ValueError('No synchronized visual samples.')
     return contact._solution(model, geometry, base) | dict(joints=updated, metrics=metrics)

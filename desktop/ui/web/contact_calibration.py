@@ -6,43 +6,33 @@
 from __future__ import annotations
 
 import time
+from datetime import datetime
+from secrets import token_urlsafe
 
 from nicegui import run, ui
-from nicegui.elements.scene.scene_object3d import Object3D
 
 from desktop.core.angle_mapping import get_spec
 from desktop.core.contact_calibration import (
-    CONTACT_GAP_MS,
+    CONTACT_GAP_MS, FINGER_JOINTS,
     clear_contact,
     counts_from_snapshot,
     initial_mappings,
     model_angles,
     save_contact,
 )
+from desktop.core.contact_recording import ContactRecording
 from desktop.core.dual_contact_calibration import (
     DualContactCapture, dual_events, joint_coverage, pair_joints, solve_dual_contact,
 )
 from desktop.core.tactile_geometry import FINGER_NAMES, SEGMENT_NAMES, SENSOR_LINKS, SENSOR_ORDER, module_points
+from desktop.paths import LOG_DIR
 
-from .common import label
+from .common import calibration_table, label
 from .hand_scene import SCENE, HandScene, add_force_arrow, draw_force_arrow, make_camera
 
-INSTRUCTIONS = (
-    'With the hand unloaded, zero the tactile sensors and click Start recording. '
-    'Slide one sensor along another and lift to finish the trajectory. '
-    'Click Stop recording before solving.'
-)
+INSTRUCTIONS = 'Zero unloaded sensors. Slide two pads together and lift to finish the trajectory.'
 GRAY = '#808080'
 BLUE = '#153BA8'
-
-
-class CoverageDot(Object3D, component='contact_coverage_dot.js'):
-    pass
-
-
-def _coverage_color(progress):
-    dark, pale = (185, 28, 28), (254, 202, 202)
-    return '#' + bytes(round(a + (b - a) * progress) for a, b in zip(dark, pale)).hex()
 
 
 def _coverage_hint(pair, coverage):
@@ -76,13 +66,20 @@ def _pair_name(keys):
     return ' / '.join(f'{FINGER_NAMES[f]} {SEGMENT_NAMES[s]}' for f, s in keys)
 
 
+def _endpoints(snapshot):
+    return tuple(tuple(row[key] for row in snapshot.get('joints', ()))
+                 for key in ('manual_min', 'manual_max'))
+
+
 def build(hand, _act):
-    session = []
-    capture = solution = manual = stream = pressure_stream = latest_force = zero_id = None
+    session, pending = [], []
+    selected = None
+    next_id = 0
+    archive = capture = solution = manual = stream = pressure_stream = latest_force = zero_id = None
     stale = solving = recording = False
-    patches, arrows, dots = {}, {}, {}
+    patches, arrows = {}, {}
     highlighted = ()
-    saved_tail = preview_tail = device_id = None
+    displayed = device_id = None
     coverage = []
 
     with ui.row().classes('page-toolbar'):
@@ -98,22 +95,18 @@ def build(hand, _act):
         clear = ui.button('Clear Optional Calibration')
         with clear:
             ui.tooltip('Clear all saved Contact and Visual Calibration results.')
-    ui.label(INSTRUCTIONS).classes('text-sm')
-    geometry = ui.checkbox('Joint axis translation & rotation', value=False)
-    ui.label('Gray: joint calibration | Light blue: fitted pose | Blue: contact pair').classes(
-        'text-xs text-slate-500')
-    live = label()
-    status = label()
-    sample_count = label().classes('text-sm')
-    coverage_hint = ui.label().classes('text-sm text-slate-700')
-    with ui.row().classes('items-center gap-2 text-xs text-slate-700'):
-        ui.label('Joint angle coverage').classes('font-medium')
-        ui.label('No samples')
-        ui.element('span').props('aria-hidden=true').classes('h-2.5 w-20 rounded-full').style(
-            f'background: linear-gradient(90deg, {_coverage_color(0)}, {_coverage_color(1)})')
-        ui.label('Target reached')
+    with ui.column().classes('w-full gap-1 text-xs'):
+        with ui.row().classes('w-full items-center no-wrap gap-3 overflow-x-auto whitespace-nowrap'):
+            ui.label('Gray: joint calibration | Light blue: fitted pose | Blue: contact pair').classes('text-slate-500')
+            live = label().classes('shrink-0')
+            sample_file = label().classes('ml-auto truncate min-w-0')
+        with ui.row().classes('w-full items-center no-wrap gap-3 overflow-x-auto whitespace-nowrap'):
+            status = label().classes('shrink-0')
+            status.set_text(INSTRUCTIONS)
+            coverage_hint = label().classes('shrink-0')
     scene = ui.scene(grid=False, camera=make_camera(), background_color='#ffffff',
-                     **SCENE).classes('w-full')
+                     **SCENE).classes('w-full shrink-0').style('height:clamp(300px, 42dvh, 540px)')
+    cells, actions = calibration_table(FINGER_NAMES, ('Gap P90 mm', 'Center P90 mm'), lambda i: record_one(i))
     view = HandScene(scene)
     sensor_by_link = {link: key for key, link in SENSOR_LINKS.items()}
 
@@ -129,10 +122,6 @@ def build(hand, _act):
 
     def create_models():
         view.add_model('gray', GRAY, 0.85, on_link=add_sensor)
-        with scene:
-            for joint, _, pivot in view.models['gray']['motors']:
-                with pivot:
-                    dots[joint] = CoverageDot().with_name(f'J{joint:02d} coverage')
         view.add_model('fitted', '#93c5fd', 0.55)
         view.show('fitted', False)
         update_coverage()
@@ -149,37 +138,37 @@ def build(hand, _act):
             patches[link].visible(True)
         highlighted = links
 
-    def update_summary():
-        counts = [0] * len(FINGER_NAMES)
-        for rows in session:
-            for event in rows:
-                for finger in {sensor // 3 for sensor in event['pair']}:
-                    counts[finger] += 1
-        sample_count.set_text('Recorded samples · ' + ' · '.join(
-            f'{name} {count}' for name, count in reversed(list(zip(FINGER_NAMES, counts)))))
+    def retained():
+        return [rows for rows in session if all(sensor // 3 != selected for sensor in rows[0]['pair'])]
 
     def update_coverage():
-        nonlocal saved_tail, preview_tail, coverage
-        saved = session[-1] if session else None
+        nonlocal displayed, coverage
         samples = capture.samples if recording and capture is not None else ()
-        preview = samples[-1] if samples else None
-        if saved is not saved_tail or preview is not preview_tail:
-            rows = [event for trajectory in session for event in trajectory] if saved else []
+        key = (id(session[-1]) if session else None, len(session), selected, len(pending),
+               id(samples[-1]) if samples else None, id(solution), stale)
+        if displayed != key:
+            displayed = key
+            slides = session if selected is None else retained() + pending
+            rows = [event for slide in slides for event in slide]
+            counts = [0] * len(FINGER_NAMES)
+            for slide in slides:
+                for sensor in slide[0]['pair']:
+                    counts[sensor // 3] += len(slide)
             if samples:
-                rows.extend(dual_events(capture.pair, samples, capture.endpoints, len(session)))
+                rows.extend(dual_events(capture.pair, samples, capture.endpoints, -1))
             coverage = joint_coverage(rows, initial_mappings(*(manual or capture.endpoints))) if rows else []
-            saved_tail, preview_tail = saved, preview
-
-        visible = recording or saved is not None
-        for joint, dot in dots.items():
-            color = _coverage_color(coverage[joint].progress if coverage else 0.)
-            if dot.color != color:
-                dot.material(color)
-            if dot.visible_ != visible:
-                dot.visible(visible)
-        pair = None
-        if recording and capture is not None and capture.baseline is not None:
-            pair = capture.last_pair or (saved[0]['pair'] if saved else None)
+            metrics = solution['metrics'] if solution and not stale and selected is None else {}
+            for i, row in cells.items():
+                row[0].set_text(str(counts[i]))
+                for cell, j in zip(row[1:6], (20 if i == 4 else None, *FINGER_JOINTS[i][:4])):
+                    item = coverage[j] if coverage and j is not None else None
+                    cell.set_text(f'{item.span:.1f}' if item and item.progress else '—')
+                    cell.classes(remove='bg-amber-100 bg-green-100',
+                                 add=('bg-green-100' if item.progress >= 1 else 'bg-amber-100')
+                                 if item and item.progress else '')
+                for cell, metric in zip(row[6:], ('gap_mm', 'alignment_mm')):
+                    cell.set_text(f'{metrics[i][metric]:.2f}' if i in metrics else '—')
+        pair = capture.last_pair if recording and capture else None
         coverage_hint.set_text(_coverage_hint(pair, coverage) if pair and coverage else '')
 
     def reset_capture():
@@ -192,8 +181,14 @@ def build(hand, _act):
     def busy():
         return recording or solving or zero_id is not None
 
-    def start_recording():
-        nonlocal recording, device_id
+    def record_one(i):
+        if not recording:
+            start_recording(i)
+        elif selected == i:
+            stop_recording()
+
+    def start_recording(finger=None):
+        nonlocal archive, recording, device_id, selected, next_id
         if busy():
             return
         snapshot = hand.application_snapshot(include_curves=False)
@@ -204,25 +199,50 @@ def build(hand, _act):
         if session and device != device_id:
             status.set_text('P4 changed. Delete the old trajectories before recording.')
             return
-        recording, device_id = True, device
+        if session and manual != _endpoints(snapshot):
+            status.set_text('Manual Min/Max changed. Delete the old trajectories and capture again.')
+            return
+        next_id = session[-1][0]['traj'] + 1 if session else 0
+        started = time.time()
+        stamp = datetime.fromtimestamp(started).strftime('%Y%m%d_%H%M%S')
+        path = LOG_DIR / 'contact_calibration' / f'contact_{stamp}_{token_urlsafe(6)}.jsonl'
+        try:
+            archive = ContactRecording(path, started, device, _endpoints(snapshot), next_id, finger=finger)
+        except (OSError, ValueError) as exc:
+            status.set_text(f'Cannot start raw contact recording: {exc}')
+            return
+        recording, device_id, selected = True, device, finger
         reset_capture()
-        status.set_text('Recording contact trajectories…')
+        sample_file.set_text(f'Raw samples: {path}')
+        status.set_text('Recording contact trajectories…' if selected is None else
+                        f'Re-recording {FINGER_NAMES[selected]}. Stop to replace all its pairs.')
         refresh(snapshot)
 
-    def end_recording():
-        nonlocal recording
+    def end_recording(message=None):
+        nonlocal archive, recording, selected, manual, stale
+        if selected is not None:
+            if message is None and pending:
+                session[:] = retained() + pending
+                manual, stale = archive.endpoints, True
+                message = f'{FINGER_NAMES[selected]} replaced. Press Solve.'
+            else:
+                message = (message or 'No completed slide.') + ' Previous data retained.'
+            selected = None
+            pending.clear()
         recording = False
+        archive = None
         reset_capture()
-        status.set_text('Recording stopped. Completed trajectories are ready to solve.' if session
-                        else 'Recording stopped.')
+        status.set_text(message or ('Recording stopped. Completed trajectories are ready to solve.' if session
+                                    else 'Recording stopped.'))
 
     def stop_recording():
         if not recording:
             return
         snapshot = hand.application_snapshot(include_curves=False)
         refresh(snapshot)  # Keep any release already received before the stop click.
-        end_recording()
-        refresh(snapshot)
+        if recording:
+            end_recording()
+            refresh(snapshot)
 
     def zero_now():
         nonlocal zero_id
@@ -245,7 +265,6 @@ def build(hand, _act):
         stale = bool(session)
         if not session:
             solution = manual = None
-        update_summary()
         update_coverage()
         status.set_text(f'Deleted the last trajectory. {len(session)} remain.')
 
@@ -258,11 +277,15 @@ def build(hand, _act):
         status.set_text(f'Solving {len(events)} samples...')
         try:
             mappings = initial_mappings(*manual)
-            result = await run.cpu_bound(solve_dual_contact, events, mappings,
-                                         optimize_geometry=bool(geometry.value))
+            result = await run.cpu_bound(solve_dual_contact, events, mappings)
             if result:
                 solution, stale = result, False
-                status.set_text('Fit complete.')
+                source = 'Held out' if result['held_out'] else 'Training only'
+                status.set_text(f"Fit complete. {source} · {result['rejected']} samples removed · "
+                                f"False contacts: {result['false_contacts']}/{result['released']}")
+                update_coverage()
+            else:
+                status.set_text('Fit interrupted. Try Solve again.')
         except Exception as exc:  # noqa: BLE001
             status.set_text(f'Solve failed: {exc}')
         finally:
@@ -295,14 +318,7 @@ def build(hand, _act):
         solution = manual = None
         stale = False
         reset_capture()
-        update_summary()
         status.set_text('Cleared. Motor Calibration will use the joint-calibration values.')
-
-    def options_changed(_):
-        nonlocal solution, stale
-        if not busy():
-            solution, stale = None, False
-            status.set_text('Options changed. Press Solve.')
 
     def draw_forces(frame):
         for (finger, segment), arrow in arrows.items():
@@ -313,10 +329,10 @@ def build(hand, _act):
             draw_force_arrow(arrow, force)
 
     def refresh(snapshot):
-        nonlocal stream, pressure_stream, capture, latest_force, zero_id, manual, stale
+        nonlocal stream, pressure_stream, capture, latest_force, zero_id, manual, stale, next_id
         if snapshot is None:
             if recording:
-                end_recording()
+                end_recording('Recording interrupted.')
             else:
                 reset_capture()
             return
@@ -332,12 +348,12 @@ def build(hand, _act):
         online, idle, _, s3 = (ok for _, ok in checks)
         missing = [name for name, ok in checks if not ok]
         values, reason = counts_from_snapshot(snapshot)
-        endpoints = tuple(tuple(row[key] for row in snapshot.get('joints', ()))
-                          for key in ('manual_min', 'manual_max'))
+        endpoints = _endpoints(snapshot)
         same_device = (snapshot.get('motor_firmware_device') or None) == device_id
         if recording and not same_device:
-            end_recording()
-            status.set_text('P4 changed. Delete the old trajectories before recording.')
+            end_recording('P4 changed. Delete the old trajectories before recording.')
+        if selected is not None and (missing or endpoints != archive.endpoints):
+            end_recording('Recording interrupted.')
         allowed = recording and not missing
         if allowed and manual is not None and endpoints != manual:
             allowed = False
@@ -358,15 +374,35 @@ def build(hand, _act):
         if latest_force is not None and now - latest_force.received_at > CONTACT_GAP_MS / 1000:
             latest_force = None
 
-        if allowed and stream is not None and pressure_stream is not None:
+        active = allowed and stream is not None and pressure_stream is not None
+        if selected is not None and (not active or
+                (previous_stream and stream[0] is not previous_stream[0]) or
+                (previous_pressure and pressure_stream[0] is not previous_pressure[0])):
+            end_recording('Feedback interrupted.')
+            active = False
+        reset_endpoints, trajectories = None, []
+        if active:
             if capture is None or capture.endpoints != endpoints:
-                capture = DualContactCapture(endpoints)
+                capture = DualContactCapture(endpoints, finger=selected)
+                reset_endpoints = endpoints
             for pair, samples in capture.observe(frames, pressures, now):
-                rows = dual_events(pair, samples, endpoints, len(session))
-                manual, stale = endpoints, True
-                session.append(rows)
-                update_summary()
-                status.set_text(f'Trajectory {len(session)} captured.')
+                trajectories.append(dual_events(pair, samples, endpoints, next_id))
+                next_id += 1
+        if archive is not None:
+            try:
+                archive.append(now, frames, pressures, active=active,
+                               reset_endpoints=reset_endpoints, trajectories=trajectories)
+            except (OSError, ValueError) as exc:
+                end_recording(f'Raw contact recording stopped: {exc}. Earlier batches remain on disk.')
+            else:
+                if trajectories:
+                    if selected is None:
+                        session.extend(trajectories)
+                        manual, stale = endpoints, True
+                        status.set_text(f'Trajectory {len(session)} captured.')
+                    else:
+                        pending.extend(trajectories)
+                        status.set_text(f'{FINGER_NAMES[selected]} · {len(pending)} slides. Stop to replace all its pairs.')
         locked = busy()
         zero.set_enabled(online and idle and not locked)
         start.set_enabled(not missing and not locked)
@@ -376,7 +412,14 @@ def build(hand, _act):
         save.set_enabled(solution is not None and not stale and not locked and online and idle
                          and same_device and endpoints == manual)
         clear.set_enabled(not locked)
-        geometry.set_enabled(not locked)
+        for i, action in actions.items():
+            active_row = selected == i
+            title = 'Stop Recording' if active_row else 'Re-record'
+            if action.text != title:
+                action.set_text(title)
+                action.props('color=negative' if active_row else 'color=primary')
+            action.set_enabled(active_row or (not locked and not missing and
+                               (not session or (same_device and endpoints == manual))))
 
         links = ()
         text = ''
@@ -399,23 +442,22 @@ def build(hand, _act):
             mappings = initial_mappings(*endpoints)
             view.apply('gray', model_angles(values, [m['k'] for m in mappings],
                                             [m['b'] for m in mappings]))
-            if solution is not None:
+            if solution is not None and not stale:
                 view.set_origins('fitted', solution['origins'])
                 view.apply('fitted', model_angles(values, solution['k'], solution['b']))
         if 'fitted' in view.models:
-            view.show('fitted', solution is not None and values is not None)
+            view.show('fitted', solution is not None and not stale and values is not None)
         highlight(links)
         draw_forces(latest_force)
         update_coverage()
         live.set_text(text if zero_id is None else '')
 
     zero.on_click(zero_now)
-    start.on_click(start_recording)
+    start.on_click(lambda: start_recording())
     stop.on_click(stop_recording)
     delete.on_click(delete_last)
     solve_button.on_click(solve_now)
     save.on_click(save_result)
     clear.on_click(clear_result)
-    geometry.on_value_change(options_changed)
-    update_summary()
+    update_coverage()
     return refresh

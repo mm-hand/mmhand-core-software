@@ -33,7 +33,11 @@ FINGER_JOINTS = ((0, 1, 2, 3), (4, 5, 6, 7), (8, 9, 10, 11),
                  (12, 13, 14, 15), (16, 17, 18, 19, 20))
 CONTACT_LINKS = tuple(SENSOR_LINKS.values())
 # 每关节 7 个参数：t3, α, β, k, b；数值差分步长。
-_PARAM_COLUMNS = np.arange(21 * 7).reshape(21, 7)
+POSITION_SCALE = .010
+ROTATION_SCALE = np.deg2rad(5.)
+GEOMETRY_PRIOR = .3
+SHIFT_LIMIT = .005
+TILT_LIMIT = np.deg2rad(8.)
 _STEP_BY_COLUMN = np.array([1e-5, 1e-5, 1e-5, 1e-5, 1e-5, 1e-5, 1e-3])
 
 
@@ -139,11 +143,41 @@ def _transforms(model, geometry, counts, link_names=CONTACT_LINKS):
 def _module_distances(transforms, clouds, a, b):
     first = np.einsum("nij,mj->nmi", transforms[:, a, :3], clouds[a % 3])
     second = np.einsum("nij,mj->nmi", transforms[:, b, :3], clouds[b % 3])
-    return np.linalg.norm(first[:, :, None, :] - second[:, None, :, :], axis=-1)
+    squared = np.sum(first**2, axis=2)[:, :, None] + np.sum(second**2, axis=2)[:, None, :]
+    squared -= 2 * (first @ second.swapaxes(1, 2))
+    return np.sqrt(np.maximum(squared, 0.))
 
 
-def _levenberg_marquardt(residual, x, steps, iterations):
-    """Minimize measured residuals with damped steps, without parameter bounds."""
+def fit_joints(base, joints, sample_count, errors):
+    """Fit joint origins, two axis tilts and encoder k/b with a per-joint prior."""
+    reference = base[joints]
+    weight = np.sqrt(GEOMETRY_PRIOR * sample_count / len(joints))
+    scales = np.array([POSITION_SCALE] * 3 + [ROTATION_SCALE] * 2)
+
+    def unpack(x):
+        params = base.copy()
+        params[joints] = x.reshape(-1, 7)
+        return params
+
+    def project(x):
+        params = x.reshape(-1, 7).copy()
+        for cols, radius in ((slice(0, 3), SHIFT_LIMIT), (slice(3, 5), TILT_LIMIT)):
+            delta = params[:, cols] - reference[:, cols]
+            norm = np.linalg.norm(delta, axis=1, keepdims=True)
+            params[:, cols] = reference[:, cols] + delta / np.maximum(1., norm / radius)
+        return params.ravel()
+
+    def residual(x):
+        prior = (x.reshape(-1, 7)[:, :5] - reference[:, :5]) / scales
+        return np.r_[errors(unpack(x)), weight * prior.ravel()]
+
+    values, used = _levenberg_marquardt(residual, reference.ravel(), np.tile(_STEP_BY_COLUMN, len(joints)),
+                                        SOLVE_ITERATIONS, project=project)
+    return unpack(values), used
+
+
+def _levenberg_marquardt(residual, x, steps, iterations, *, project=None):
+    """Scaled LM. Stereo pose refinement uses the unbounded path."""
     r = residual(x)
     cost = float(r @ r)
     if not np.isfinite(cost):
@@ -152,19 +186,31 @@ def _levenberg_marquardt(residual, x, steps, iterations):
     used = 0
     for used in range(1, iterations + 1):
         jacobian = np.empty((len(r), len(x)))
+        chords = np.empty((len(x), len(x))) if project else None
         for column in range(len(x)):
             delta = steps[column]
             up = x.copy()
             up[column] += delta
             down = x.copy()
             down[column] -= delta
-            jacobian[:, column] = (residual(up) - residual(down)) / (2.0 * delta)
+            if project:
+                up, down = project(up), project(down)
+                chords[column] = (up - down) / steps
+                jacobian[:, column] = residual(up) - residual(down)
+            else:
+                jacobian[:, column] = (residual(up) - residual(down)) / (2.0 * delta)
+        if project:
+            # At a ball boundary a projected difference can move several axes.
+            lengths = np.linalg.norm(chords, axis=1)
+            directions = chords / lengths[:, None]
+            jacobian = (np.linalg.pinv(directions) @ (jacobian.T / lengths[:, None])).T / steps
         scale = np.maximum(np.linalg.norm(jacobian, axis=0), 1e-9)
         if not np.isfinite(scale).all():
             break
         scaled = jacobian / scale[None, :]
         improved = False
         step = np.zeros(len(x))
+        previous_damping = damping
         for _attempt in range(6):
             rows = np.vstack([scaled, math.sqrt(damping) * np.eye(len(x))])
             rhs = np.concatenate([-r, np.zeros(len(x))])
@@ -174,6 +220,8 @@ def _levenberg_marquardt(residual, x, steps, iterations):
             if not np.isfinite(trial).all():
                 damping *= 10.0
                 continue
+            if project:
+                trial = project(trial)
             trial_r = residual(trial)
             trial_cost = float(trial_r @ trial_r)
             if trial_cost < cost:
@@ -182,7 +230,30 @@ def _levenberg_marquardt(residual, x, steps, iterations):
                 improved = True
                 break
             damping *= 10.0
-        if not improved or float(np.linalg.norm(step)) < 1e-10:
+        if not improved and project:
+            # At an active constraint the LM direction can point out of the ball.
+            damping = previous_damping
+            gradient = jacobian.T @ r
+            magnitude = np.max(np.abs(gradient))
+            if not magnitude:
+                break
+            direction = -gradient / magnitude
+            jd = jacobian @ direction
+            curvature = jd @ jd
+            length = -(gradient @ direction) / curvature if curvature > 0 else max(steps)
+            for _ in range(24):
+                trial = project(x + length * direction)
+                length *= .5
+                slope = gradient @ (trial - x)
+                if slope >= 0:
+                    continue
+                trial_r = residual(trial)
+                trial_cost = float(trial_r @ trial_r)
+                if trial_cost < cost and trial_cost <= cost + 2e-4 * slope:
+                    x, r, cost = trial, trial_r, trial_cost
+                    improved = True
+                    break
+        if not improved or (not project and float(np.linalg.norm(step)) < 1e-10):
             break
     return x, used
 

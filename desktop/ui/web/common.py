@@ -251,3 +251,29 @@ def set_rows(widget, rows):
     if widget.rows != rows:
         widget.rows = rows
         widget.update()
+
+
+ANGLE_COLUMNS = ('CMC', 'AA', 'MCP', 'PIP', 'DIP')
+
+
+def calibration_table(names, metrics, record_one):
+    cells, actions = {}, {}
+    with ui.element('div').classes('w-full overflow-x-auto shrink-0'):
+        with ui.element('table').classes('w-full text-center text-xs bg-white tabular-nums'):
+            with ui.element('thead').classes('bg-slate-100'):
+                with ui.element('tr'):
+                    for title in ('Finger', 'Samples', *(x+' °' for x in ANGLE_COLUMNS), *metrics, 'Action'):
+                        with ui.element('th').classes('p-1 whitespace-nowrap'):
+                            ui.label(title)
+            with ui.element('tbody'):
+                for i in reversed(range(len(names))):
+                    with ui.element('tr').classes('border-t border-slate-200'):
+                        with ui.element('td'):
+                            ui.label(names[i])
+                        cells[i] = []
+                        for _ in range(8):
+                            with ui.element('td').classes('px-1'):
+                                cells[i].append(ui.label('—').classes('rounded px-1'))
+                        with ui.element('td'):
+                            actions[i] = ui.button('Re-record', on_click=lambda _, i=i: record_one(i)).props('flat dense')
+    return cells, actions

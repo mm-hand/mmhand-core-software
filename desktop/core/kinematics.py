@@ -163,8 +163,8 @@ class Kinematics:
         error[:3, 3] = np.asarray(translation, float)
         return joint["origin"] @ error
 
-    def _forward(self, q_deg, origins=None):
-        """返回所有 link 的 (E, 4, 4) 位姿列表。"""
+    def _forward(self, q_deg, origins=None, *, targets=None):
+        """Compute all link poses or just the paths to the requested links."""
         q = np.asarray(q_deg, float)
         if q.ndim == 1:
             q = q[None]
@@ -174,7 +174,14 @@ class Kinematics:
         transforms = [None] * len(self.link_names)
         transforms[self.root] = np.broadcast_to(np.eye(4), (count, 4, 4)).copy()
         radians = np.radians(q)
+        if targets is not None:
+            # A visual fit only needs the palm and one fingertip chain.
+            for joint in reversed(self.joints):
+                if joint["child"] in targets:
+                    targets.add(joint["parent"])
         for joint in self.joints:
+            if targets is not None and joint["child"] not in targets:
+                continue
             origin = joint["origin"]
             if origins and joint["name"] in origins:
                 origin = origins[joint["name"]]
@@ -195,6 +202,6 @@ class Kinematics:
 
     def link_transforms(self, q_deg, origins=None, link_names=None):
         """返回指定 URDF link 名的 (E, N, 4, 4)，给接触标定等使用。"""
-        transforms = self._forward(q_deg, origins)
-        return np.stack([transforms[self.link_index[name]]
-                         for name in (link_names or self.sensor_names)], axis=1)
+        links = [self.link_index[name] for name in (link_names or self.sensor_names)]
+        transforms = self._forward(q_deg, origins, targets=set(links))
+        return np.stack([transforms[i] for i in links], axis=1)

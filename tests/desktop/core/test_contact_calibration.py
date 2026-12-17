@@ -160,3 +160,28 @@ def test_contact_solution_lives_in_the_calibration_bundle(tmp_path, monkeypatch)
     payload = read_snapshot(path)
     assert contact_mappings(payload) == {}
     assert payload["joint_calib_results"] == [None] * 21
+
+
+def test_projected_joint_fit_limits_all_evaluations_and_regularizes_only_geometry():
+    base = contact_module._geometry_from_mappings(initial_mappings())
+    base[2, :5] = (.001, .002, 0., .01, .02)
+
+    def errors(params):
+        delta = params[2] - base[2]
+        assert np.linalg.norm(delta[:3]) <= .005000001
+        assert np.linalg.norm(delta[3:5]) <= np.deg2rad(8.000001)
+        return np.r_[(delta[:3] - .1) / .010, (delta[3:5] - 1.) / np.deg2rad(5),
+                     delta[5] - .1, delta[6] - 15.]
+
+    fitted, _ = contact_module.fit_joints(base, [2], 1, errors)
+    delta = fitted[2] - base[2]
+    assert np.linalg.norm(delta[:3]) == pytest.approx(.005)
+    assert np.linalg.norm(delta[3:5]) == pytest.approx(np.deg2rad(8))
+    np.testing.assert_allclose(delta[5:], [.1, 15.], atol=1e-6)
+    np.testing.assert_array_equal(fitted[0], base[0])
+
+    def near(params):
+        return np.array([(params[2, 0] - base[2, 0] - .003) / .010])
+
+    fitted, _ = contact_module.fit_joints(base, [2], 1, near)
+    assert fitted[2, 0] - base[2, 0] == pytest.approx(.003 / 1.3)
