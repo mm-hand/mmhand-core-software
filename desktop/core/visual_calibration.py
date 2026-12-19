@@ -11,18 +11,36 @@ from os import SEEK_END
 import cv2
 import numpy as np
 
-from desktop.paths import DEFAULT_URDF_PATH
+from desktop.paths import CONFIG_DIR, DEFAULT_URDF_PATH
 from . import contact_calibration as contact
 from .kinematics import Kinematics, origin_matrix
+from .tactile_geometry import URDF_FINGERS
 
 FINGERS = ('Little', 'Ring', 'Middle', 'Index', 'Thumb')
-PALM_LINK = 'link_left_palm_1'
-TIP_LINKS = tuple(f'link_finger_tip_{i}' for i in (5, 4, 3, 2, 1))
-# Fixed mounts from the tag-plate CAD, followed by detector X/Y/Z = CAD -Z/-X/+Y.
-_TAG = np.eye(4)
-_TAG[:3, :3] = [[0., -1., 0.], [0., 0., 1.], [-1., 0., 0.]]
-PALM_TAG = origin_matrix((.013026, -.059043, .046275), (3.141593, -1.570796, 0.)) @ _TAG
-TIP_TAG = origin_matrix((-.000022, .057609, .007843), (1.570796, -.20944, 1.570796)) @ _TAG
+PALM_LINK = 'base_link'
+TIP_LINKS = tuple(f'{prefix}_fingertip' for prefix in URDF_FINGERS)
+TAG_MOUNTS_PATH = CONFIG_DIR / 'visual_tag_mounts.json'
+
+
+def load_tag_mounts(fingers, path=TAG_MOUNTS_PATH):
+    """Return link_T_tag for the palm and participating fingertips only."""
+    try:
+        data = json.loads(path.read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f'Cannot read {path.name}: {exc}') from exc
+    mounts, invalid = {}, []
+    for link in (PALM_LINK, *(TIP_LINKS[i] for i in sorted(fingers))):
+        try:
+            entry = data[link]
+            pose = np.asarray([entry['xyz_m'], entry['rpy_rad']])
+            if pose.shape != (2, 3) or pose.dtype.kind not in 'iuf' or not np.isfinite(pose).all():
+                raise ValueError
+            mounts[link] = origin_matrix(*pose)
+        except (KeyError, TypeError, ValueError):
+            invalid.append(link)
+    if invalid:
+        raise ValueError(f'Missing or invalid tag mounts in {path.name}: {", ".join(invalid)}')
+    return mounts
 
 
 def relative(palm, tip):
@@ -123,9 +141,9 @@ class VisualRecording:
         return counts
 
 
-def tag_predictions(model, geometry, counts, finger):
+def tag_predictions(model, geometry, counts, finger, mounts):
     palm, tip = contact._transforms(model, geometry, counts, (PALM_LINK, TIP_LINKS[finger])).transpose(1, 0, 2, 3)
-    return relative(palm @ PALM_TAG, tip @ TIP_TAG)
+    return relative(palm @ mounts[PALM_LINK], tip @ mounts[TIP_LINKS[finger]])
 
 
 def _rotation_vectors(rotation):
@@ -197,9 +215,11 @@ def _training_rows(samples, base, holdout_fraction):
         yield finger, joints, counts, target, train, len(frames)
 
 
-def solve_visual(samples, mappings, *, urdf_path=DEFAULT_URDF_PATH, holdout_fraction=.2):
+def solve_visual(samples, mappings, *, urdf_path=DEFAULT_URDF_PATH, holdout_fraction=.2, mounts=None):
     if not 0 <= holdout_fraction < 1:
         raise ValueError('Invalid holdout fraction.')
+    if mounts is None and any(samples.values()):
+        mounts = load_tag_mounts(i for i, rows in samples.items() if rows)
     model = Kinematics(urdf_path)
     base = contact._geometry_from_mappings(mappings)
     geometry, updated, metrics = base.copy(), [], {}
@@ -207,7 +227,7 @@ def solve_visual(samples, mappings, *, urdf_path=DEFAULT_URDF_PATH, holdout_frac
         check = slice(n, None) if n < len(counts) else train
 
         def errors(params, group):
-            T = tag_predictions(model, params, counts[group], finger)
+            T = tag_predictions(model, params, counts[group], finger, mounts)
             obs = target[group]
             return T[:, :3, 3] - obs[:, :3, 3], _rotation_vectors(obs[:, :3, :3].transpose(0, 2, 1) @ T[:, :3, :3])
 

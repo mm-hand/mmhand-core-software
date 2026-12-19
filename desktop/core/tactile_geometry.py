@@ -26,11 +26,12 @@ SEGMENT_NAMES = ('tip', 'distal', 'proximal')
 
 # 触觉模块 (finger, segment) -> URDF sensor link。finger 顺序为
 # Little/Ring/Middle/Index/Thumb；segment 0=tip(52 点)，1/2=pad(25 点)。
+URDF_FINGERS = ("f4", "f3", "f2", "f1", "thumb")
 SENSOR_LINKS = {
-    (finger, segment): f"link_{name}_{5 - finger}_skeleton_sensor"
-    for finger in range(5)
-    for segment, name in ((0, "finger_tip"), (1, "distal_phalanx"),
-                          (2, "proximal_phalanx"))
+    (finger, segment): f"{prefix}_{name}"
+    for finger, prefix in enumerate(URDF_FINGERS)
+    for segment, name in enumerate(("fingertip_sensor_ft", "distal_phalanx_sensor_dp",
+                                    "proximal_phalanx_sensor_pp"))
 }
 SENSOR_ORDER = tuple(
     (finger, segment) for finger in range(5) for segment in range(3))

@@ -11,11 +11,12 @@ from time import monotonic
 import numpy as np
 from nicegui import run, ui
 
-from desktop.core.angle_mapping import get_spec
-
 from desktop.paths import LOG_DIR
 from desktop.core.contact_calibration import FINGER_JOINTS, initial_mappings, save_contact, signed_counts
-from desktop.core.visual_calibration import FINGERS, VisualRecording, solve_visual
+from desktop.core.kinematics import joint_limits
+from desktop.core.visual_calibration import (
+    FINGERS, PALM_LINK, TIP_LINKS, VisualRecording, load_tag_mounts, solve_visual,
+)
 from .common import ANGLE_COLUMNS, calibration_table, label
 from .hand_scene import HandScene, make_camera
 
@@ -37,7 +38,7 @@ def _coverage(i, rows, mappings):
     low, high = np.percentile([row[0] for row in rows], [1, 99], axis=0)
     result = {}
     for j, span in zip(FINGER_JOINTS[i], high - low):
-        lo, hi = get_spec(j).urdf_range_deg
+        lo, hi = joint_limits()[j]
         degrees = span * abs(mappings[j]['k'])
         result[j] = degrees, degrees / (hi - lo)
     return result
@@ -71,6 +72,9 @@ def build(hand, camera, *, opening_from_url=False):
     dirty = set()
     active_reference = None
     next_update = started_at = 0.
+    fitted_mounts = {}
+    next_mount_check = 0.
+    mount_error = ''
     mappings = None
 
     with ui.row().classes('page-toolbar'):
@@ -175,7 +179,7 @@ def build(hand, camera, *, opening_from_url=False):
         nonlocal next_jitter
         if not connected:
             next_jitter = 0.
-            summary.set_text('Use 50 mm AprilTags on the original mounts.')
+            summary.set_text('Use 50 mm AprilTags · Configure URDF_L_1 mounts in visual_tag_mounts.json before fitting.')
             return 'Connect camera to preview'
         tags = [tag for tag in assigned.values() if tag is not None]
         if not tags:
@@ -310,7 +314,7 @@ def build(hand, camera, *, opening_from_url=False):
         refresh(current())
 
     def stop_recording():
-        nonlocal stream, session, reference, solution, saved
+        nonlocal stream, session, reference, solution, saved, next_mount_check
         if stream is None:
             return
         snapshot = current()
@@ -331,26 +335,52 @@ def build(hand, camera, *, opening_from_url=False):
             samples.update(updates)
             dirty.update(updates)
             saved = False
-            set_status('Recording stopped · Ready to solve')
+            next_mount_check = 0.
+            set_status('Recording stopped')
         else:
             set_status('No synchronized samples. Previous data retained.')
         restore_rows()
         refresh(snapshot)
 
+    def check_mounts():
+        nonlocal next_mount_check, mount_error
+        next_mount_check = monotonic() + 1.
+        try:
+            mounts = load_tag_mounts(set(samples))
+        except ValueError as exc:
+            mount_error = str(exc)
+            return None
+        mount_error = ''
+        # A palm edit affects every retained take; a tip edit affects just that finger.
+        stale = {i for i in samples.keys() - dirty
+                 if any(not np.array_equal(mounts[link], fitted_mounts[link])
+                        for link in (PALM_LINK, TIP_LINKS[i]))}
+        if stale:
+            dirty.update(stale)
+            restore_rows()
+            summary.set_text('')
+            set_status('Tag mounts changed. Solve again using the recorded samples.')
+        return mounts
+
     async def solve_now():
-        nonlocal solution, solving, saved
+        nonlocal solution, solving, saved, fitted_mounts, next_mount_check
         if not solve.enabled or not dirty:
+            return
+        mounts = check_mounts()
+        if mounts is None:
+            refresh(current())
             return
         solving = True
         set_status('Fitting the recorded poses…')
         refresh(current())
         try:
             changed = {i: samples[i] for i in sorted(dirty)}
-            fit = await run.cpu_bound(solve_visual, changed, initial_mappings(*reference[1]))
+            fit = await run.cpu_bound(solve_visual, changed, initial_mappings(*reference[1]), mounts=mounts)
             if fit is None:
                 set_status('Fit interrupted. Try Solve again.')
                 return
             solution = _merge_fit(solution, fit)
+            fitted_mounts = mounts
             dirty.clear()
             saved = False
             restore_rows()
@@ -366,12 +396,16 @@ def build(hand, camera, *, opening_from_url=False):
             set_status(f'Fit failed: {exc}')
         finally:
             solving = False
+            next_mount_check = 0.
             if visible:
                 refresh(current())
 
     def save_now():
         nonlocal saved
         if not save.enabled:
+            return
+        if check_mounts() is None or dirty:
+            refresh(current())
             return
         state = hand.get_state_snapshot()
         if recording_reference(current(), state, samples, _manual(state)) != reference:
@@ -433,9 +467,12 @@ def build(hand, camera, *, opening_from_url=False):
             missing = [name for name in ('Palm', *(FINGERS[i] for i in session.samples)) if assigned[name] not in ids]
             if missing:
                 warning = 'Recording · Tag lost: ' + ', '.join(missing)
-        live.set_text(' · '.join(part for part in (error or waiting, warning or message, hint if not message else '')
-                                 if part))
         locked = stream is not None or solving
+        if samples and not locked and monotonic() >= next_mount_check:
+            check_mounts()
+        status = mount_error if not locked else ''
+        live.set_text(' · '.join(part for part in (error or waiting, warning or message, status,
+                                                 hint if not message else '') if part))
         choices = {tag: str(tag) for tag in ids}
         for name, picker in selectors.items():
             options = choices.copy()
@@ -455,13 +492,14 @@ def build(hand, camera, *, opening_from_url=False):
             action.set_enabled(active or bool(not locked and running and synced and assigned['Palm'] in ids
                                                and i in tips and tips[i] in ids
                                                and recording_reference(snapshot, state, [i], endpoints)))
-        solve.set_enabled(bool(dirty) and not locked)
-        save.set_enabled(solution is not None and not saved and not dirty and not locked
+        solve.set_enabled(bool(dirty) and not locked and not mount_error)
+        save.set_enabled(solution is not None and not saved and not dirty and not locked and not mount_error
                          and recording_reference(snapshot, state, samples, endpoints) == reference)
 
         if view.models:
             counts = tuple(signed_counts(*values) for values in zip(raw, *endpoints))
-            fitted = solution if not dirty and reference is not None and reference[:2] == (state.product_fingerprint.get('device_id'), endpoints) else None
+            same_reference = reference and reference[:2] == (state.product_fingerprint.get('device_id'), endpoints)
+            fitted = solution if same_reference and not dirty and not mount_error else None
             shown = counts, endpoints, id(fitted)
             if shown != rendered:
                 rendered = shown

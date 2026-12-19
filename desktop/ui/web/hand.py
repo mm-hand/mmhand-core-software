@@ -16,6 +16,7 @@ import numpy as np
 from nicegui import app, ui
 
 from desktop.core.contact_calibration import active_origins
+from desktop.core.kinematics import model_angles_from_control
 from desktop.core.tactile_geometry import SENSOR_LINKS, module_points
 from desktop.core.tactile_heatmap import colormap, grid_coords, render_png
 
@@ -99,7 +100,8 @@ def build(hand, palm=None, active=None):
                                       point_size=POINT_SIZE)
             cloud.visible(SHOW_POINTS)
             surface = scene.texture(f'/tactile-frames/{finger}-{segment}-0.png', grid_coords(kind))
-            surface.visible(False)
+            # 插值面最多陷入外壳约 0.682/0.572 mm。仅沿局部 +Z 抬高贴图，测点和力箭头不动。
+            surface.move(z=0.00075 if kind == 'tip' else 0.00060).visible(False)
         arrow = add_force_arrow(scene, parent, points)
         frame_slot[key] = [0, None, 0]
         tactile[key] = (cloud, arrow, surface, points)
@@ -133,8 +135,8 @@ def build(hand, palm=None, active=None):
             origins = active_origins()
             view.set_origins('current', origins)
             view.set_origins('target', origins)
-            view.apply('current', [row.get('angle') for row in rows])
-            view.apply('target', [row.get('target') for row in rows])
+            view.apply('current', model_angles_from_control(row.get('angle') for row in rows))
+            view.apply('target', model_angles_from_control(row.get('target') for row in rows))
             view.show('current', True)
             view.show('target', show_target.value and bool(control and online))
         modules = {(module['finger'], module['module']): module

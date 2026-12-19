@@ -64,15 +64,46 @@ def test_counts_from_snapshot_names_the_missing_field():
 
 def test_initial_mappings_use_manual_span():
     mappings = initial_mappings([1000] * 21, [9000] * 21)
-    low, high = get_spec(1).urdf_range_deg
-    assert mappings[1] == {'k': (high - low) / 8000.0, 'b': low}
+    assert mappings[1] == pytest.approx({'k': 104 / 8000, 'b': -14})
+    assert mappings[20] == pytest.approx({'k': 75 / 8000, 'b': -55})
+    assert mappings[12] == pytest.approx({'k': -90 / 8000, 'b': 45})
     assert model_angles([0, 100], [2.0], [-10.0]).tolist() == [-10.0, 190.0]
+
+
+def test_control_angles_round_trip_across_desktop_model_limits():
+    from desktop.core.kinematics import model_angles_from_control, control_mapping
+    mappings = initial_mappings()
+    for end in (0, 1):
+        control = [get_spec(i).urdf_range_deg[end] for i in range(21)]
+        expected = [m['b'] + 4000 * end * m['k'] for m in mappings]
+        np.testing.assert_allclose(model_angles_from_control(control), expected, atol=1e-8)
+        for j, m in enumerate(mappings):
+            k, b = control_mapping(j, m['k'], m['b'])
+            assert b + 4000 * end * k == pytest.approx(control[j], abs=1e-8)
+    assert model_angles_from_control([None, 'bad', float('nan')]) == [None] * 3
+
+
+def test_motor_calibration_uses_only_current_model_and_converts_reversed_aa(tmp_path):
+    from types import SimpleNamespace
+    from desktop.core.host_calibration.runtime import HostCalibrationIO
+    from desktop.core.calibration_snapshot import CalibrationSnapshotStore
+
+    path = tmp_path / "bundle.mmcal.json"
+    atomic_write_snapshot(path, _empty_v7_snapshot())
+    io = SimpleNamespace(snapshot_store=CalibrationSnapshotStore(path), _contact_kb=None)
+    save_contact(path, dict(names=[get_spec(0).urdf_joint_name], k=[.01], b=[.5], origins={}))
+    assert HostCalibrationIO.contact_kb(io, 0) is None
+    mapping = initial_mappings()[0]
+    save_contact(path, dict(names=['f4_aa'], k=[mapping['k']], b=[mapping['b']], origins={}))
+    io._contact_kb = None
+    low, high = get_spec(0).urdf_range_deg
+    assert HostCalibrationIO.contact_kb(io, 0) == pytest.approx(((high - low) / 4000, low))
 
 
 def test_contact_links_are_the_sensor_links_in_hardware_order():
     assert CONTACT_LINKS == tuple(SENSOR_LINKS.values())
-    assert CONTACT_LINKS[0] == 'link_finger_tip_5_skeleton_sensor'
-    assert CONTACT_LINKS[12] == 'link_finger_tip_1_skeleton_sensor'
+    assert CONTACT_LINKS[0] == 'f4_fingertip_sensor_ft'
+    assert CONTACT_LINKS[12] == 'thumb_fingertip_sensor_ft'
 
 
 def test_contact_clouds_are_in_sensor_local_coordinates():
@@ -120,7 +151,7 @@ def test_relabel_lut_keeps_motor_values_and_tracks_same_counts():
 def test_contact_solution_lives_in_the_calibration_bundle(tmp_path, monkeypatch):
     path = tmp_path / "bundle.mmcal.json"
     atomic_write_snapshot(path, _empty_v7_snapshot())
-    names = [get_spec(joint).urdf_joint_name for joint in range(21)]
+    names = list(Kinematics(DEFAULT_URDF_PATH).names)
     solution = {"names": names, "k": [0.01] * 21, "b": [0.5] * 21,
                 "base_k": [0.02] * 21, "base_b": [0.4] * 21,
                 "origins": {names[3]: {"xyz": [0.001, 0.0, 0.0],

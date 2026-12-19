@@ -14,6 +14,14 @@ def sample(trajectory, touching, j20=0):
                 centers=np.array([[0., .008, .005]] * 2) if touching else None)
 
 
+def test_reversed_finger_aa_motion_keeps_contact_samples():
+    capture = dual.DualContactCapture(((1000,) * 21, (5000,) * 21))
+    initial = [1000] * 21
+    raw = initial.copy()
+    raw[12] += 200
+    assert capture._joint_moved((11, 12), raw, initial)
+
+
 @pytest.mark.parametrize('moving', [False, True])
 def test_dual_keeps_short_contacts_and_samples_related_encoder_motion(moving):
     capture = dual.DualContactCapture(((16300,) * 21, (3916,) * 21))

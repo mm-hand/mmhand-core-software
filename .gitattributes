@@ -5,3 +5,4 @@
 # normalization keeps the recorded sha256 identical on every checkout;
 # cr-at-eol keeps CR from being reported as trailing whitespace.
 desktop/resources/mmhand_urdf/** -text whitespace=cr-at-eol
+desktop/resources/assembly_mmhand_sensor_description/** -text whitespace=cr-at-eol

@@ -19,6 +19,11 @@ def _model():
 def test_urdf_tree_has_21_joints_and_15_sensor_links():
     model = _model()
     assert len(model.names) == 21
+    assert model.names[12] == 'f1_aa' and model.names[20] == 'thumb_cmc'
+    assert set(model.names) == {j["name"] for j in model.joints if j["index"] is not None}
+    assert len(model.link_names) == 37
+    assert model.link_names[model.root] == "base_link"
+    assert np.allclose(model.by_name['f1_aa']['origin'][:3, 3], [-.00919549, .00085, -.01506])
     assert len(SENSOR_LINKS) == 15
     assert set(SENSOR_LINKS.values()) <= set(model.link_names)
 
@@ -38,7 +43,7 @@ def test_batch_fk_matches_single_frame_and_is_finite():
 
 def test_composed_origin_decomposes_back_to_urdf_xyz_rpy():
     model = _model()
-    joint = model.by_name["index_aa_joint"]
+    joint = model.by_name["f1_aa"]
     xyz, rpy = decompose_origin(joint["origin"])
     assert all(math.isfinite(v) for v in xyz + rpy)
     assert any(abs(v) > 1e-9 for v in xyz + rpy)
@@ -49,8 +54,8 @@ def test_geometric_correction_changes_pose_and_round_trips():
     q = np.zeros(21)
     base = model.sensor_transforms(q)[0]
     corrected = model.correction_origin(
-        "index_aa_joint", (0.001, -0.0005, 0.0002), 0.004, -0.003)
-    posed = model.sensor_transforms(q, {"index_aa_joint": corrected})[0]
+        "f1_aa", (0.001, -0.0005, 0.0002), 0.004, -0.003)
+    posed = model.sensor_transforms(q, {"f1_aa": corrected})[0]
     assert not np.allclose(base, posed)
     xyz, rpy = decompose_origin(corrected)
     assert all(math.isfinite(v) for v in xyz + rpy)

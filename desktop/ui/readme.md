@@ -86,11 +86,13 @@ ROS2 and replay stay independent of UI.
   Stopping, deleting an in-page trajectory, clearing optional calibration, or
   closing the page does not remove previously written batches.
 - Visual Calibration needs a D435 and `python -m pip install pyrealsense2` in the
-  console's Python environment. Use 50 mm AprilTag 36h11 black borders on the
-  original mounts, with the same print orientation. Connect Camera, select the
-  palm and any fingertips by their visible IDs, and Start Recording with P4 idle
-  after Joint Calibration. Move the selected fingers slowly by hand, then Stop
-  Recording and Solve. The D435 uses only the two infrared streams at
+  console's Python environment. Use AprilTag 36h11 tags measuring 50 mm across
+  the outer black square. Connect Camera, select the palm and any fingertips by
+  their visible IDs, and Start Recording with P4 idle after Joint Calibration.
+  Move the selected fingers slowly by hand, then Stop Recording. Preview,
+  detection and recording do not need mounting coordinates. Before Solve,
+  [configure the tag mounts](#apriltag-mounts-for-urdf_l_1) for this recording.
+  The D435 uses only the two infrared streams at
   848×480 (30 FPS), falling back to 640×480 (30 or 15 FPS). The browser fetches
   one left IR preview JPEG at a time, at most 512 pixels wide.
   Both eyes must detect the same unique ID. The worker triangulates the four
@@ -133,6 +135,51 @@ ROS2 and replay stay independent of UI.
   control owner. A latched STOP is never cleared automatically.
 - Calibration failure dialogs are scoped to the page that started the operation
   and are acknowledged once; they do not replay on page reloads or other tabs.
+
+## Desktop model and control angles
+
+Plot > Hand, Contact Calibration and Visual Calibration use the left-hand
+[URDF_L_1 assembly](../resources/assembly_mmhand_sensor_description/urdf/assembly_mmhand.urdf).
+The root is `base_link`; the fingers extend along +X. In hardware order,
+`f4`, `f3`, `f2`, `f1`, `thumb` mean little, ring, middle, index and thumb.
+Each has AA, FE, PIP and DIP channels, followed by thumb CMC at J20. Each
+finger has three fixed sensor frames: tip (52 taxels), distal and proximal
+(25 each). The 15 modules use the same 510 points for display and contact FK.
+Only the interpolated heatmap is raised along each sensor's local +Z to clear
+its housing (0.75 mm at the tip, 0.60 mm on the pads). This does not move
+the measured points, force arrows or calibration surfaces.
+
+P4 still uses the original control limits in `robot_model.json` and its existing
+calibration CRC. The desktop maps each control range linearly to the model
+limits, reversing the endpoints for J00, J04, J08 and J12 (four finger AA axes).
+Optional calibration stores model angles under the new joint names. Motor
+Calibration converts fitted gain and offset back to control angles before its
+usual checks. Old joint corrections do not apply to the new model. The endpoint
+mapping is a model convention, not a validation of physical direction or travel.
+
+## AprilTag mounts for URDF_L_1
+
+In [visual_tag_mounts.json](../resources/config/visual_tag_mounts.json), replace
+`null` only for mounts known from CAD or measurement **in the new link frames**.
+Solve and Save require `base_link` and the `*_fingertip` entry for each finger
+with retained samples, not every finger. The status line names missing or
+invalid entries. The page rechecks the file once per second while idle and
+before saving. A tip correction requires solving that finger again; a palm
+correction requires solving all recorded fingers again. Neither requires a new
+take if the physical mounts did not move. Do not reload to pick up an edit:
+reloading discards in-memory takes. Do not reuse the previous
+URDF's transforms or substitute a zero pose for an unknown mount.
+
+Each entry is an object with two arrays of three finite numbers: `xyz_m` is
+**the tag center in the link frame**, in metres; `rpy_rad` is roll, pitch, yaw
+in radians. The transform is `link_T_tag`, not its inverse:
+
+    p_link = Rz(yaw) @ Ry(pitch) @ Rx(roll) @ p_tag + xyz_m
+
+Use the printed tag orientation, not just the mounting plate axes. In detector
+corner order the centered tag coordinates in mm are `(-25, 25, 0)`,
+`(25, 25, 0)`, `(25, -25, 0)`, `(-25, -25, 0)`. The solver compares the tip
+tag pose relative to the palm tag, not relative to the camera or `base_link`.
 
 ## Shared calibration solver
 

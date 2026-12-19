@@ -359,7 +359,9 @@ class HostCalibrationIO:
                 self._contact_kb = contact_mappings(self.snapshot_store.load())
             except (OSError, ValueError):
                 self._contact_kb = {}
-        return self._contact_kb.get(get_spec(joint).urdf_joint_name)
+        from ..kinematics import JOINT_NAMES, control_mapping
+        fitted = self._contact_kb.get(JOINT_NAMES[joint])
+        return control_mapping(joint, *fitted) if fitted else None
 
     def _aa_midpoint_tolerance(self, aa):
         """AA 中点容差(度):固定值,到达和保持共用。"""

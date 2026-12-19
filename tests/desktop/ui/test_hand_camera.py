@@ -6,9 +6,10 @@ from pathlib import Path
 
 import numpy as np
 
+from desktop.paths import DEFAULT_URDF_PATH
+
 ROOT = Path(__file__).resolve().parents[3]
 HAND = ROOT / 'desktop' / 'ui' / 'web' / 'hand_scene.py'
-MODEL = ROOT / 'desktop' / 'resources' / 'mmhand_urdf'
 
 
 def _constant(name):
@@ -44,7 +45,7 @@ def _stl_vertices(path):
 
 
 def _hand_points():
-    urdf = ET.parse(MODEL / 'urdf' / 'mmhand.urdf').getroot()
+    urdf = ET.parse(DEFAULT_URDF_PATH).getroot()
     parent_joint = {j.find('child').attrib['link']: j for j in urdf.findall('joint')}
     points = []
     for link in urdf.findall('link'):
@@ -56,7 +57,7 @@ def _hand_points():
             link_name = joint.find('parent').attrib['link']
         for visual in link.findall('visual'):
             mesh = visual.find('geometry/mesh')
-            path = MODEL / 'meshes' / Path(mesh.get('filename')).name
+            path = DEFAULT_URDF_PATH.parent / mesh.get('filename')
             scale = np.array([float(v) for v in (mesh.get('scale') or '1 1 1').split()])
             vertices = _stl_vertices(path) * scale
             homogeneous = np.c_[vertices, np.ones(len(vertices))]
@@ -82,10 +83,11 @@ def _screen(camera, points, width, height):
 
 
 def _link_positions():
-    urdf = ET.parse(MODEL / 'urdf' / 'mmhand.urdf').getroot()
+    urdf = ET.parse(DEFAULT_URDF_PATH).getroot()
     parent_joint = {j.find('child').attrib['link']: j for j in urdf.findall('joint')}
     positions = {}
-    for name in ('link_finger_tip_2', 'link_finger_tip_5'):
+    for name in ('f1_fingertip', 'f4_fingertip', 'thumb_fingertip'):
+        assert name in parent_joint
         world = np.eye(4)
         link_name = name
         while link_name in parent_joint:
@@ -109,9 +111,10 @@ def test_camera_frames_the_hand_upright_and_centred():
     assert max(abs(c) for c in centre) < 0.25, f'hand is off-centre at {centre}'
     # A tall, thin hand must fill the canvas height instead of floating small.
     assert (y.max() - y.min()) / 2 > 0.75, 'hand is too small in the canvas'
-    # The fingers leave the palm along the model's +z, so that axis must land on
-    # the screen's vertical. A rolled camera leans it (the tuned pose leaned it
-    # 1.03 deg because `up` carried leftover tilt).
-    axis = _screen(camera, np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.01]]), width, height)
+    # In URDF_L_1 the fingers extend along +X. Keep the thumb visible on the left.
+    tips = _link_positions()
+    screen_x, _ = _screen(camera, np.array(list(tips.values())), width, height)
+    assert screen_x[2] < screen_x[0] < screen_x[1]
+    axis = _screen(camera, np.array([[0.0, 0.0, 0.0], [0.01, 0.0, 0.0]]), width, height)
     tilt = np.degrees(np.arctan2(axis[0][1] - axis[0][0], axis[1][1] - axis[1][0]))
     assert abs(float(tilt)) < 0.5, f'hand is tilted {tilt:.2f} deg from vertical'

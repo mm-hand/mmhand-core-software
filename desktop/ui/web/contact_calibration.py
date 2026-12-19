@@ -12,6 +12,7 @@ from secrets import token_urlsafe
 from nicegui import run, ui
 
 from desktop.core.angle_mapping import get_spec
+from desktop.core.kinematics import joint_limits
 from desktop.core.contact_calibration import (
     CONTACT_GAP_MS, FINGER_JOINTS,
     clear_contact,
@@ -41,7 +42,7 @@ def _coverage_hint(pair, coverage):
     if measured.progress >= 1:
         return 'Angle coverage target reached for this pair.'
     spec = get_spec(joint)
-    low, high = spec.urdf_range_deg
+    low, high = joint_limits()[joint]
     direction = 'Try a different angle'
     if measured.span >= measured.target:
         direction = 'Try an angle between the sampled positions'

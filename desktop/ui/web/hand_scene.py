@@ -1,6 +1,6 @@
 """hand_scene.py - shared read-only URDF hand scene for the Hand and Contact pages.
 
-职责：解析 mmhand.urdf、注册网格静态路由、按模型规格建手、更新关节原点和角度。
+职责：解析 assembly_mmhand.urdf、注册网格静态路由、按模型规格建手、更新关节原点和角度。
 线程：NiceGUI 页面事件循环；只读 URDF 资源和场景对象。
 输入：scene 元素、每个模型的颜色/透明度/原点修正/可选 link 回调。
 输出：可直接 apply 角度的模型组。
@@ -17,17 +17,14 @@ import xml.etree.ElementTree as ET
 import numpy as np
 from nicegui import app, ui
 
-from desktop.core.robot_model import manifest as robot_model_manifest
+from desktop.core.kinematics import JOINT_NAMES
+from desktop.paths import DEFAULT_URDF_PATH, URDF_DIR
 
-ROOT = Path(__file__).resolve().parents[2] / 'resources'
-MODEL = ROOT / 'mmhand_urdf'
 MESH_ROUTE = '/hand-meshes'
-# mmhand.urdf puts the fingers along +z, so the camera looks down +y at a point
-# level with the palm and keeps up exactly on +z: any lean in `up` rolls the
-# whole hand over. The distance is fixed by the 0.80 vertical fill in the test.
-CAMERA = dict(x=-0.019, y=-0.4555, z=0.0917, look_at_x=-0.019,
-              look_at_y=-0.0536, look_at_z=0.0917,
-              up_x=0.0, up_y=0.0, up_z=1.0)
+# URDF_L_1 extends along +X. A 30-degree side view separates the thumb from the palm.
+CAMERA = dict(x=-0.02225, y=0.201, z=-0.363, look_at_x=-0.02225,
+              look_at_y=0.011, look_at_z=-0.0339,
+              up_x=1.0, up_y=0.0, up_z=0.0)
 FOV = 42
 SCENE = dict(width=1200, height=620)
 
@@ -38,7 +35,7 @@ def _vec(text, default):
 
 @cache
 def _register_meshes():
-    app.add_static_files(MESH_ROUTE, MODEL / 'meshes')
+    app.add_static_files(MESH_ROUTE, URDF_DIR / 'meshes')
 
 
 def make_camera():
@@ -49,9 +46,8 @@ def make_camera():
 
 
 def _tree():
-    urdf = ET.parse(MODEL / 'urdf' / 'mmhand.urdf').getroot()
-    indices = {joint['urdf_joint_name']: joint['joint_index']
-               for joint in robot_model_manifest()['joints']}
+    urdf = ET.parse(DEFAULT_URDF_PATH).getroot()
+    indices = {name: i for i, name in enumerate(JOINT_NAMES)}
     links = {element.attrib['name']: element for element in urdf.findall('link')}
     joints = urdf.findall('joint')
     children = {joint.find('child').attrib['link'] for joint in joints}

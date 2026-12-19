@@ -14,9 +14,8 @@ import numpy as np
 
 from desktop.paths import CALIB_ACTIVE_SNAPSHOT_PATH
 
-from .angle_mapping import get_spec
 from .calibration_snapshot import CalibrationSnapshotStore, parse_mask, snapshot_write_transaction
-from .kinematics import Kinematics, decompose_origin
+from .kinematics import Kinematics, decompose_origin, model_endpoints
 from .tactile_geometry import SENSOR_LINKS, module_points
 
 # 保留活动标定包的既有字段，供接触和视觉标定共用。
@@ -75,10 +74,10 @@ def signed_counts(raw, manual_min, manual_max):
 
 
 def initial_mappings(manual_min=None, manual_max=None):
-    """Joint Calibration 基值：k = URDF span / Manual span, b = URDF min。"""
+    """按硬件端点顺序把编码器计数映射到桌面模型。"""
     mappings = []
     for joint in range(21):
-        low, high = get_spec(joint).urdf_range_deg
+        low, high = model_endpoints(joint)
         span = 4000
         if manual_min is not None and manual_max is not None:
             try:

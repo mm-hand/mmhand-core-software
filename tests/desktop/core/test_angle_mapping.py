@@ -11,13 +11,13 @@ import pytest
 from desktop.core import angle_mapping
 from desktop.core.calibration_snapshot import seal_snapshot
 from desktop.core.protocol import ENCODER_COUNT, MOTOR_COUNT
-from desktop.paths import DEFAULT_URDF_PATH, ROBOT_MODEL_PATH
+from desktop.paths import CONTROL_URDF_PATH, ROBOT_MODEL_PATH
 from tools.generate_robot_model import normalize_limit_deg
 
 
-def _active_urdf_limits_deg() -> dict[str, tuple[float, float]]:
+def _control_urdf_limits_deg() -> dict[str, tuple[float, float]]:
     """独立读 URDF，再套生成器的归一规则，避免复制「折回 (-180,180]」这段逻辑。"""
-    root = ET.parse(DEFAULT_URDF_PATH).getroot()
+    root = ET.parse(CONTROL_URDF_PATH).getroot()
     limits: dict[str, tuple[float, float]] = {}
     for joint in root.findall("joint"):
         if joint.get("type") != "revolute":
@@ -32,8 +32,8 @@ def _active_urdf_limits_deg() -> dict[str, tuple[float, float]]:
     return limits
 
 
-def test_all_21_mapping_limits_match_active_urdf():
-    urdf_limits = _active_urdf_limits_deg()
+def test_all_21_mapping_limits_match_control_urdf():
+    urdf_limits = _control_urdf_limits_deg()
     assert len(angle_mapping.JOINT_SPECS) == 21
     for idx, spec in angle_mapping.JOINT_SPECS.items():
         assert spec.mapping_status == "unverified"

@@ -11,15 +11,67 @@
 from __future__ import annotations
 
 import math
+from functools import cache
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import numpy as np
 
-from .angle_mapping import JOINT_SPECS
-from .tactile_geometry import SENSOR_LINKS, SENSOR_ORDER
+from desktop.paths import DEFAULT_URDF_PATH
+from .angle_mapping import get_spec
+from .tactile_geometry import SENSOR_LINKS, SENSOR_ORDER, URDF_FINGERS
 
-# SENSOR_LINKS/SENSOR_ORDER 由 tactile_geometry 统一维护，FK 与 UI 共用。
+# P4 channel order, independent of XML joint order. CMC is J20.
+JOINT_NAMES = tuple(f"{finger}_{suffix}" for finger in URDF_FINGERS
+                    for suffix in ("aa", "fe", "pip", "dip")) + ("thumb_cmc",)
+
+
+def _hand_urdf(path):
+    root = ET.parse(path).getroot()
+    names = [j.get("name") for j in root.findall("joint") if j.get("type") == "revolute"]
+    if len(names) != len(JOINT_NAMES) or set(names) != set(JOINT_NAMES):
+        raise ValueError("Desktop URDF does not match the 21 hand joints")
+    return root
+
+
+@cache
+def joint_limits():
+    root = _hand_urdf(DEFAULT_URDF_PATH)
+    limits = {j.get("name"): j.find("limit") for j in root.findall("joint")}
+    return tuple(tuple(math.degrees(float(limits[name].get(k))) for k in ("lower", "upper"))
+                 for name in JOINT_NAMES)
+
+
+def model_endpoints(index):
+    # The four finger AA axes point opposite to the previous palm-frame axes.
+    limits = joint_limits()[index]
+    return limits[::-1] if index in (0, 4, 8, 12) else limits
+
+
+@cache
+def _control_to_model(index):
+    low, high = get_spec(index).urdf_range_deg
+    start, end = model_endpoints(index)
+    scale = (end - start) / (high - low)
+    return scale, start - scale * low
+
+
+def model_angles_from_control(angles):
+    result = []
+    for i, value in zip(range(len(JOINT_NAMES)), angles):
+        scale, bias = _control_to_model(i)
+        try:
+            angle = float(value) * scale + bias
+        except (TypeError, ValueError):
+            angle = math.nan
+        result.append(angle if math.isfinite(angle) else None)
+    return result
+
+
+def control_mapping(index, k, b):
+    """Express fitted encoder coefficients in the P4 angle convention."""
+    scale, bias = _control_to_model(index)
+    return k / scale, (b - bias) / scale
 
 
 def _vec(text, default="0 0 0"):
@@ -96,9 +148,8 @@ class Kinematics:
     """只读 URDF 树 + 批量 FK。"""
 
     def __init__(self, urdf_path):
-        root = ET.parse(Path(urdf_path)).getroot()
-        joint_index = {JOINT_SPECS[index].urdf_joint_name: index
-                       for index in range(len(JOINT_SPECS))}
+        root = _hand_urdf(Path(urdf_path))
+        joint_index = {name: index for index, name in enumerate(JOINT_NAMES)}
         self.link_names = []
         link_index = {}
 
@@ -145,8 +196,7 @@ class Kinematics:
             raise ValueError("URDF joint tree is disconnected")
         self.joints = ordered
         self.by_name = {joint["name"]: joint for joint in self.joints}
-        self.names = tuple(JOINT_SPECS[index].urdf_joint_name
-                           for index in range(len(JOINT_SPECS)))
+        self.names = JOINT_NAMES
         self.link_index = link_index
         self.sensor_names = tuple(SENSOR_LINKS[sensor] for sensor in SENSOR_ORDER)
 

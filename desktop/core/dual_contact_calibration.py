@@ -11,6 +11,7 @@ import numpy as np
 
 from . import contact_calibration as contact
 from .tactile_geometry import module_points
+from .kinematics import joint_limits
 from desktop.paths import DEFAULT_URDF_PATH
 
 BASELINE_MS = 2000
@@ -175,7 +176,7 @@ class DualContactCapture:
         joints = pair_joints(pair)
         a = np.asarray(_counts(raw, self.endpoints), float)[joints]
         b = np.asarray(_counts(previous, self.endpoints), float)[joints]
-        return np.any(abs(a - b) * self.slopes[joints] >= JOINT_STEP_DEG - 1e-9)
+        return np.any(abs((a - b) * self.slopes[joints]) >= JOINT_STEP_DEG - 1e-9)
 
     def _observe_baseline(self, timestamp, valid, forces, pressure):
         if valid.sum() < 2 or np.any(forces[valid] >= contact.CONTACT_FORCE_ON):
@@ -245,11 +246,6 @@ def _predict(model, clouds, data, geometry):
     return gaps, a - b
 
 
-@lru_cache(maxsize=1)
-def _joint_limits():
-    return np.asarray([contact.get_spec(i).urdf_range_deg for i in range(21)]).T
-
-
 @dataclass(frozen=True)
 class JointCoverage:
     low: float
@@ -272,7 +268,7 @@ def joint_coverage(events, mappings):
                 if np.isfinite(angle):
                     angles[joint].append(angle)
 
-    low, high = _joint_limits()
+    low, high = np.asarray(joint_limits()).T
     coverage = []
     for values, target in zip(angles, np.maximum(15., .25 * (high - low))):
         if not values:

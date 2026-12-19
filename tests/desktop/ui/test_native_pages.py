@@ -317,6 +317,15 @@ def test_hand_view_keeps_tactile_point_matrix_without_data(page):
     arrows = {obj.parent for obj in scene.objects.values() if isinstance(obj, ui.scene.cylinder)}
     surfaces = [obj for obj in scene.objects.values() if type(obj).__name__ == 'Texture']
     assert len(clouds) == len(arrows) == len(surfaces) == 15
+    by_sensor = {surface.parent: surface for surface in surfaces}
+    for cloud in clouds:
+        surface = by_sensor[cloud.parent]
+        tip = len(cloud.args[0]) == 52
+        # Peak overlap of the interpolated grid with this URDF's housing, in metres.
+        depth = .000682 if tip else .000572
+        assert depth < surface.z < .001 and (surface.x, surface.y) == (0, 0)
+        assert (cloud.x, cloud.y, cloud.z) == (0, 0, 0)
+        np.testing.assert_array_equal(cloud.args[0], hand_view.module_points(0 if tip else 1))
     baseline_points = [list(map(list, cloud.args[0])) for cloud in clouds]
     baseline_colors = [cloud.args[1] for cloud in clouds]
 
@@ -1492,6 +1501,26 @@ def test_hand_matches_contact_force_arrow_and_keeps_full_distribution(page):
     assert cloud.visible_ and cloud.args[1] == hand_view.colormap([0] * 52)
 
 
+def test_display_urdf_drives_every_finger_and_sensor(page):
+    from desktop.ui.web.hand_scene import HandScene
+
+    view = HandScene(ui.scene())
+    sensors = set()
+    view.add_model('pose', '#808080', 1, on_link=lambda name, _: sensors.add(name))
+    model = view.models['pose']
+    assert view.roots == {'base_link'}
+    assert len(model['meshes']) == 22 and 'thumb_fingertip' in model['meshes']
+    assert set(SENSOR_LINKS.values()) <= sensors
+    assert sorted(i for i, _, _ in model['motors']) == list(range(21))
+    for i, prefix in enumerate(('f4', 'f3', 'f2', 'f1', 'thumb')):
+        for j, suffix in enumerate(('aa', 'fe', 'pip', 'dip')):
+            assert view.indices[f'{prefix}_{suffix}'] == 4 * i + j
+    assert view.indices['thumb_cmc'] == 20
+    view.apply('pose', [10] * 21)
+    for _, _, rotation in model['motors']:
+        assert np.isclose(np.trace(rotation.R), 1 + 2 * np.cos(np.radians(10)))
+
+
 def test_contact_page_builds_gray_and_blue_models(page):
     hand, client = page
     contact_view.build(hand, Mock())
@@ -1641,6 +1670,10 @@ def test_visual_page_selects_palm_records_one_finger_and_compares_the_same_count
     monkeypatch.setattr(hand, 'get_state_snapshot', lambda: state)
     monkeypatch.setattr(hand, 'application_snapshot', lambda **_: snapshot)
     monkeypatch.setattr(visual_view, 'time', Mock(time=lambda: 100.))
+    clock = Mock(return_value=1.)
+    monkeypatch.setattr(visual_view, 'monotonic', clock)
+    mounts = Mock(side_effect=ValueError('Missing tag mounts for base_link, f1_fingertip'))
+    monkeypatch.setattr(visual_view, 'load_tag_mounts', mounts)
     history = TimestampedFeedbackHistory()
     hand._controller.comm = Mock(feedback_history=history)
     camera = Mock(spec=VisualCamera)
@@ -1721,14 +1754,25 @@ def test_visual_page_selects_palm_records_one_finger_and_compares_the_same_count
     if interrupted:
         return
 
-    async def fit(fn, rows, mappings):
+    async def fit(fn, rows, mappings, *, mounts):
         assert fn is visual_view.solve_visual and list(rows) == [3]
+        assert mounts is tag_poses
         assert rows[3][0][0] == pytest.approx([20.] * 4)
         return dict(k=[m['k'] for m in mappings], b=[m['b'] + 2 for m in mappings], origins={},
                     metrics={3: dict(samples=1, holdout=0, before=[2., 1.], after=[.4, .3])})
 
     monkeypatch.setattr(visual_view.run, 'cpu_bound', fit)
     models.add_model.assert_not_called()
+    assert not button(client, 'Solve').enabled
+    assert not button(client, 'Save Visual Calibration').enabled
+    assert any('base_link, f1_fingertip' in text for text in label_texts(client))
+    mounts.assert_called_once_with({3})
+    tag_poses = {'base_link': np.eye(4), 'f1_fingertip': np.eye(4)}
+    mounts.side_effect = None
+    mounts.return_value = tag_poses
+    clock.return_value += 2
+    refresh(snapshot)
+    assert button(client, 'Solve').enabled
     click_async(button(client, 'Solve'))
     models.add_model.assert_called_once_with('fitted', '#93c5fd', .55)
     assert button(client, 'Save Visual Calibration').enabled
@@ -1738,6 +1782,14 @@ def test_visual_page_selects_palm_records_one_finger_and_compares_the_same_count
     assert 'Index (no holdout, 0 removed) 2.00/1.00 → 0.40/0.30' in summary.text
     saver = Mock()
     monkeypatch.setattr(visual_view, 'save_contact', saver)
+    mounts.side_effect = ValueError('Missing tag mounts for base_link')
+    click(button(client, 'Save Visual Calibration'))
+    saver.assert_not_called()
+    assert not button(client, 'Save Visual Calibration').enabled
+    mounts.side_effect = None
+    clock.return_value += 2
+    refresh(snapshot)
+    assert button(client, 'Save Visual Calibration').enabled
     click(button(client, 'Save Visual Calibration'))
     assert saver.call_args.kwargs['device_id'] == '1234567812345678'
     refresh(None)
@@ -1745,6 +1797,10 @@ def test_visual_page_selects_palm_records_one_finger_and_compares_the_same_count
 
 
 def test_visual_rerecord_keeps_other_fingers_and_recovers_empty_or_interrupted_take(page, monkeypatch, tmp_path):
+    tag_poses = {link: np.eye(4) for link in ('base_link', 'f3_fingertip', 'f1_fingertip')}
+    monkeypatch.setattr(visual_view, 'load_tag_mounts', lambda _: tag_poses.copy())
+    clock = Mock(return_value=1.)
+    monkeypatch.setattr(visual_view, 'monotonic', clock)
     hand, client = page
     snapshot = idle_snapshot(hand)
     state = hand.get_state_snapshot()
@@ -1774,7 +1830,8 @@ def test_visual_rerecord_keeps_other_fingers_and_recovers_empty_or_interrupted_t
     for name, tag in [('Palm', 1), ('Ring', 2), ('Index', 5)]:
         run_ui_action(lambda: pickers[name].set_value(tag))
     calls = []
-    async def fit(fn, rows, mappings):
+    async def fit(fn, rows, mappings, *, mounts):
+        assert mounts.keys() == tag_poses.keys()
         calls.append(set(rows))
         js = [j for i in rows for j in visual_view.FINGER_JOINTS[i]]
         return dict(joints=js, names=list(map(str, range(21))), k=[1]*21, b=[len(calls)]*21,
@@ -1815,6 +1872,27 @@ def test_visual_rerecord_keeps_other_fingers_and_recovers_empty_or_interrupted_t
     assert result['joints'] == [4, 5, 6, 7, 12, 13, 14, 15]
     assert result['b'][4] == 2 and result['b'][12] == 1
     assert result['origins']['4'] == 2 and result['origins']['12'] == 1
+
+    # Editing the measured coordinates, not moving the tags, needs no new take.
+    tag_poses['f1_fingertip'] = np.eye(4)
+    tag_poses['f1_fingertip'][0, 3] = .002
+    clock.return_value += 2
+    refresh(snapshot)
+    assert solve.enabled and not save.enabled
+    click_async(solve)
+    assert calls[-1] == {3} and save.enabled
+
+    # A palm edit between refresh and Save must block the write and refit both.
+    tag_poses['base_link'] = np.eye(4)
+    tag_poses['base_link'][1, 3] = .001
+    click(save)
+    saver.assert_called_once()
+    assert solve.enabled and not save.enabled
+    click_async(solve)
+    assert calls[-1] == {1, 3}
+    click(save)
+    assert saver.call_count == 2
+    assert saver.call_args.args[1]['b'][4] == saver.call_args.args[1]['b'][12] == 4
     assert len(list((tmp_path / 'visual_calibration').glob('*.jsonl'))) == 4
 
 

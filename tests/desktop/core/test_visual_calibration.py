@@ -306,6 +306,28 @@ def test_visual_recording_drops_bad_timing_or_feedback_per_finger():
         capture.observe([_encoder(8, 90, 100.06)], [])
 
 
+def test_new_urdf_requires_explicit_tag_mounts_for_the_selected_fingers(tmp_path):
+    from desktop.core.visual_calibration import load_tag_mounts
+    import json
+
+    path = tmp_path / 'mounts.json'
+    path.write_text('{"base_link": null}', encoding='utf8')
+    with pytest.raises(ValueError, match='base_link'):
+        load_tag_mounts([3], path)
+    palm = dict(xyz_m=[0, 0, 0], rpy_rad=[0, 0, 0])
+    tip = dict(xyz_m=[.01, .02, .03], rpy_rad=[0, 0, .5])
+    path.write_text(json.dumps(dict(base_link=palm, f1_fingertip=tip)), encoding='utf8')
+    mounts = load_tag_mounts([3], path)
+    assert set(mounts) == {'base_link', 'f1_fingertip'}
+    np.testing.assert_allclose(mounts['f1_fingertip'][:3, 3], tip['xyz_m'])
+    with pytest.raises(ValueError, match='thumb_fingertip'):
+        load_tag_mounts([3, 4], path)
+    tip['xyz_m'] = [1, 2, float('nan')]
+    path.write_text(json.dumps(dict(base_link=palm, f1_fingertip=tip)), encoding='utf8')
+    with pytest.raises(ValueError, match='f1_fingertip'):
+        load_tag_mounts([3], path)
+
+
 def test_visual_fit_is_projected_and_improves_independent_end_of_trajectory():
     model = Kinematics(DEFAULT_URDF_PATH)
     mappings = contact.initial_mappings()
@@ -317,8 +339,10 @@ def test_visual_fit_is_projected_and_improves_independent_end_of_trajectory():
     truth[joints[-1], :3] = (.006, -.004, .001)
     truth[joints[0], 3] = .11
     counts = np.random.default_rng(401).uniform(800., 2300., (40, 21))
-    poses = tag_predictions(model, truth, counts, 3)
-    result = solve_visual({3: list(zip(counts[:, joints], poses)), 4: []}, mappings)
+    mounts = {'base_link': np.eye(4), 'f1_fingertip': np.eye(4)}
+    mounts['f1_fingertip'][:3, 3] = [.04, .002, .003]
+    poses = tag_predictions(model, truth, counts, 3, mounts)
+    result = solve_visual({3: list(zip(counts[:, joints], poses)), 4: []}, mappings, mounts=mounts)
     assert result['joints'] == joints
     # The synthetic 7.28 mm translation lies outside the 5 mm ball.
     assert result['k'][joints[0]] / base[joints[0], 5] == pytest.approx(1.2, abs=.015)
