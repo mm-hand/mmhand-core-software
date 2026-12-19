@@ -75,3 +75,22 @@ def test_new_hand_cannot_create_coordinate_file_without_valid_identity(tmp_path)
     with pytest.raises(DeviceStateStoreError):
         store.save(identity={}, valid_motor_mask=1, logical_abs=[0] * 27)
     assert not store.path.exists()
+
+
+def test_configuration_progress_only_counts_online_sessions():
+    from desktop.core.console_snapshot import servo_configuration
+    from desktop.core.data_models import HandModel
+
+    state = HandModel()
+    state.has_servo_online_status = True
+    state.servo_online_bitmap = 0b1111
+    state.servo_online_check[:5] = [1, 0, 2, 4, 1]
+    state.servo_online_generation[0] = 3
+    state.servo_route_bus[0] = 1
+    changes = {0: (1, 3, '21:16->32')}
+    result = servo_configuration(state, True, changes)
+    assert (result['ready'], result['pending'], result['failed']) == (1, 1, 2)
+    assert result['motors']['M00']['changes'] == '21:16->32'
+    state.servo_online_generation[0] += 1
+    assert not servo_configuration(state, True, changes)['motors']['M00']['changes']
+    assert not servo_configuration(state, False, changes)['motors']

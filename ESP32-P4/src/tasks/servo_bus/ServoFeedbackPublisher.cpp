@@ -181,7 +181,7 @@ void publishFeedback(SystemRuntimeContext* sharedData,
         if (driver && driver->isOnline(id)) {
             const ServoFeedbackInternal& feedback =
                 driver->getFeedback(id);
-            // Repeat final failures for hosts that connected after the boot scan.
+            // Repeat final failures for hosts that connected after configuration.
             static uint32_t lastReport[SERVO_TOTAL_NUM] = {};
             if (feedback.recoveryFailed && feedback.onlineCheck == ServoOnlineCheck::ConfigurationFailed &&
                 (!lastReport[ch] || servoData.timestamp - lastReport[ch] >= 5000)) {
@@ -195,7 +195,9 @@ void publishFeedback(SystemRuntimeContext* sharedData,
             telemetryData.onlineCheck.generation[ch] = feedback.onlineSessionGeneration;
             telemetryData.onlineCheck.major[ch] = feedback.firmwareMajor;
             telemetryData.onlineCheck.minor[ch] = feedback.firmwareMinor;
-            telemetryData.onlineCheck.status[ch] = static_cast<uint8_t>(feedback.onlineCheck);
+            const bool retrying = feedback.onlineTransitionPending && !feedback.recoveryFailed;
+            telemetryData.onlineCheck.status[ch] = static_cast<uint8_t>(
+                retrying ? ServoOnlineCheck::Pending : feedback.onlineCheck);
             servoData.servoAngles[ch] =
                 driver->getAbsolutePosition(id);
             servoData.onlineStatus[ch] = 1;

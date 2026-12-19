@@ -835,7 +835,7 @@
       "impact": "Motion is blocked for this motor until its operating settings are verified.",
       "steps": [
         "Check the indicated motor, wiring and register values. Register 33 must be 0 for position control.",
-        "With the hand safely supported, power the motors before restarting P4 to run startup configuration."
+        "Support the hand and disable control. After correcting the fault, power-cycle the affected motor and check Servo Configuration in Diagnostics."
       ]
     },
     "HOST_ABS_REBASE_FAILED": {

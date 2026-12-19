@@ -3,6 +3,7 @@
  * @brief 飞特驱动翻译单元；SDK 实现随本目录 FTServo_Arduino 一起编译。
  */
 #include "FeetechServoDriver.h"
+#include "../../config/ServoDefaultProfile.h"
 
 /* FeetechServoDriver::FeetechServoDriver */
 FeetechServoDriver::FeetechServoDriver()
@@ -51,28 +52,24 @@ void FeetechServoDriver::begin(uint8_t busIndex, int rxPin, int txPin, uint32_t 
 }
 
 namespace {
+using mmhand::config::servo::kDefaultProfile;
+using mmhand::config::servo::ServoSetting;
+
 struct ServoSettings {
     uint8_t reg[87] = {};
+
+    uint16_t get(const ServoSetting& field) const {
+        const auto* p = reg + field.address;
+        return field.size == 2 ? p[0] | (p[1] << 8) : p[0];
+    }
+
+    uint16_t target(const ServoSetting& field) const {
+        return (reg[field.address] & ~field.mask) | field.value;
+    }
 };
-
-constexpr uint8_t settings[] = {8, 9, 10, 11, 12, 18, 19, 33, 35, 36, 84, 85, 86};
-
-ServoSettings desiredSettings(ServoSettings value)
-{
-    value.reg[8] = 1;
-    memset(value.reg + 9, 0, 4);
-    value.reg[18] |= 0x10;
-    value.reg[19] |= 0x20;
-    value.reg[SMS_STS_MODE] = 0;
-    value.reg[35] = 200;
-    value.reg[36] = 95;
-    value.reg[84] = value.reg[85] = 254;
-    value.reg[86] = 0;
-    return value;
-}
 }
 
-bool FeetechServoDriver::checkOnlineConfiguration(uint8_t id, bool startup,
+bool FeetechServoDriver::checkOnlineConfiguration(uint8_t id, bool configure,
                                                    bool (*safe)(void*), void* context)
 {
     if (!_serial || id > MAX_SERVO_ID || !isOnline(id) || isFaulted(id)) return false;
@@ -87,7 +84,7 @@ bool FeetechServoDriver::checkOnlineConfiguration(uint8_t id, bool startup,
     };
     auto verify = [&](uint8_t addr, int actual, int expected) {
         if (actual == expected) return true;
-        error = {addr, int16_t(actual), int16_t(expected)};
+        error = {addr, actual, expected};
         return false;
     };
     uint8_t version[2], model[2];
@@ -97,65 +94,89 @@ bool FeetechServoDriver::checkOnlineConfiguration(uint8_t id, bool startup,
     }
     feedback.firmwareMajor = version[0];
     feedback.firmwareMinor = version[1];
-    if (version[0] < 3 || (version[0] == 3 && version[1] < 10)) {
+    // STS3215 register map in FD 1.9.8.5, with hardware ABS support from 3.10.
+    if (version[0] != 3 || version[1] < 10 || version[1] > 39) {
         feedback.onlineCheck = ServoOnlineCheck::UnsupportedFirmware;
         return false;
     }
     feedback.onlineCheck = ServoOnlineCheck::ConfigurationFailed;
-    // ST3215 on this hand reports model bytes 09 03. Never configure an unknown table.
     if (!read(SMS_STS_MODEL_L, model, 2) ||
         !verify(SMS_STS_MODEL_L, model[0] | (model[1] << 8), 0x0309)) return false;
 
-    ServoSettings current;
-    auto readSettings = [&]() {
-        for (auto block : {8, 19, 33, 34, 40, 55, 84}) {
-            const uint8_t count = block == 8 ? 11 : (block == 34 || block == 84 ? 3 : 1);
-            if (!read(block, current.reg + block, count)) return false;
-        }
-        return true;
+    auto readSettings = [&](ServoSettings& s) {
+        return read(8, s.reg + 8, 23) && read(33, s.reg + 33, 7) &&
+               read(40, s.reg + 40, 2) && read(48, s.reg + 48, 2) &&
+               read(55, s.reg + 55, 1) && read(84, s.reg + 84, 3);
     };
-    if (!readSettings()) return false;
-    const ServoSettings target = desiredSettings(current);
-    const uint8_t oldMode = current.reg[SMS_STS_MODE];
-    const auto allowed = [&]() { return startup && (!safe || safe(context)); };
-    bool dirty = false;
-    for (auto addr : settings) dirty |= current.reg[addr] != target.reg[addr];
-
-    if (startup && (dirty || current.reg[55] != 1 || current.reg[40] != 0)) {
-        if (!allowed()) return false;
-        if (current.reg[40] != 0) setTorqueEnabled(id, false);
-        if (!read(40, current.reg + 40, 1) || !verify(40, current.reg[40], 0)) return false;
-        _torqueDisabled[id] = true;
-        bool complete = true;
-        if (dirty) {
-            if (!allowed()) return false;
-            if (current.reg[55] != 0) _sms.unLockEprom(id);
-            uint8_t lock;
-            complete = read(55, &lock, 1) && verify(55, lock, 0);
-            for (auto addr : settings) {
-                if (!complete || current.reg[addr] == target.reg[addr]) continue;
-                if (!allowed()) { complete = false; break; }
-                if (addr == SMS_STS_MODE) _sms.ServoMode(id);
-                else _sms.writeByte(id, addr, target.reg[addr]);
-                // A lost ACK can follow a successful write. Never repeat it blindly.
-                if (_sms.getState()) { error = {addr, -1, target.reg[addr]}; complete = false; }
-            }
-            delay(kMultiTurnConfigDelayMs);
-        }
-        // Always relock, even after a missing unlock response or a new STOP.
-        _sms.LockEprom(id);
-        delay(kMultiTurnConfigDelayMs);
-        uint8_t lock;
-        if (!read(55, &lock, 1) || !verify(55, lock, 1) || !complete || !readSettings()) return false;
+    ServoSettings before;
+    if (!readSettings(before)) return false;
+    bool dirty = false, eeprom = false;
+    for (const auto& field : kDefaultProfile) {
+        if (before.get(field) == before.target(field)) continue;
+        dirty = true;
+        eeprom |= !field.ram;
     }
-    for (auto addr : settings)
-        if (!verify(addr, current.reg[addr], target.reg[addr])) return false;
-    if (!verify(55, current.reg[55], 1) || !verify(40, current.reg[40], 0)) return false;
+
+    ServoSettings after = before;
+    if (configure && (dirty || before.reg[55] != 1 || before.reg[40] != 0)) {
+        auto allowed = [&]() {
+            if (!safe || safe(context)) return true;
+            feedback.onlineCheck = ServoOnlineCheck::Pending;
+            return false;
+        };
+        if (!allowed()) return false;
+        if (before.reg[40]) setTorqueEnabled(id, false);
+        uint8_t torque, lock;
+        bool complete = read(40, &torque, 1) && verify(40, torque, 0) && allowed();
+        if (complete) _torqueDisabled[id] = true;
+        const bool unlock = complete && eeprom;
+        if (unlock) {
+            if (before.reg[55]) _sms.unLockEprom(id);
+            complete = read(55, &lock, 1) && verify(55, lock, 0);
+        }
+        for (const auto& field : kDefaultProfile) {
+            if (!complete) break;
+            const auto value = before.target(field);
+            if (before.get(field) == value) continue;
+            if (!allowed()) { complete = false; break; }
+            const auto addr = field.address;
+            if (addr == SMS_STS_MODE) _sms.ServoMode(id);
+            else if (field.size == 2) _sms.writeWord(id, addr, value);
+            else _sms.writeByte(id, addr, value);
+            // An ACK can be lost after a successful write. Confirm before continuing.
+            if (_sms.getLastError()) {
+                if (!field.ram) delay(kMultiTurnConfigDelayMs);
+                complete = read(addr, after.reg + addr, field.size) && verify(addr, after.get(field), value);
+            } else if (_sms.getState()) {
+                error = {addr, -1, value};
+                complete = false;
+            }
+        }
+        // Relock even on STOP, a failed write or an ambiguous unlock response.
+        if (unlock || before.reg[55] != 1) {
+            delay(kMultiTurnConfigDelayMs);
+            _sms.LockEprom(id);
+            delay(kMultiTurnConfigDelayMs);
+            if (!read(55, &lock, 1) || !verify(55, lock, 1)) return false;
+        }
+        if (!complete || !allowed() || !readSettings(after)) return false;
+    }
+
+    for (const auto& field : kDefaultProfile)
+        if (!verify(field.address, after.get(field), before.target(field))) return false;
+    if (!verify(55, after.reg[55], 1) || !verify(40, after.reg[40], 0)) return false;
     _torqueDisabled[id] = true;
     feedback.onlineCheck = ServoOnlineCheck::Ready;
     _multiTurnConfigured[id] = true;
-    FW_LOG_INFO_PRINTF("[SERVO CONFIG] bus=%u id=%u mode=%u->0 torque=0 lock=1 readback=PASS READY\r\n",
-                       (unsigned)_busIndex, (unsigned)id, (unsigned)oldMode);
+    const int channel = findMotorChannelByServoId(id);
+    for (const auto& field : kDefaultProfile) {
+        if (before.get(field) == after.get(field)) continue;
+        FW_LOG_INFO_PRINTF("[SERVO CONFIG] M%02d bus=%u gen=%lu reg=%u %u->%u\r\n",
+            channel, (unsigned)_busIndex, (unsigned long)feedback.onlineSessionGeneration,
+            (unsigned)field.address, (unsigned)before.get(field), (unsigned)after.get(field));
+    }
+    FW_LOG_INFO_PRINTF("[SERVO CONFIG] M%02d bus=%u id=%u torque=0 lock=1 readback=PASS READY\r\n",
+                       channel, (unsigned)_busIndex, (unsigned)id);
     return true;
 }
 

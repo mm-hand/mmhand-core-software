@@ -972,6 +972,7 @@ class LowerComputerComm(_SerialSessionBase):
         self._connection_last_rx = 0.0
         self._connection_error = ''
         self.servo_config_errors = {}
+        self.servo_config_changes = {}
         self._firmware_text_buffer = bytearray()
         self._rx_diag_last_print = time.time()
         self._rx_diag_total_packets = 0
@@ -1028,6 +1029,7 @@ class LowerComputerComm(_SerialSessionBase):
             self._firmware_text_buffer = bytearray()
             self._state_reducer.reset()
             self.servo_config_errors.clear()
+            self.servo_config_changes.clear()
             from .id_protocol import MaintenanceChannel
             if hasattr(self, '_maintenance'):
                 self._maintenance.close()
@@ -1283,6 +1285,13 @@ class LowerComputerComm(_SerialSessionBase):
             if match:
                 motor, bus, generation, detail = match.groups()
                 self.servo_config_errors[int(motor)] = (int(bus), int(generation), detail)
+            change = re.search(r'\[SERVO CONFIG\] M(\d{2}) bus=(\d+) gen=(\d+) reg=(\d+) (\d+->\d+)', stripped)
+            if change:
+                motor, bus, generation, reg, values = change.groups()
+                key = int(bus), int(generation)
+                previous = self.servo_config_changes.get(int(motor))
+                prefix = previous[2] + ', ' if previous and previous[:2] == key else ''
+                self.servo_config_changes[int(motor)] = (*key, f'{prefix}{reg}:{values}')
         if not FIRMWARE_LOG_TO_TERMINAL:
             return
         if stripped.startswith(FIRMWARE_LOG_FILTER_PREFIXES):

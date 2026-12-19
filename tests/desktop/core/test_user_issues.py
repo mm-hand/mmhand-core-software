@@ -31,6 +31,16 @@ def test_servo_config_log_is_keyed_by_channel_bus_and_session():
     assert comm.servo_config_errors[17] == (0, 2, "reg=33 actual=1 expected=0 attempts=3/3")
 
 
+def test_verified_servo_changes_are_scoped_to_bus_and_session():
+    from desktop.core.comm_layer import LowerComputerComm
+    comm = LowerComputerComm("")
+    for gen, reg in ((1, 33), (2, 21), (2, 28)):
+        comm._firmware_text_buffer.extend(
+            f"[SERVO CONFIG] M17 bus=0 gen={gen} reg={reg} 16->32".encode())
+        comm._flush_firmware_log_text()
+    assert comm.servo_config_changes[17] == (0, 2, "21:16->32, 28:16->32")
+
+
 def test_live_servo_config_failure_preserves_register_evidence():
     state = HandModel()
     state.has_servo_online_status = True

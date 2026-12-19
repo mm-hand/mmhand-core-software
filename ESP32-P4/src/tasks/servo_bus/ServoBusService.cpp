@@ -421,22 +421,15 @@ static void processServoOnlineTransitions(
         recovery->activeChannel = 0xFF;
         return;
     }
-    auto& discovery = servoDiscoveryManager();
-    if (driver->getFeedback(route.servoId).onlineSessionGeneration != 1)
-        discovery.revokeStartup(channel);
-    const bool startup = discovery.startupEligible(channel);
+    const bool configure = driver->getFeedback(route.servoId).autoConfigure;
     const auto safe = [](void* ctx) {
         return servoCoordinateMaintenanceSafe(static_cast<SystemRuntimeContext*>(ctx));
     };
-    if (!driver->checkOnlineConfiguration(route.servoId, startup, safe, sharedData)) {
-        driver->finishRecoveryAttempt(route.servoId, false, p4::platform::time::monotonicMillis());
-        if (driver->isRecoveryFailed(route.servoId)) discovery.revokeStartup(channel);
-        recovery->activeChannel = 0xFF;
-        return;
-    }
-    // 配置完成仍保持Unknown；标定由上位机平移、加载并显式认账。
-    discovery.revokeStartup(channel);
-    driver->finishRecoveryAttempt(route.servoId, true, nowMs);
+    // A safety interruption defers the same session without spending a retry.
+    const bool ok = driver->checkOnlineConfiguration(route.servoId, configure, safe, sharedData);
+    if (ok || safe(sharedData))
+        driver->finishRecoveryAttempt(route.servoId, ok, p4::platform::time::monotonicMillis());
+    // Configuration never restores ABS trust or starts motion.
     recovery->activeChannel = 0xFF;
 }
 
@@ -564,7 +557,7 @@ bool initServoBusService(SystemRuntimeContext* sharedData, uint32_t nowMs)
 
     g_servoRuntime = ServoRuntimeContext{};
     beginServoBuses();
-    servoDiscoveryManager().begin(true);
+    servoDiscoveryManager().begin();
     publishServoRouteSnapshot(sharedData);
     g_servoRuntime.lastEmergencyStopToken =
         sharedAtomicLoad(&sharedData->servo_emergency_stop_token);

@@ -1869,7 +1869,7 @@ class ApplicationActions(IdResetActions):
                 if not state.servo_online_bitmap & (1 << motor):
                     continue
                 if status == ServoOnlineCheck.UNSUPPORTED_FIRMWARE:
-                    problems.append(f'M{motor:02d}: firmware {state.servo_firmware_major[motor]}.{state.servo_firmware_minor[motor]} is older than 3.10.')
+                    problems.append(f'M{motor:02d}: firmware {state.servo_firmware_major[motor]}.{state.servo_firmware_minor[motor]} is outside the supported STS3215 range (3.10–3.39).')
                 elif status == ServoOnlineCheck.VERSION_READ_FAILED:
                     problems.append(f'M{motor:02d}: motor firmware version read failed.')
                 elif status == ServoOnlineCheck.CONFIGURATION_FAILED:

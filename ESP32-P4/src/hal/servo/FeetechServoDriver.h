@@ -40,7 +40,7 @@ enum class ServoOnlineCheck : uint8_t { Pending, Ready, UnsupportedFirmware, Ver
 /** 单台舵机的驱动内部反馈状态；不得直接暴露为跨任务共享可写数据。 */
 struct ServoConfigError {
     uint8_t address;
-    int16_t actual, expected;
+    int32_t actual, expected;
 };
 
 struct ServoFeedbackInternal {
@@ -60,6 +60,7 @@ struct ServoFeedbackInternal {
     uint32_t onlineSessionGeneration; ///< 每次确认重新上线递增，用于识别跨掉线的未决置数。
     uint8_t missedReadCount; ///< 连续同步读失败计数。
     uint8_t successfulReadCount; ///< 连续同步读成功计数。
+    bool autoConfigure; ///< Only a debounced offline-to-online edge grants writes.
     bool onlineTransitionPending; ///< 上线恢复事务尚未完成。
     // 热插拔恢复失败不会立即丢弃 pending；通信任务按间隔重试，
     // 达到上限后设置 recoveryFailed，等待下一次重新上线再清零。
@@ -162,11 +163,12 @@ public:
     }
 
     /** 每次上线统一核验版本和配置，配置不符才写EEPROM。 */
-    bool checkOnlineConfiguration(uint8_t id, bool startup = false,
+    bool checkOnlineConfiguration(uint8_t id, bool configure = false,
                                   bool (*safe)(void*) = nullptr, void* context = nullptr);
     void recheckConfiguration(uint8_t id) {
         if (id > MAX_SERVO_ID) return;
         auto& fb = _feedback[id];
+        if (fb.onlineTransitionPending) return; // A rescan cannot reset the retry budget.
         _multiTurnConfigured[id] = false;
         fb.onlineCheck = ServoOnlineCheck::Pending;
         fb.onlineTransitionPending = fb.online;
@@ -483,6 +485,7 @@ public:
         }
         ServoFeedbackInternal& fb = _feedback[id];
         if (success) {
+            fb.autoConfigure = false;
             fb.onlineTransitionPending = false;
             fb.recoveryAttemptCount = 0;
             fb.recoveryFailed = false;
@@ -498,6 +501,7 @@ public:
         if (fb.recoveryAttemptCount >= kRecoveryMaxAttempts) {
             fb.recoveryFailed = true;
         }
+        if (fb.recoveryFailed) fb.autoConfigure = false;
     }
 
     bool isMultiTurnConfigured(uint8_t id) const
@@ -644,6 +648,7 @@ private:
         if (!wasOnline && fb.successfulReadCount >= kOnlineConfirmReads) {
             ++fb.onlineSessionGeneration;
             fb.online = true;
+            fb.autoConfigure = true;
             fb.onlineTransitionPending = true;
             fb.recoveryAttemptCount = 0;
             fb.recoveryFailed = false;
@@ -676,6 +681,7 @@ private:
         }
         ServoFeedbackInternal& fb = _feedback[id];
         fb.online = false;
+        fb.autoConfigure = false;
         fb.successfulReadCount = 0;
         fb.missedReadCount = kOfflineInvalidateMisses;
         fb.onlineTransitionPending = false;

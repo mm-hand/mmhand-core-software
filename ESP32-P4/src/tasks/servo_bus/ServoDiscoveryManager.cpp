@@ -27,10 +27,8 @@ ServoDiscoveryManager& servoDiscoveryManager()
     return manager;
 }
 
-void ServoDiscoveryManager::begin(bool startup)
+void ServoDiscoveryManager::begin()
 {
-    startupMask_ = 0;
-    initialScan_ = startup;
     memset(lastKnownBus_, SERVO_ROUTE_BUS_UNKNOWN, sizeof(lastKnownBus_));
     servoRouteTable().begin();
     fullScanPending_ = true;
@@ -44,7 +42,6 @@ void ServoDiscoveryManager::requestMotorScan(uint8_t motorChannel,
         if (lastKnownBus < NUM_BUSES) {
             lastKnownBus_[motorChannel] = lastKnownBus;
         }
-        revokeStartup(motorChannel);
         pendingMotorMask_ |= 1UL << motorChannel;
         hotplugWatchMask_ |= 1UL << motorChannel;
     }
@@ -124,10 +121,6 @@ void ServoDiscoveryManager::finishCurrentScan(uint32_t nowMs)
     const uint8_t completedMotor = targetedMotor_;
     servoRouteTable().finishScan();
     const ServoRouteSnapshot routes = servoRouteTable().snapshot();
-    if (initialScan_) {
-        startupMask_ = routes.controllableMotorMask;
-        initialScan_ = false;
-    }
     for (uint8_t motor = 0; motor < SERVO_TOTAL_NUM; ++motor) {
         if (routes.routes[motor].busIndex < NUM_BUSES &&
             routes.routes[motor].state == ServoRouteState::Online) {

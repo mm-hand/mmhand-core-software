@@ -15,10 +15,11 @@ from .common import label, table, set_rows
 def build(hand, act):
     with ui.row().classes('page-toolbar'):
         headline = label()
+        configuration = label()
     ui.label('Operation History').classes('font-semibold')
     operations = table([(k, k.title()) for k in ('time', 'name', 'scope', 'phase', 'status', 'message')], 'operation_id')
     codes = {}
-    for title in ['Task Runtime', 'Routes', 'Fingerprint', 'Raw Snapshot']:
+    for title in ['Servo Configuration', 'Task Runtime', 'Routes', 'Fingerprint', 'Raw Snapshot']:
         with ui.expansion(title).classes('w-full'):
             if title == 'Task Runtime':
                 ui.switch('Subscribe to task diagnostics', on_change=lambda e: act(lambda: hand.request_task_diagnostics(e.value)))
@@ -26,8 +27,12 @@ def build(hand, act):
     def refresh(snapshot):
         diag = snapshot['diagnostics']
         headline.set_text(f"Motors: {sum(m['online'] is True for m in snapshot['motors'])}/27   Encoders: {sum(j['encoder'] == 'ONLINE' for j in snapshot['joints'])}/21   Owner: {diag['owner']}   Status age: {diag['status_age_ms']}ms")
+        cfg = diag['servo_configuration']
+        configuration.set_text(
+            f"Configured {cfg['ready']}/27   Pending {cfg['pending']}   Failed {cfg['failed']}"
+            if cfg['motors'] else 'Servo configuration unavailable')
         set_rows(operations, [dict(op, message=(op.get('user_issue') or {}).get('title', op.get('message', ''))) for op in snapshot['operations']])
-        for title, value in [('Task Runtime', diag['tasks']), ('Routes', diag['routes']), ('Fingerprint', diag['fingerprint']), ('Raw Snapshot', diag)]:
+        for title, value in [('Servo Configuration', cfg['motors']), ('Task Runtime', diag['tasks']), ('Routes', diag['routes']), ('Fingerprint', diag['fingerprint']), ('Raw Snapshot', diag)]:
             text = json.dumps(value, indent=2, default=str)
             if codes[title].content != text:
                 codes[title].set_content(text)

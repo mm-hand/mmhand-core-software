@@ -378,7 +378,7 @@ def build_page(hand, palm=None, *, view=''):
         if not new:
             return
         displayed_firmware_alerts.update((row['motor'], row['generation']) for row in new)
-        firmware_message.set_text('Firmware 3.10 or newer is required. Affected motors cannot be controlled.\n' +
+        firmware_message.set_text('STS3215 firmware 3.10 through 3.39 is required. Affected motors cannot be controlled.\n' +
             '\n'.join(f"M{row['motor']:02d} / BUS{row['bus']} / ID{row['motor']}: {row['version']}"
                       for row in alerts))
         firmware_dialog.open()

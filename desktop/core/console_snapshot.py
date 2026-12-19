@@ -38,6 +38,23 @@ _SYSTEM_STATE_LABELS = {
 MOTOR_LIMIT_REACH_COUNTS = 30
 
 
+def servo_configuration(state, fresh, changes):
+    motors = {}
+    ready = pending = 0
+    if fresh and state.has_servo_online_status:
+        for m, status in enumerate(state.servo_online_check):
+            if not state.servo_online_bitmap & (1 << m):
+                continue
+            bus = state.servo_route_bus[m]
+            session = bus, state.servo_online_generation[m]
+            change = changes.get(m)
+            ready += status == ServoOnlineCheck.READY
+            pending += status == ServoOnlineCheck.PENDING
+            motors[f'M{m:02d}'] = dict(bus=bus, status=ServoOnlineCheck(status).name,
+                changes=change[2] if change and change[:2] == session else '')
+    return dict(ready=ready, pending=pending, failed=len(motors) - ready - pending, motors=motors)
+
+
 def p4_state_badge(state, hand, fresh=True):
     """P4 状态编号，以及未就绪时的第一个越界关节；解释 Enable 为什么被拒。"""
     if not fresh or not getattr(state, 'has_system_status_data', False):
@@ -340,4 +357,9 @@ def enrich_snapshot(hand, state, snapshot, now, fresh):
     from .user_issues import snapshot_issues
     snapshot['servo_config_errors'] = dict(getattr(hand.comm, 'servo_config_errors', {}))
     snapshot['user_issues'] = snapshot_issues(state, snapshot, fresh=fresh)
+    config = servo_configuration(state, fresh, getattr(hand.comm, 'servo_config_changes', {}))
+    for issue in snapshot['user_issues']:
+        if issue['code'] == 'HOST_SERVO_CONFIG' and issue['scope'] in config['motors']:
+            config['motors'][issue['scope']]['error'] = issue['detail']
+    snapshot['diagnostics']['servo_configuration'] = config
     return snapshot

@@ -1611,7 +1611,14 @@ def test_diagnostics_retains_operation_history_and_hardware_panels(page):
     assert 'Operation History' in label_texts(client) and 'Selected Issue' not in label_texts(client)
     assert sum(isinstance(e, ui.table) for e in client.elements.values()) == 1
     assert [e.text for e in client.elements.values() if isinstance(e, ui.expansion)] == [
-        'Task Runtime', 'Routes', 'Fingerprint', 'Raw Snapshot']
+        'Servo Configuration', 'Task Runtime', 'Routes', 'Fingerprint', 'Raw Snapshot']
+    assert 'Servo configuration unavailable' in label_texts(client)
+    snapshot = hand.application_snapshot()
+    snapshot['diagnostics']['servo_configuration'] = dict(
+        ready=26, pending=0, failed=1, motors={'M17': {'error': 'reg=33 actual=1 expected=0'}})
+    refresh(snapshot)
+    assert any('Configured 26/27' in text and 'Failed 1' in text for text in label_texts(client))
+    assert any('reg=33 actual=1' in e.content for e in client.elements.values() if isinstance(e, ui.code))
 
 
 @pytest.mark.parametrize('interrupted', [False, True])
