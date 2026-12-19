@@ -69,7 +69,13 @@ public:
     bool isOnline(uint8_t) const { return online; }
     bool isFaulted(uint8_t) const { return faulted; }
     bool isRecoveryAttemptDue(uint8_t, uint32_t) const { return pending; }
-    bool checkOnlineConfiguration(uint8_t) { return configured; }
+    bool canWrite=false;
+    bool checkOnlineConfiguration(uint8_t,bool startup=false,bool (*guard)(void*)=nullptr,void* ctx=nullptr) {
+        canWrite=startup && guard && guard(ctx);return configured;
+    }
+    bool isRecoveryFailed(uint8_t) const { return !configured; }
+    struct Feedback {unsigned onlineSessionGeneration=1;} feedback;
+    Feedback getFeedback(uint8_t) const {return feedback;}
     int32_t getAbsolutePosition(uint8_t) const { return native; }
     void finishRecoveryAttempt(uint8_t, bool, uint32_t) { pending=false; }
     bool consumeOfflineTrustedSnapshot(uint8_t, int32_t* absolute) {
@@ -98,6 +104,13 @@ public:
     void cancel() {}
 };
 }
+struct Discovery {
+    bool eligible=false;
+    bool startupEligible(uint8_t) const {return eligible;}
+    void revokeStartup(uint8_t){eligible=false;}
+};
+static Discovery discovery;
+static Discovery& servoDiscoveryManager(){return discovery;}
 /* PRODUCTION_SERVICE */
 static void safetyScenario(const std::string& name) {
     if (name == "checked_conversion") {
@@ -185,8 +198,12 @@ static void recoveryScenario(const std::string& name) {
     FeetechServoDriver driver; routeDriver=&driver;
     ServoOnlineRecoveryContext online{0xFF,0};
     if(name=="unsafe")safe=false;
+    discovery.eligible=name!="late";
+    if(name=="reconnected")driver.feedback.onlineSessionGeneration=2;
     if(name=="failure")driver.configured=false;
     processServoOnlineTransitions(&runtime,&online);
+    require(driver.canWrite==(name=="success"||name=="failure"),"incorrect startup privilege");
+    if(safe)require(!discovery.eligible,"write privilege retained after completion");
     require(driver.writes==0 && driver.native==200 && runtime.multi_turn_unknown_bitmap==3,
             "hotplug wrote motor coordinates or trusted without host reconciliation");
 
@@ -247,7 +264,7 @@ def hotplug_harness(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, dic
 
 SCENARIOS = ("safety_checked_conversion", "safety_identity", "safety_hard_boundary",
     "safety_unknown_before_range", "safety_overflow", "safety_gateway_rejects_duplicate",
-    "safety_stop_after_publish", "safety_route_change_after_publish", "success", "unsafe", "failure")
+    "safety_stop_after_publish", "safety_route_change_after_publish", "success", "unsafe", "failure", "late", "reconnected")
 
 @pytest.mark.parametrize("scenario", SCENARIOS)
 def test_abs_safety_and_hotplug_recovery(

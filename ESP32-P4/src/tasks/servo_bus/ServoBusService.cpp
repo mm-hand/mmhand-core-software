@@ -421,12 +421,21 @@ static void processServoOnlineTransitions(
         recovery->activeChannel = 0xFF;
         return;
     }
-    if (!driver->checkOnlineConfiguration(route.servoId)) {
-        driver->finishRecoveryAttempt(route.servoId, false, nowMs);
+    auto& discovery = servoDiscoveryManager();
+    if (driver->getFeedback(route.servoId).onlineSessionGeneration != 1)
+        discovery.revokeStartup(channel);
+    const bool startup = discovery.startupEligible(channel);
+    const auto safe = [](void* ctx) {
+        return servoCoordinateMaintenanceSafe(static_cast<SystemRuntimeContext*>(ctx));
+    };
+    if (!driver->checkOnlineConfiguration(route.servoId, startup, safe, sharedData)) {
+        driver->finishRecoveryAttempt(route.servoId, false, p4::platform::time::monotonicMillis());
+        if (driver->isRecoveryFailed(route.servoId)) discovery.revokeStartup(channel);
         recovery->activeChannel = 0xFF;
         return;
     }
     // 配置完成仍保持Unknown；标定由上位机平移、加载并显式认账。
+    discovery.revokeStartup(channel);
     driver->finishRecoveryAttempt(route.servoId, true, nowMs);
     recovery->activeChannel = 0xFF;
 }
@@ -555,7 +564,7 @@ bool initServoBusService(SystemRuntimeContext* sharedData, uint32_t nowMs)
 
     g_servoRuntime = ServoRuntimeContext{};
     beginServoBuses();
-    servoDiscoveryManager().begin();
+    servoDiscoveryManager().begin(true);
     publishServoRouteSnapshot(sharedData);
     g_servoRuntime.lastEmergencyStopToken =
         sharedAtomicLoad(&sharedData->servo_emergency_stop_token);

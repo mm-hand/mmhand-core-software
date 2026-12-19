@@ -50,13 +50,48 @@ void FeetechServoDriver::begin(uint8_t busIndex, int rxPin, int txPin, uint32_t 
     _sms.pSerial = _serial;
 }
 
-bool FeetechServoDriver::checkOnlineConfiguration(uint8_t id)
+namespace {
+struct ServoSettings {
+    uint8_t reg[87] = {};
+};
+
+constexpr uint8_t settings[] = {8, 9, 10, 11, 12, 18, 19, 33, 35, 36, 84, 85, 86};
+
+ServoSettings desiredSettings(ServoSettings value)
 {
-    if (!_serial || id > MAX_SERVO_ID) return false;
+    value.reg[8] = 1;
+    memset(value.reg + 9, 0, 4);
+    value.reg[18] |= 0x10;
+    value.reg[19] |= 0x20;
+    value.reg[SMS_STS_MODE] = 0;
+    value.reg[35] = 200;
+    value.reg[36] = 95;
+    value.reg[84] = value.reg[85] = 254;
+    value.reg[86] = 0;
+    return value;
+}
+}
+
+bool FeetechServoDriver::checkOnlineConfiguration(uint8_t id, bool startup,
+                                                   bool (*safe)(void*), void* context)
+{
+    if (!_serial || id > MAX_SERVO_ID || !isOnline(id) || isFaulted(id)) return false;
     if (_multiTurnConfigured[id]) return true;
     auto& feedback = _feedback[id];
-    uint8_t version[2] = {};
-    if (_sms.Read(id, 0, version, sizeof(version)) != sizeof(version) || _sms.getState()) {
+    auto& error = feedback.configError;
+    error = {};
+    auto read = [&](uint8_t addr, uint8_t* bytes, uint8_t count) {
+        if (_sms.Read(id, addr, bytes, count) == count && !_sms.getState()) return true;
+        error = {addr, -1, -1};
+        return false;
+    };
+    auto verify = [&](uint8_t addr, int actual, int expected) {
+        if (actual == expected) return true;
+        error = {addr, int16_t(actual), int16_t(expected)};
+        return false;
+    };
+    uint8_t version[2], model[2];
+    if (!read(0, version, 2)) {
         feedback.onlineCheck = ServoOnlineCheck::VersionReadFailed;
         return false;
     }
@@ -67,67 +102,60 @@ bool FeetechServoDriver::checkOnlineConfiguration(uint8_t id)
         return false;
     }
     feedback.onlineCheck = ServoOnlineCheck::ConfigurationFailed;
-    uint8_t config[11] = {}, profile[3] = {}, overload[3] = {};
-    if (_sms.Read(id, 8, config, sizeof(config)) != sizeof(config) || _sms.getState() ||
-        _sms.Read(id, 84, profile, sizeof(profile)) != sizeof(profile) || _sms.getState() ||
-        _sms.Read(id, 34, overload, sizeof(overload)) != sizeof(overload) || _sms.getState()) return false;
-    const int unloadCondition = _sms.readByte(id, 19);
-    if (unloadCondition < 0 || _sms.getState()) return false;
-    const uint8_t unloadDesired = (uint8_t)((uint8_t)unloadCondition | 0x20);
-    // 负载保护只保留舵机自己：过载扭矩 95%（寄存器36）、保护时间 2 s（寄存器35）。
-    constexpr uint8_t kOverloadTorquePercent = 95;
-    constexpr uint8_t kProtectionTime10ms = 200;
-    const bool overloadDiffer = overload[1] != kProtectionTime10ms ||
-                                overload[2] != kOverloadTorquePercent ||
-                                unloadDesired != (uint8_t)unloadCondition;
-    const uint8_t phase = config[10] | 0x10;
-    const uint8_t desired[3] = {254, 254, 0};
-    const bool limitsDiffer = config[1] || config[2] || config[3] || config[4];
-    const int initialLock = _sms.readByte(id, SMS_STS_LOCK);
-    if (initialLock < 0 || _sms.getState()) return false;
-    const bool different = initialLock != 1 || config[0] != 1 || phase != config[10] || limitsDiffer ||
-        overloadDiffer || memcmp(profile, desired, sizeof(profile));
-    if (different) {
-        if (!setTorqueEnabled(id, false)) {
-            // A reply-level 0 motor may have applied torque-off without ACK.
-            if (_sms.readByte(id, SMS_STS_TORQUE_ENABLE) != 0 || _sms.getState()) return false;
-            _torqueDisabled[id] = true;
+    // ST3215 on this hand reports model bytes 09 03. Never configure an unknown table.
+    if (!read(SMS_STS_MODEL_L, model, 2) ||
+        !verify(SMS_STS_MODEL_L, model[0] | (model[1] << 8), 0x0309)) return false;
+
+    ServoSettings current;
+    auto readSettings = [&]() {
+        for (auto block : {8, 19, 33, 34, 40, 55, 84}) {
+            const uint8_t count = block == 8 ? 11 : (block == 34 || block == 84 ? 3 : 1);
+            if (!read(block, current.reg + block, count)) return false;
         }
-        _sms.unLockEprom(id);
-        if (_sms.readByte(id, SMS_STS_LOCK) != 0 || _sms.getState()) {
-            _sms.LockEprom(id);
-            return false;
+        return true;
+    };
+    if (!readSettings()) return false;
+    const ServoSettings target = desiredSettings(current);
+    const uint8_t oldMode = current.reg[SMS_STS_MODE];
+    const auto allowed = [&]() { return startup && (!safe || safe(context)); };
+    bool dirty = false;
+    for (auto addr : settings) dirty |= current.reg[addr] != target.reg[addr];
+
+    if (startup && (dirty || current.reg[55] != 1 || current.reg[40] != 0)) {
+        if (!allowed()) return false;
+        if (current.reg[40] != 0) setTorqueEnabled(id, false);
+        if (!read(40, current.reg + 40, 1) || !verify(40, current.reg[40], 0)) return false;
+        _torqueDisabled[id] = true;
+        bool complete = true;
+        if (dirty) {
+            if (!allowed()) return false;
+            if (current.reg[55] != 0) _sms.unLockEprom(id);
+            uint8_t lock;
+            complete = read(55, &lock, 1) && verify(55, lock, 0);
+            for (auto addr : settings) {
+                if (!complete || current.reg[addr] == target.reg[addr]) continue;
+                if (!allowed()) { complete = false; break; }
+                if (addr == SMS_STS_MODE) _sms.ServoMode(id);
+                else _sms.writeByte(id, addr, target.reg[addr]);
+                // A lost ACK can follow a successful write. Never repeat it blindly.
+                if (_sms.getState()) { error = {addr, -1, target.reg[addr]}; complete = false; }
+            }
+            delay(kMultiTurnConfigDelayMs);
         }
-        if (config[0] != 1) _sms.writeByte(id, 8, 1);
-        uint8_t limits[4] = {};
-        if (limitsDiffer) _sms.genWrite(id, SMS_STS_MIN_ANGLE_LIMIT_L, limits, sizeof(limits));
-        if (phase != config[10]) _sms.writeByte(id, 18, phase);
-        if (overload[1] != kProtectionTime10ms) _sms.writeByte(id, 35, kProtectionTime10ms);
-        if (overload[2] != kOverloadTorquePercent) _sms.writeByte(id, 36, kOverloadTorquePercent);
-        if (unloadDesired != (uint8_t)unloadCondition) _sms.writeByte(id, 19, unloadDesired);
-        for (uint8_t i = 0; i < 3; ++i) {
-            if (profile[i] != desired[i]) _sms.writeByte(id, 84 + i, desired[i]);
-        }
-        delay(kMultiTurnConfigDelayMs);
+        // Always relock, even after a missing unlock response or a new STOP.
         _sms.LockEprom(id);
         delay(kMultiTurnConfigDelayMs);
-        uint8_t overloadAfter[3] = {};
-        if (_sms.readByte(id, SMS_STS_LOCK) != 1 || _sms.getState() ||
-            _sms.Read(id, 8, config, sizeof(config)) != sizeof(config) || _sms.getState() ||
-            _sms.Read(id, 84, profile, sizeof(profile)) != sizeof(profile) || _sms.getState() ||
-            _sms.Read(id, 34, overloadAfter, sizeof(overloadAfter)) != sizeof(overloadAfter) ||
-            _sms.getState() ||
-            overloadAfter[1] != kProtectionTime10ms ||
-            overloadAfter[2] != kOverloadTorquePercent ||
-            _sms.readByte(id, 19) != (int)unloadDesired || _sms.getState() ||
-            config[0] != 1 || config[10] != phase || config[1] || config[2] || config[3] || config[4] ||
-            memcmp(profile, desired, sizeof(profile))) return false;
+        uint8_t lock;
+        if (!read(55, &lock, 1) || !verify(55, lock, 1) || !complete || !readSettings()) return false;
     }
+    for (auto addr : settings)
+        if (!verify(addr, current.reg[addr], target.reg[addr])) return false;
+    if (!verify(55, current.reg[55], 1) || !verify(40, current.reg[40], 0)) return false;
+    _torqueDisabled[id] = true;
     feedback.onlineCheck = ServoOnlineCheck::Ready;
     _multiTurnConfigured[id] = true;
-    FW_LOG_INFO_PRINTF("[SERVO OVERLOAD CFG] id=%u time10ms=%u torque=%u unload=0x%02X\r\n",
-                       (unsigned)id, (unsigned)kProtectionTime10ms,
-                       (unsigned)kOverloadTorquePercent, (unsigned)unloadDesired);
+    FW_LOG_INFO_PRINTF("[SERVO CONFIG] bus=%u id=%u mode=%u->0 torque=0 lock=1 readback=PASS READY\r\n",
+                       (unsigned)_busIndex, (unsigned)id, (unsigned)oldMode);
     return true;
 }
 

@@ -16,7 +16,9 @@
 class ServoDiscoveryManager {
 public:
     /** 上电后启动一次全量扫描；扫描期间不允许提交运动命令。 */
-    void begin();
+    void begin(bool startup = false);
+    bool startupEligible(uint8_t motor) const { return (startupMask_ & (1UL << motor)) != 0; }
+    void revokeStartup(uint8_t motor) { startupMask_ &= ~(1UL << motor); }
 
     /** 请求重新定位单个 Mxx；用于掉线重连，不扫描无关舵机。 */
     void requestMotorScan(uint8_t motorChannel, uint8_t lastKnownBus);
@@ -45,6 +47,8 @@ private:
     // 路由表在掉线时会清成 UNKNOWN；这里保留掉线前 BUS，供定向重扫优先探测。
     uint8_t lastKnownBus_[SERVO_TOTAL_NUM] = {0};
     bool fullScanPending_ = false;
+    bool initialScan_ = false;
+    uint32_t startupMask_ = 0;
 };
 
 ServoDiscoveryManager& servoDiscoveryManager();

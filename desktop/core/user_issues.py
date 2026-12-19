@@ -13,8 +13,10 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from functools import lru_cache
 import json
+import re
 
 from desktop.paths import CONFIG_DIR
+from .protocol import ServoOnlineCheck
 
 
 @lru_cache(maxsize=1)
@@ -102,6 +104,13 @@ def operation_issue(message, *, scope='System', diagnostic_reason=None, details=
     # Adapt known legacy result phrases only. Unknown results retain a neutral
     # explanation; they never acquire a guessed physical cause or an automatic retry.
     text = str(message).lower()
+    failed = re.search(r'servo abs rebase (?:partly completed; )?failed: (m\d{2}(?:,m\d{2})*)', text)
+    if failed:
+        motors = failed.group(1).upper().replace(',', ', ')
+        summary = f'Failed motors: {motors}.'
+        if 'save unconfirmed' in text:
+            summary += ' Saving new coordinates for the other motors is still unconfirmed.'
+        return host_issue('HOST_ABS_REBASE_FAILED', scope=motors, details=evidence, detail=summary)
     patterns = (
         (('cancelled',), 'HOST_CANCELLED'),
         (('p4 did not acknowledge tactile zeroing',), 'HOST_TACTILE_ZERO_NO_ACK'),
@@ -181,6 +190,17 @@ def snapshot_issues(state, snapshot, *, fresh):
         offline = motor_mask & ~int(state.servo_online_bitmap)
         for motor in range(27):
             bit = 1 << motor
+            if (state.has_servo_online_status and state.servo_online_bitmap & bit
+                    and state.servo_online_check[motor] == ServoOnlineCheck.CONFIGURATION_FAILED):
+                failure = snapshot.get('servo_config_errors', {}).get(motor)
+                detail = ''
+                if failure and failure[:2] == (state.servo_route_bus[motor], state.servo_online_generation[motor]):
+                    detail = failure[2]
+                    if detail.startswith('reg=33 '):
+                        detail = 'Operating mode (0 = position). ' + detail
+                    detail = detail.replace('actual=-1 expected=-1', 'read unavailable')
+                current.append(host_issue('HOST_SERVO_CONFIG', scope=f'M{motor:02d}',
+                    status='Current issue', detail=detail, details={'configuration': detail}).to_dict())
             # 3106（舵机自报故障）排在 1009 之前：在线但不可控时，可断电重试的是故障本身。
             rule = (1008 if offline & bit else 1003 if state.servo_route_conflict_bitmap & motor_mask & bit
                     else 1013 if state.servo_turn_overflow_bitmap & motor_mask & bit
@@ -225,7 +245,7 @@ def snapshot_issues(state, snapshot, *, fresh):
             details=event).to_dict())
     groups = {}
     for issue in current:
-        key = (issue['category'], issue['status'])
+        key = (issue['category'], issue['status'], issue['scope'] if issue['code'] == 'HOST_SERVO_CONFIG' else '')
         if key not in groups:
             groups[key] = {**issue, 'scopes': [], 'count': 0, 'details': {'evidence': []}}
         group = groups[key]

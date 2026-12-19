@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import queue
+import re
 import threading
 import time
 import struct
@@ -970,6 +971,7 @@ class LowerComputerComm(_SerialSessionBase):
         self._connection_rx_packets = 0
         self._connection_last_rx = 0.0
         self._connection_error = ''
+        self.servo_config_errors = {}
         self._firmware_text_buffer = bytearray()
         self._rx_diag_last_print = time.time()
         self._rx_diag_total_packets = 0
@@ -1025,6 +1027,7 @@ class LowerComputerComm(_SerialSessionBase):
             self._frame_decoder.reset()
             self._firmware_text_buffer = bytearray()
             self._state_reducer.reset()
+            self.servo_config_errors.clear()
             from .id_protocol import MaintenanceChannel
             if hasattr(self, '_maintenance'):
                 self._maintenance.close()
@@ -1274,6 +1277,12 @@ class LowerComputerComm(_SerialSessionBase):
         stripped = text.strip()
         if stripped:
             log_session("FW", stripped)
+            match = re.search(
+                r'\[SERVO CONFIG FAILED\] M(\d{2}) bus=(\d+) gen=(\d+) '
+                r'(reg=\d+ actual=-?\d+ expected=-?\d+ attempts=\d+/\d+)', stripped)
+            if match:
+                motor, bus, generation, detail = match.groups()
+                self.servo_config_errors[int(motor)] = (int(bus), int(generation), detail)
         if not FIRMWARE_LOG_TO_TERMINAL:
             return
         if stripped.startswith(FIRMWARE_LOG_FILTER_PREFIXES):

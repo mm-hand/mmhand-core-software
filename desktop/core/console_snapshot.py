@@ -338,5 +338,6 @@ def enrich_snapshot(hand, state, snapshot, now, fresh):
         snapshot['stop_latched'] or snapshot['fault_active']
         or snapshot['p4_state_code'] == 0)
     from .user_issues import snapshot_issues
+    snapshot['servo_config_errors'] = dict(getattr(hand.comm, 'servo_config_errors', {}))
     snapshot['user_issues'] = snapshot_issues(state, snapshot, fresh=fresh)
     return snapshot

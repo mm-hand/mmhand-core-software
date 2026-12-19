@@ -349,7 +349,7 @@ def build_page(hand, palm=None, *, view=''):
 
         for issue in issues:
             if issue['status'] == 'Current issue':
-                add(f"current:{issue['category']}", 'Current issue', issue)
+                add(f"current:{issue['category']}:{issue['scope']}", 'Current issue', issue)
         for op in failed[:30]:
             message = op.get('message', '')
             issue = op.get('user_issue') or operation_issue(message, scope=op.get('scope') or 'System').to_dict()

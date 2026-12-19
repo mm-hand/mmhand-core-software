@@ -829,6 +829,15 @@
         "Save the session log if the problem continues."
       ]
     },
+    "HOST_SERVO_CONFIG": {
+      "title": "Motor configuration check failed",
+      "category": "motor_configuration",
+      "impact": "Motion is blocked for this motor until its operating settings are verified.",
+      "steps": [
+        "Check the indicated motor, wiring and register values. Register 33 must be 0 for position control.",
+        "With the hand safely supported, power the motors before restarting P4 to run startup configuration."
+      ]
+    },
     "HOST_ABS_REBASE_FAILED": {
       "title": "Motor position reset did not complete",
       "category": "position",

@@ -181,6 +181,17 @@ void publishFeedback(SystemRuntimeContext* sharedData,
         if (driver && driver->isOnline(id)) {
             const ServoFeedbackInternal& feedback =
                 driver->getFeedback(id);
+            // Repeat final failures for hosts that connected after the boot scan.
+            static uint32_t lastReport[SERVO_TOTAL_NUM] = {};
+            if (feedback.recoveryFailed && feedback.onlineCheck == ServoOnlineCheck::ConfigurationFailed &&
+                (!lastReport[ch] || servoData.timestamp - lastReport[ch] >= 5000)) {
+                const auto& fault = feedback.configError;
+                FW_LOG_WARN_PRINTF("[SERVO CONFIG FAILED] M%02u bus=%u gen=%lu reg=%u actual=%d expected=%d attempts=%u/%u\r\n",
+                    (unsigned)ch, (unsigned)busIndex, (unsigned long)feedback.onlineSessionGeneration,
+                    (unsigned)fault.address, (int)fault.actual, (int)fault.expected,
+                    (unsigned)feedback.recoveryAttemptCount, (unsigned)mmhand::config::servo::kRecoveryMaxAttempts);
+                lastReport[ch] = servoData.timestamp;
+            }
             telemetryData.onlineCheck.generation[ch] = feedback.onlineSessionGeneration;
             telemetryData.onlineCheck.major[ch] = feedback.firmwareMajor;
             telemetryData.onlineCheck.minor[ch] = feedback.firmwareMinor;

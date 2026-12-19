@@ -38,7 +38,13 @@ inline int16_t normalizeServoRawSingleTurn(int32_t value)
 enum class ServoOnlineCheck : uint8_t { Pending, Ready, UnsupportedFirmware, VersionReadFailed, ConfigurationFailed };
 
 /** 单台舵机的驱动内部反馈状态；不得直接暴露为跨任务共享可写数据。 */
+struct ServoConfigError {
+    uint8_t address;
+    int16_t actual, expected;
+};
+
 struct ServoFeedbackInternal {
+    ServoConfigError configError;
     uint8_t firmwareMajor, firmwareMinor;
     ServoOnlineCheck onlineCheck;
     int16_t speed;       ///< ST3215 Present Speed 原始值。
@@ -156,7 +162,18 @@ public:
     }
 
     /** 每次上线统一核验版本和配置，配置不符才写EEPROM。 */
-    bool checkOnlineConfiguration(uint8_t id);
+    bool checkOnlineConfiguration(uint8_t id, bool startup = false,
+                                  bool (*safe)(void*) = nullptr, void* context = nullptr);
+    void recheckConfiguration(uint8_t id) {
+        if (id > MAX_SERVO_ID) return;
+        auto& fb = _feedback[id];
+        _multiTurnConfigured[id] = false;
+        fb.onlineCheck = ServoOnlineCheck::Pending;
+        fb.onlineTransitionPending = fb.online;
+        fb.recoveryFailed = false;
+        fb.recoveryAttemptCount = 0;
+        fb.nextRecoveryAttemptMs = 0;
+    }
 
     /**
      * 维护振动：让一台舵机往松绳方向走 counts 个原生 counts 再回原位。
@@ -170,7 +187,7 @@ public:
     /** 追加一台舵机到本总线同步写缓存；必要时自动重新使能力矩。 */
     bool queueTarget(uint8_t id, int16_t position, uint16_t speed, uint8_t acc)
     {
-        if (id > MAX_SERVO_ID || _writeCount >= MAX_SERVOS_PER_BUS) {
+        if (!isMultiTurnConfigured(id) || _writeCount >= MAX_SERVOS_PER_BUS) {
             return false;
         }
         if (_torqueDisabled[id]) {

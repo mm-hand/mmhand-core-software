@@ -11,6 +11,42 @@ from desktop.core.user_issues import (
 )
 
 
+@pytest.mark.parametrize("message", [
+    "servo ABS rebase partly completed; failed: M14,M17; new trusted feedback/JSON save unconfirmed",
+    "servo ABS rebase failed: M14,M17",
+])
+def test_zero_failure_identifies_motors_even_when_save_is_pending(message):
+    issue = operation_issue(message)
+    assert issue.code == "HOST_ABS_REBASE_FAILED"
+    assert "M14" in issue.text() and "M17" in issue.text()
+    assert issue.details["original_message"] == message
+
+
+def test_servo_config_log_is_keyed_by_channel_bus_and_session():
+    from desktop.core.comm_layer import LowerComputerComm
+    comm = LowerComputerComm("")
+    comm._firmware_text_buffer.extend(
+        b"[SERVO CONFIG FAILED] M17 bus=0 gen=2 reg=33 actual=1 expected=0 attempts=3/3")
+    comm._flush_firmware_log_text()
+    assert comm.servo_config_errors[17] == (0, 2, "reg=33 actual=1 expected=0 attempts=3/3")
+
+
+def test_live_servo_config_failure_preserves_register_evidence():
+    state = HandModel()
+    state.has_servo_online_status = True
+    state.servo_online_bitmap = 1 << 17
+    state.servo_online_check[17] = 4
+    state.servo_online_generation[17] = 2
+    state.servo_route_bus[17] = 0
+    snapshot = {'servo_config_errors': {17: (0, 2, 'reg=33 actual=1 expected=0 attempts=3/3')}}
+    issue = snapshot_issues(state, snapshot, fresh=True)[0]
+    assert issue['scope'] == 'M17' and 'reg=33' in issue['detail']
+    state.servo_online_generation[17] = 3
+    assert 'reg=33' not in snapshot_issues(state, snapshot, fresh=True)[0]['detail']
+    state.servo_online_check[17] = 1
+    assert not snapshot_issues(state, snapshot, fresh=True)
+
+
 def test_every_active_rule_has_plain_english_actionable_guidance():
     table = safety_rule_table()
     assert len(table) == 73

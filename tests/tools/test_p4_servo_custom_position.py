@@ -179,6 +179,9 @@ enum class Fault {
 struct Device {
     Bytes config = {1,0,0,0,0,0,0,0,0,0,0x95};
     Bytes version = {3,10};
+    int mode = 0;
+    Bytes model = {9,3};
+    bool ignoreMode=false, ignoreTorque=false, ignoreUnlock=false;
     Bytes profile = {254,254,0};
     // Registers 34..36 hold the servo's own overload protection: protection
     // time ×10 ms, torque percent, and the load unload condition. The driver
@@ -194,7 +197,7 @@ struct Device {
     int resetReadbackPosition = INT_MIN;
     Fault fault = Fault::None;
     bool corrected = false;
-    bool torqueOff = false;
+    bool torqueOff = true;
     bool requireTorqueOff = false;
     unsigned corrections = 0;
     unsigned resets = 0;
@@ -285,7 +288,12 @@ struct Device {
                 (limitsRead && fault == Fault::LimitsMissing)) return;
             Bytes payload(size, 0);
             if (address == 0) { if (versionMissing) return; payload = version; }
+            if (address == 3) payload = model;
             if (address == 8) payload = config;
+            if (address == SMS_STS_MODE) {
+                if (mode < 0) return;
+                payload[0] = mode;
+            }
             if (address == 84) payload = profile;
             if (address == 34) payload = overload;
             if (address == 19) payload[0] = unloadCondition;
@@ -324,7 +332,11 @@ struct Device {
                 config[frame[5] + n - 6 - 8] = frame[n];
         }
         if (instruction == 0x03 && frame.size() >= 8) {
-            if (frame[5] == SMS_STS_LOCK) locked = frame[6] && !lockFails;
+            if (frame[5] == SMS_STS_LOCK) locked = frame[6] ? !lockFails : ignoreUnlock;
+            if (frame[5] == SMS_STS_MODE && !ignoreMode) {
+                require(!locked && torqueOff, "unsafe mode change");
+                mode = frame[6];
+            }
             if (frame[5] >= 84 && frame[5] <= 86 && !ignoreProfileWrites) profile[frame[5]-84] = frame[6];
             // The driver writes the overload registers while configuring.
             if (frame[5] >= 34 && frame[5] <= 36) overload[frame[5]-34] = frame[6];
@@ -332,7 +344,7 @@ struct Device {
         }
         const bool torque = instruction == 0x03 && frame.size() >= 8 &&
             frame[5] == SMS_STS_TORQUE_ENABLE;
-        if (torque) torqueOff = frame[6] == 0;
+        if (torque && !ignoreTorque) torqueOff = frame[6] == 0;
         ack(serial, id, false, torque);
     }
 };
@@ -419,6 +431,65 @@ static void halScenario(const std::string& name) {
     Serial1.onPacket = [&](const Bytes& frame) { device.receive(Serial1, frame); };
     for (int i=0;i<3;++i) require(driver.probeFeedback(1), "initial feedback missing");
     if (name == "configuration") { device.config[0] = 0; device.config[10] = 0x85; device.config[3] = 0xff; }
+    if (name == "wheel_mode" || name == "mode_missing" || name == "other_mode") {
+        device.mode = name == "wheel_mode" ? 1 : name == "other_mode" ? 3 : -1;
+        require(!driver.checkOnlineConfiguration(1), "unsafe operating mode accepted");
+        require(!driver.isMultiTurnConfigured(1), "invalid mode marked ready");
+        require(!driver.beginAbsoluteRestore(1), "zero allowed in unknown or non-position mode");
+        for (const auto& frame : device.frames)
+            require(frame[4] == 2, "mode check must not alter servo settings or calibrate");
+        return;
+    }
+    if (name.rfind("boot_",0)==0 || name=="late_profile") {
+        device.mode=1;
+        device.torqueOff=false;
+        if(name=="boot_unknown") device.model={0,0};
+        if(name=="boot_unlock") device.ignoreUnlock=true;
+        if(name=="boot_torque") device.ignoreTorque=true;
+        if(name=="boot_retry") {
+            device.ignoreMode=true;
+            for(unsigned attempt=0;attempt<3;attempt++){
+                unsigned now=1000+100*attempt;
+                require(driver.isRecoveryAttemptDue(1,now),"retry not scheduled");
+                require(!driver.checkOnlineConfiguration(1,true) && device.locked,"unverified write or lock");
+                driver.finishRecoveryAttempt(1,false,now);
+                require(!driver.isRecoveryAttemptDue(1,now+99),"early retry");
+            }
+            require(driver.isRecoveryFailed(1) && !driver.isRecoveryAttemptDue(1,5000),"retry budget exceeded");
+            return;
+        }
+        if(name=="boot_stop") {
+            bool safe=true;
+            Serial1.onPacket = [&](const Bytes& frame) {
+                device.receive(Serial1,frame);
+                if(frame[4]==3 && frame[5]==55 && !frame[6]) safe=false;
+            };
+            require(!driver.checkOnlineConfiguration(1,true,[](void* ctx){return *static_cast<bool*>(ctx);},&safe),
+                    "configuration continued after stop");
+            require(device.mode==1 && device.locked,"stop failed to relock");
+            return;
+        }
+        if(name=="boot_ignored") device.ignoreMode=true;
+        if(name=="boot_no_read") device.mode=-1;
+        if(name=="late_profile"){device.mode=0;device.profile={1,2,3};device.torqueOff=true;}
+        if(name=="boot_combined"){device.profile={1,2,3};device.config[10]=0x85;device.config[3]=0xff;}
+        if(name=="boot_locked_only"){device.locked=false;device.mode=0;device.torqueOff=true;}
+        const bool expected=name=="boot_combined"||name=="boot_mode"||name=="boot_locked_only";
+        const bool ok=driver.checkOnlineConfiguration(1,name!="late_profile");
+        require(ok==expected && driver.isMultiTurnConfigured(1)==expected,"configuration policy mismatch");
+        require(device.locked,"EEPROM unlocked");
+        if(ok) require(!device.mode && device.torqueOff && device.profile==Bytes{254,254,0}
+            && device.config[10]==0x95 && !device.config[3],"incomplete setup");
+        for(const auto& f:device.frames) {
+            if(f[4]==2)continue;
+            require(name!="late_profile" && name!="boot_unknown" && name!="boot_no_read","unexpected write");
+            require(f[4]==3 && (f[5]==55||f[5]==40||f[5]==33||f[5]==18||
+                    (f[5]>=9&&f[5]<=12)||(f[5]>=84&&f[5]<=86)), "unexpected register or motion");
+            if(name=="boot_locked_only")require(f[5]==55 && f[6]==1,"lock-only rewrote EEPROM");
+            if(name=="boot_torque")require(f[5]==40,"unsafe write after failed torque-off");
+        }
+        return;
+    }
     if (name == "firmware_old") device.version = {3,9};
     if (name == "firmware_new") device.version = {4,0};
     if (name == "firmware_minor") device.version = {3,11};
@@ -428,7 +499,7 @@ static void halScenario(const std::string& name) {
     if (name == "config_ack_missing") device.configAckMissing = true;
     if (name == "lock_failure") { device.profile = {1,2,3}; device.lockFails = true; }
     if (name == "firmware_old" || name == "version_missing" || name == "lock_failure" || name == "profile_ignored") {
-        require(!driver.checkOnlineConfiguration(1), "invalid motor passed online check");
+        require(!driver.checkOnlineConfiguration(1,true), "invalid motor passed online check");
         const auto expected = name == "firmware_old" ? ServoOnlineCheck::UnsupportedFirmware :
             name == "version_missing" ? ServoOnlineCheck::VersionReadFailed : ServoOnlineCheck::ConfigurationFailed;
         require(driver.getFeedback(1).onlineCheck == expected, "online failure classified incorrectly");
@@ -438,7 +509,7 @@ static void halScenario(const std::string& name) {
         return;
     }
     const auto before = device.frames.size();
-    require(driver.checkOnlineConfiguration(1), "hardware configuration failed");
+    require(driver.checkOnlineConfiguration(1,true), "hardware configuration failed");
     require(device.config[0] == 1 && device.config[10] == 0x95 && device.config[3] == 0,
             "configuration lost direction bits or did not enable full-angle feedback");
     require(device.profile == Bytes({254,254,0}), "speed/acceleration profile differs");
@@ -487,6 +558,16 @@ static void halScenario(const std::string& name) {
     require(driver.zeroCommandDiagnostic().correctionAck == (name=="ack_missing" ? 0 : 1), "correction ACK evidence lost");
     require(device.corrections==1 && device.resets==0,"wrong command order");
     require(device.hardwarePosition==2048, "incorrect calibration target");
+    if(name=="transient_midpoint") {
+        require(driver.probeFeedback(1), "first feedback missing");
+        require(writer.step(&driver,1,1010)==Result::Pending, "early midpoint trusted");
+        device.hardwarePosition=2744;
+        require(driver.probeFeedback(1), "reverted feedback missing");
+        require(writer.step(&driver,1,1750)==Result::Failed && !driver.isAbsoluteReliable(1),
+                "transient midpoint trusted");
+        require(device.corrections==1, "unexpected retry");
+        return;
+    }
     if(name=="cancel") {writer.cancel(); require(!writer.active(),"cancel failed");return;}
     if(name=="disconnect_pending") {
         driver.invalidateIfFeedbackStale(1,driver.getFeedback(1).lastUpdate+100,80);
@@ -698,7 +779,8 @@ SCENARIOS = (
     "sdk_level_zero_missing", "sdk_short_tx", "sdk_legacy_recal", "sdk_ack_missing",
     "sdk_ack_wrong_id", "sdk_ack_wrong_length", "sdk_ack_checksum", "sdk_ack_status", "sdk_ack_truncated",
     "firmware_old", "firmware_new", "firmware_minor", "session_recheck", "torque_enable_missing", "version_missing", "profile", "profile_ignored", "config_ack_missing", "lock_failure",
-    "configuration", "native", "zero", "ack_missing", "ack_status",
+    "boot_retry", "boot_stop", "boot_mode", "boot_combined", "boot_unknown", "boot_no_read", "boot_ignored", "boot_torque", "boot_unlock", "boot_locked_only", "late_profile",
+    "wheel_mode", "mode_missing", "other_mode", "transient_midpoint", "configuration", "native", "zero", "ack_missing", "ack_status",
     "torque_missing", "read_missing", "read_mismatch", "read_status", "stale", "cancel", "disconnect",
 )
 

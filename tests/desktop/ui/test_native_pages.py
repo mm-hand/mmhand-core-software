@@ -1503,6 +1503,30 @@ def test_contact_page_builds_gray_and_blue_models(page):
     assert models[0].visible_ and not models[1].visible_
 
 
+def test_motor_configuration_errors_have_distinct_details(page, monkeypatch):
+    from desktop.core.user_issues import snapshot_issues
+    hand, client = page
+    state = hand._controller.current_state
+    state.has_servo_online_status = True
+    state.servo_online_bitmap = (1 << 14) | (1 << 17)
+    for motor in (14, 17):
+        state.servo_online_check[motor] = 4
+    original = hand.application_snapshot
+
+    def snapshot(**kwargs):
+        current = original(**kwargs)
+        current['user_issues'] = snapshot_issues(state, {}, fresh=True)
+        return current
+
+    monkeypatch.setattr(hand, 'application_snapshot', snapshot)
+    build_page(hand)
+    click(button(client, 'Errors (2)'))
+    table = next(e for e in client.elements.values() if isinstance(e, ui.table)
+                 and 'body-cell-detail' in e.slots)
+    assert {row['scope'] for row in table.rows} == {'M14', 'M17'}
+    assert len({row['id'] for row in table.rows}) == 2
+
+
 def test_errors_detail_keeps_each_failure_and_device_evidence(page, monkeypatch):
     import json
     from desktop.core.user_issues import operation_issue, snapshot_issues
