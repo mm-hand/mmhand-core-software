@@ -9,6 +9,7 @@
 """
 import time
 import json
+from pathlib import Path
 from fastapi.responses import Response
 from nicegui import app, core, run, ui
 from desktop.core.palm_camera import PalmCamera, camera_devices
@@ -289,7 +290,6 @@ def build_page(hand, palm=None, *, view=''):
         ui.run_javascript(self_heal_script())
     # The heartbeat should not depend on a successful status/preview refresh.
     heartbeat = ui.label('0').classes(policy.HEARTBEAT_LABEL_CLASS)
-    preview_token, inspect_operation = [None], [None]
     displayed_calibration_alerts = set()
     pending_calibration_alerts = []
     with ui.dialog().props('persistent') as calibration_dialog, ui.card().classes('w-[600px] max-w-full'):
@@ -416,7 +416,8 @@ def build_page(hand, palm=None, *, view=''):
             if operation_id in displayed_failed_operations:
                 continue
             displayed_failed_operations.add(operation_id)
-            if operation.get('calibration_alert') or operation.get('notification_shown'):
+            if (operation.get('calibration_alert') or operation.get('notification_shown')
+                    or (importer.value and operation_id == import_id)):
                 continue
             ui.notify(issue_text(operation.get('user_issue') or operation_issue(
                 operation.get('message') or 'Operation failed', scope=operation.get('scope', 'System')).to_dict()),
@@ -437,38 +438,117 @@ def build_page(hand, palm=None, *, view=''):
                 ui.button('Cancel', on_click=dialog.close).props('flat')
                 ui.button('Continue', on_click=lambda: (dialog.close(), act(action)))
         dialog.open()
-    with ui.dialog() as importer, ui.card().classes('w-[600px] max-w-full'):
-        ui.label('Load Joint & Motor Calibration').classes('font-semibold')
-        storage = ui.label().classes('text-sm whitespace-pre-wrap break-all')
-        ui.label('Joint calibration endpoints are saved automatically after verification. Motor calibration results and multi-turn anchors are saved after each successful joint. Failed joints do not replace successful results.').classes('text-sm')
-        async def upload(event):
-            preview_token[0] = None
-            inspect_operation[0] = None
-            import_info.set_text('Validating…'); load.set_enabled(False)
+    import_id = upload_ticket = None
+    saving = False
+
+    def reset_import(message=''):
+        nonlocal import_id, upload_ticket, saving
+        import_id = upload_ticket = None
+        saving = False
+        load.disable()
+        choose.enable()
+        cancel.enable()
+        importer.props(remove='persistent')
+        filename.set_text('')
+        import_info.set_text(message)
+        import_info.set_visibility(bool(message))
+
+    def begin_upload():
+        nonlocal upload_ticket
+        reset_import('Validating…')
+        upload_ticket = object()
+        choose.disable()
+
+    def submit_import(request, *, save=False):
+        nonlocal import_id, saving
+        try:
+            result = request()
+            if result.accepted:
+                import_id, saving = result.operation_id, save
+                if save:
+                    load.disable()
+                    choose.disable()
+                    cancel.disable()
+                    importer.props('persistent')
+                return
+            error = result.message
+        except Exception as exc:
+            error = str(exc)
+        hand.record_operation_issue(error)
+        reset_import(('Load failed: ' if save else 'Validation failed: ') + error)
+
+    async def upload(event):
+        ticket = upload_ticket
+        if not importer.value or ticket is None:
+            return
+        try:
             content = await event.file.read()
-            def request():
-                result = hand.request_calibration_preview(event.file.name, content)
-                if result.accepted:
-                    inspect_operation[0] = result.operation_id
-                else:
-                    import_info.set_text('Validation failed: ' + result.message)
-                return result
-            act(request)
-        ui.upload(label='Choose .mmcal.json / .json', on_upload=upload, auto_upload=True, max_file_size=10_000_000).props('accept=.json').classes('w-full')
-        import_info = ui.label('Choose a calibration file to validate.').classes('whitespace-pre-wrap text-sm')
-        ui.label('Restore scope comes from this file. Confirm that the mechanism, servo IDs and mapping have not changed.').classes('text-sm')
+        except Exception as exc:
+            if ticket is upload_ticket:
+                reset_import(f'Upload failed: {exc}')
+            return
+        if importer.value and ticket is upload_ticket:
+            choose.enable()
+            filename.set_text(event.file.name)
+            submit_import(lambda: hand.request_calibration_preview(event.file.name, content))
+
+    def confirm_import():
+        if not importer.value or not load.enabled:
+            return
+        preview = hand.application_snapshot(include_curves=False)['import_preview']
+        if not preview or preview['token'] != import_id:
+            reset_import('Preview expired. Choose JSON again.')
+            return
+        submit_import(lambda: hand.request_calibration_import(preview['token']), save=True)
+
+    with ui.dialog() as importer, ui.card().classes('w-[440px] max-w-full text-sm'):
+        ui.label('Load Calibrations').classes('font-semibold text-base')
+        current_file = ui.label().classes('whitespace-pre-wrap break-all')
+        with ui.row().classes('items-center gap-3 w-full flex-nowrap'):
+            picker = ui.upload(auto_upload=True, max_file_size=10_000_000, on_begin_upload=begin_upload,
+                               on_upload=upload, on_rejected=lambda: reset_import('Choose a JSON file up to 10 MB.'))
+            picker.props('accept=.json').classes('hidden')
+            picker.on('failed', lambda: reset_import('Upload failed. Choose JSON again.'), args=[])
+            picker.on('finish', js_handler=f'() => runMethod({picker.id}, "reset", [])')
+            choose = ui.button('Choose JSON').props('outline no-wrap').on(
+                'click', js_handler=f'() => runMethod({picker.id}, "pickFiles", [])')
+            filename = ui.label().classes('break-all')
+        import_info = ui.label().classes('whitespace-pre-wrap break-words')
         with ui.row().classes('w-full justify-end'):
-            ui.button('Cancel', on_click=importer.close).props('flat')
-            load = ui.button('Load to P4', on_click=lambda: (act(lambda: hand.request_calibration_import(preview_token[0])), importer.close()))
-            load.set_enabled(False)
+            cancel = ui.button('Cancel', on_click=importer.close).props('flat')
+            load = ui.button('Load', on_click=confirm_import)
+            load.disable()
+
     def open_import():
         hand.clear_calibration_preview()
-        preview_token[0] = None
-        inspect_operation[0] = None
-        paths = hand.application_snapshot(include_curves=False)['calibration_storage']
-        storage.set_text(f"Default data directory: {paths['data_dir']}")
-        import_info.set_text('Choose a calibration file to validate.'); load.set_enabled(False)
+        reset_import()
+        current = Path(hand.application_snapshot(include_curves=False)['calibration_storage'].get('current') or '')
+        current_file.set_text(f"Current  {current.name if current.is_file() else '—'}")
         importer.open()
+
+    def refresh_import(snapshot):
+        if not importer.value or not import_id:
+            return
+        operation = next((item for item in snapshot['operations'] if item['operation_id'] == import_id), None)
+        if not operation or operation['status'] == 'FAILED':
+            reason = operation['message'] if operation else 'Result unavailable. Choose JSON again.'
+            reset_import(('Load failed: ' if saving else 'Validation failed: ') + reason)
+        elif operation['status'] == 'SUCCESS':
+            if saving:
+                importer.close()
+                return
+            # A preview token identifies its Inspect operation, even for two files with the same name.
+            preview = snapshot['import_preview']
+            if not preview or preview['token'] != import_id:
+                reset_import('Preview expired. Choose JSON again.')
+            elif not load.enabled:
+                filename.set_text(preview['name'])
+                text = f"Replace  {preview['replace']}"
+                if preview['clear']:
+                    text += f"\nClear  {preview['clear']}"
+                import_info.set_text(text)
+                load.enable()
+
     recording = {'enabled': False, 'topics': list(DEFAULT_TOPICS)}
     with ui.dialog() as save_dialog, ui.card().classes('w-[640px] max-w-full'):
         ui.label('Save Data Scope').classes('font-semibold')
@@ -565,7 +645,7 @@ def build_page(hand, palm=None, *, view=''):
                             with ui.tab_panel(name) as panel:
                                 if name in LIVE_CALIBRATION or name == 'Hand': deferred[name] = panel
                                 elif name == 'Joint Calibration': refreshers[name] = joint_calibration.build(hand, act, open_import, confirm)
-                                elif name == 'Motor Calibration': refreshers[name] = motor_calibration.build(hand, act, open_import)
+                                elif name == 'Motor Calibration': refreshers[name] = motor_calibration.build(hand, act, open_import, confirm)
                                 elif name == 'Feedback Control': refreshers[name] = feedback_control.build(hand, act)
                                 elif name == 'Direct Control': refreshers[name] = direct_control.build(hand, act, confirm, leave_direct_control)
                                 elif name == 'Replay': refreshers[name] = replay.build(hand, act)
@@ -706,24 +786,7 @@ def build_page(hand, palm=None, *, view=''):
         recording['topics'] = snapshot['recording'].get('topics', DEFAULT_TOPICS)
         set_text('save', save, 'Stop Recording' if recording['enabled'] else 'Save Data')
         refresh_errors(snapshot)
-        preview = snapshot['import_preview']
-        if preview and importer.value and preview['token'] != preview_token[0]:
-            preview_token[0] = preview['token']
-            import_info.set_text(f"File: {preview['name']}\nSaved at: {preview['saved_at']}   Profile: {preview['profile']}\nManual scope: 0x{preview['manual_joints']:06X}   Auto joint scope: 0x{preview['joints']:06X}\nMotor scope: 0x{preview['motors']:07X}\nValidation: Passed")
-            load.set_enabled(True)
-        elif inspect_operation[0] and preview_token[0] is None and importer.value:
-            # A finished Inspect without a fresh preview must replace the
-            # 'Validating…' placeholder, or the dialog looks stuck forever.
-            operation = next((item for item in snapshot['operations']
-                              if item['operation_id'] == inspect_operation[0]), None)
-            if operation and operation['status'] == 'FAILED':
-                inspect_operation[0] = None
-                import_info.set_text('Validation failed: ' + operation['message'])
-                load.set_enabled(False)
-            elif operation and operation['status'] == 'SUCCESS':
-                inspect_operation[0] = None
-                import_info.set_text('Validation did not produce a preview. Close and reopen this dialog, then retry.')
-                load.set_enabled(False)
+        refresh_import(snapshot)
 
     def pulse():
         heartbeat.set_text(f'{time.time():.3f}')

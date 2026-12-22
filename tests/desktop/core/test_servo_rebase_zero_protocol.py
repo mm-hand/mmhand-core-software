@@ -11,10 +11,10 @@ import desktop.core.core_logic as core_logic
 from desktop.core.comm_layer import LowerComputerComm
 from desktop.core.core_logic import HandController
 from desktop.core.calibration_snapshot import (
-    _empty_v7_snapshot, atomic_write_snapshot, read_snapshot, validate_snapshot,
+    atomic_write_snapshot, auto_mask, empty_snapshot, get_joint, manual_fields, read_snapshot, validate_snapshot,
 )
 from desktop.core.data_models import HandModel
-from _bundle_helpers import SeededBundleStore
+from _bundle_helpers import add_auto
 from desktop.core.protocol import (
     CMD_MOTOR_ABS_ZERO,
     HOST_PROTOCOL_VERSION,
@@ -139,7 +139,8 @@ def _controller(monkeypatch):
     state.servo_rebase_zero_result_token = 7
     state.servo_online_bitmap = 3
     state.has_product_fingerprint = True
-    state.product_fingerprint = {"protocol_version": HOST_PROTOCOL_VERSION, "device_id": "0000123456789ABC"}
+    state.product_fingerprint = {"protocol_version": HOST_PROTOCOL_VERSION, "device_id": "0000123456789ABC",
+                                 "schema_version": 2, "feedback_mapping_version": 3, "hardware_map_crc": 7}
     controller._servo_rebase_zero_device_id = state.product_fingerprint["device_id"]
     monkeypatch.setattr(core_logic, "SERVO_REBASE_ZERO_RESULT_TIMEOUT_S", 0.02)
     return controller
@@ -465,58 +466,55 @@ def test_blocked_rebase_scope_cannot_restore_old_json_anchor(monkeypatch):
     controller.comm.send_command.assert_not_called()
 
 
-def test_reconcile_loads_resealed_shifted_snapshot(tmp_path, monkeypatch):
+def _seed_recovery(controller, **anchors):
+    snapshot = empty_snapshot(controller.calibration_data_identity)
+    snapshot['anchors'] = anchors
+    add_auto(snapshot, 0, M00=[5500, 6000], M01=[5000, 6100])
+    atomic_write_snapshot(controller.calibration_snapshot_path, snapshot)
+
+
+def test_reconcile_loads_resealed_shifted_snapshot(monkeypatch):
     controller = _controller(monkeypatch)
     controller.current_state.multi_turn_unknown_bitmap = 1
-    path = tmp_path / 'snapshot.json'
-    snapshot = _empty_v7_snapshot()
-    snapshot['multiturn_anchor_valid_bitmap'] = '0x1'
-    snapshot['multiturn_anchor_logical_abs'][0] = 4096
-    atomic_write_snapshot(path, snapshot)
-    controller._multiturn_store = MagicMock(path=path)
-    controller._multiturn_recovery_anchors = lambda _state: (
-        1, [4096] + [0] * (MOTOR_COUNT - 1), [0] * MOTOR_COUNT, True,
-    )
-    def load(payload):
-        validate_snapshot(payload)
-        assert payload == read_snapshot(path)
-        return True, 'loaded'
-    controller.load_calibration_snapshot = load
+    _seed_recovery(controller, M00=4096)
+    controller.load_calibration_snapshot = MagicMock(return_value=(True, 'loaded'))
 
     ok, _ = controller.reconcile_multiturn_frame(1)
     assert ok
+    payload = read_snapshot(controller.calibration_snapshot_path)
+    validate_snapshot(payload)
+    assert payload['anchors'] == {'M00': 0}
+    controller.load_calibration_snapshot.assert_called_once_with(payload)
     controller.comm.send_command.assert_called_once_with(('trust_multiturn', 1))
 
 
 @pytest.mark.parametrize('native_abs', [7061, 7300])
-def test_reconcile_shifts_only_unknown_motors_on_turn_zero(tmp_path, monkeypatch, native_abs):
+def test_reconcile_shifts_only_unknown_motors_on_turn_zero(monkeypatch, native_abs):
     controller = _controller(monkeypatch)
     controller.current_state.multi_turn_unknown_bitmap = 3
     controller.current_state.servo_angles[:2] = [200, native_abs]
-    path = tmp_path / 'snapshot.json'
-    snapshot = _empty_v7_snapshot()
-    snapshot['multiturn_anchor_valid_bitmap'] = '0x3'
-    snapshot['multiturn_anchor_logical_abs'][:2] = [5402, 6366]
-    snapshot['motor_abs_limit_valid_bitmap'] = '0x3'
-    snapshot['motor_abs_limit_min'][:2] = [5000, 4099]
-    snapshot['motor_abs_limit_max'][:2] = [8000, 7152]
-    snapshot['joint_calib_results'][0] = {
-        'joint': 0, 'success': True,
-        'tendonLutMotor': [0, 1], 'tendonLutMotorAbs': [[5500, 6000], [5000, 6100]],
-    }
-    atomic_write_snapshot(path, snapshot)
-    controller._multiturn_store = MagicMock(path=path)
-    controller._multiturn_recovery_anchors = lambda _state: (
-        3, read_snapshot(path)['multiturn_anchor_logical_abs'], [0] * MOTOR_COUNT, True,
-    )
+    _seed_recovery(controller, M00=5402, M01=6366)
     controller.load_calibration_snapshot = MagicMock(return_value=(True, 'loaded'))
     assert controller.reconcile_multiturn_frame(3)[0]
-    shifted = read_snapshot(path)
-    assert shifted['multiturn_anchor_logical_abs'][:2] == [1306, 6366]
-    assert shifted['motor_abs_limit_min'][:2] == [904, 4099]
-    assert shifted['motor_abs_limit_max'][:2] == [3904, 7152]
-    assert shifted['joint_calib_results'][0]['tendonLutMotorAbs'] == [[1404, 1904], [5000, 6100]]
+    shifted = read_snapshot(controller.calibration_snapshot_path)
+    assert shifted['anchors'] == {'M00': 1306, 'M01': 6366}
+    assert get_joint(shifted, 0)['auto']['lut'] == {'M00': [1404, 1904], 'M01': [5000, 6100]}
     controller.comm.send_command.assert_called_once_with(('trust_multiturn', 3))
+
+
+def test_reconcile_refuses_unsafe_lut_without_changing_disk_or_trusting_motors(monkeypatch):
+    controller = _controller(monkeypatch)
+    controller.current_state.multi_turn_unknown_bitmap = 1
+    snapshot = empty_snapshot(controller.calibration_data_identity)
+    snapshot['anchors'] = {'M00': 4096}
+    add_auto(snapshot, 0, M00=[-30000, -29900], M01=[5000, 5100])
+    before = atomic_write_snapshot(controller.calibration_snapshot_path, snapshot)
+    controller.load_calibration_snapshot = MagicMock()
+
+    assert not controller.reconcile_multiturn_frame(1)[0]
+    assert read_snapshot(controller.calibration_snapshot_path) == before
+    controller.load_calibration_snapshot.assert_not_called()
+    controller.comm.send_command.assert_not_called()
 
 
 def test_new_anchor_save_failure_keeps_scope_blocked_and_retries(monkeypatch):
@@ -581,66 +579,35 @@ def test_reconnect_preserves_pending_rebase_and_blocks_old_anchor_restore(
     controller.comm.send_command.assert_not_called()
 
 
-def test_rebase_invalidates_only_old_scope_and_captures_runtime_before_new_auto(
-    tmp_path, monkeypatch,
-):
+def test_rebase_invalidates_only_old_scope_and_captures_anchors_before_new_auto():
     controller = HandController()
-    controller._multiturn_store = SeededBundleStore(tmp_path / "runtime.json")
-    identity = {
-        "device_id": "0000123456789ABC",
-        "urdf_repo_path": "model/hand.urdf",
-        "product_fingerprint": {
-            "schema_version": 2,
-            "feedback_mapping_version": 3,
-            "hardware_map_crc": 0x1234,
-        },
+    state = controller.current_state
+    state.has_product_fingerprint = True
+    state.product_fingerprint = {
+        'device_id': '0000123456789ABC', 'protocol_version': HOST_PROTOCOL_VERSION,
+        'schema_version': 2, 'feedback_mapping_version': 3, 'hardware_map_crc': 0x1234,
     }
-    controller._multiturn_identity = lambda _state: identity
+    identity = controller.calibration_data_identity
     other = 1 << 26
-    old_abs = [5000, 6000] + [0] * (MOTOR_COUNT - 3) + [9000]
-    old_raw = [value % 4096 for value in old_abs]
-    controller._multiturn_store_payload = controller._multiturn_store.save(
-        identity=identity, valid_motor_mask=3 | other,
-        logical_abs=old_abs, raw=old_raw, p4_time_ms=99,
-    )
-    snapshot_path = tmp_path / "calibration.mmcal.json"
-    results = [None] * 21
-    results[0] = {"joint": 0, "success": True}
-    results[20] = {"joint": 20, "success": True}
-    manual_min, manual_max = [123] * 21, [456] * 21
-    atomic_write_snapshot(snapshot_path, {
-        "joint_calib_results": results,
-        "motor_abs_limit_min": [100] * MOTOR_COUNT,
-        "motor_abs_limit_max": [1000] * MOTOR_COUNT,
-        "motor_abs_limit_valid_bitmap": hex(3 | other),
-        "manual_reference_min_raw": manual_min,
-        "manual_reference_max_raw": manual_max,
-        "manual_reference_valid_bitmap": "0x001FFFFF",
-        "active_joint_mask": hex(1 | (1 << 20)),
-        "active_motor_mask": hex(3 | other),
-        "multiturn_anchor_valid_bitmap": hex(3 | other),
-        "multiturn_anchor_logical_abs": old_abs,
-        "multiturn_anchor_raw": old_raw,
-    })
-    monkeypatch.setattr(core_logic, "CALIB_ACTIVE_SNAPSHOT_PATH", snapshot_path)
+    old = empty_snapshot(identity)
+    old['anchors'] = {'M00': 5000, 'M01': 6000, 'M26': 9000}
+    add_auto(old, 0, M00=[5000, 5100], M01=[6000, 5900])
+    add_auto(old, 20, M25=[8000, 8100], M26=[9000, 8900])
+    atomic_write_snapshot(controller.calibration_snapshot_path, old)
+    assert controller._multiturn_recovery_anchors(state)[0] == 3 | other
     controller._block_multiturn_anchor_capture(3)
     controller._invalidate_servo_rebase_zero_anchors(3)
     runtime = controller._multiturn_store.load(identity=identity)
-    snapshot = read_snapshot(snapshot_path)
+    snapshot = read_snapshot(controller.calibration_snapshot_path)
     assert int(runtime["valid_motor_mask"], 0) == other
-    assert snapshot["manual_reference_min_raw"] == manual_min
-    assert snapshot["manual_reference_max_raw"] == manual_max
-    assert snapshot["joint_calib_results"][0] is None
-    assert snapshot["joint_calib_results"][20]["success"]
-    assert int(snapshot["motor_abs_limit_valid_bitmap"], 0) == other
-    assert int(snapshot["multiturn_anchor_valid_bitmap"], 0) == other
+    assert manual_fields(snapshot) == manual_fields(old)
+    assert auto_mask(snapshot) == 1 << 20
+    assert get_joint(snapshot, 20) == get_joint(old, 20)
+    assert snapshot['anchors'] == {'M26': 9000}
 
-    state = controller.current_state
     state.has_servo_angle_data = True
     state.servo_online_bitmap = 3
     state.servo_angles[:2] = [2047, 2048]
-    state.has_product_fingerprint = True
-    state.product_fingerprint = {"protocol_version": HOST_PROTOCOL_VERSION, "device_id": identity["device_id"]}
     controller._servo_rebase_zero_device_id = identity["device_id"]
     state.servo_feedback_p4_time_ms = 101
     state.p4_time_ms = 101
@@ -653,8 +620,10 @@ def test_rebase_invalidates_only_old_scope_and_captures_runtime_before_new_auto(
     assert runtime["logical_abs"][:2] == [2047, 2048]
     assert runtime["raw"][:2] == [2047, 2048]
     assert runtime["logical_abs"][26] == 9000
-    # 新 Auto 尚未生成，不提前把运行原点写成有效 Auto/LUT 快照。
-    assert int(read_snapshot(snapshot_path)["multiturn_anchor_valid_bitmap"], 0) == other
+    # 新坐标可以独立落盘，但不能复活旧 Auto/LUT。
+    captured = read_snapshot(controller.calibration_snapshot_path)
+    assert captured['anchors'] == {'M00': 2047, 'M01': 2048, 'M26': 9000}
+    assert captured['fingers'] == snapshot['fingers']
     assert controller._multiturn_anchor_capture_pending_mask == 0
     stale = HandModel()
     stale.copy_state_from(state)
@@ -666,21 +635,16 @@ def test_rebase_invalidates_only_old_scope_and_captures_runtime_before_new_auto(
     assert runtime["raw"][:2] == [2047, 2048]
 
 
-def test_reconcile_retries_load_without_shifting_twice(tmp_path, monkeypatch):
+def test_reconcile_retries_load_without_shifting_twice(monkeypatch):
     controller = _controller(monkeypatch)
     controller.current_state.multi_turn_unknown_bitmap = 1
-    path = tmp_path / 'snapshot.json'
-    snapshot = _empty_v7_snapshot()
-    snapshot['multiturn_anchor_valid_bitmap'] = '0x1'
-    snapshot['multiturn_anchor_logical_abs'][0] = 4096
-    atomic_write_snapshot(path, snapshot)
-    controller._multiturn_store = MagicMock(path=path)
-    controller._multiturn_recovery_anchors = lambda _state: (
-        1, read_snapshot(path)['multiturn_anchor_logical_abs'], [0] * MOTOR_COUNT, True,
-    )
+    _seed_recovery(controller, M00=4096)
     controller.load_calibration_snapshot = MagicMock(side_effect=[(False, 'timeout'), (True, 'loaded')])
     assert not controller.reconcile_multiturn_frame(1)[0]
     controller.comm.send_command.assert_not_called()
+    shifted = read_snapshot(controller.calibration_snapshot_path)
+    assert shifted['anchors'] == {'M00': 0}
     assert controller.reconcile_multiturn_frame(1)[0]
-    assert read_snapshot(path)['multiturn_anchor_logical_abs'][0] == 0
-    assert controller.load_calibration_snapshot.call_count == 2
+    assert read_snapshot(controller.calibration_snapshot_path) == shifted
+    assert controller.load_calibration_snapshot.call_args_list == [call(shifted), call(shifted)]
+    controller.comm.send_command.assert_called_once_with(('trust_multiturn', 1))

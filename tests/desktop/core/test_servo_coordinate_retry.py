@@ -9,10 +9,13 @@ import pytest
 
 from desktop.core import core_logic
 from desktop.core.core_logic import HandController
-from desktop.core.calibration_snapshot import atomic_write_snapshot, read_snapshot
-from _bundle_helpers import SeededBundleStore
+from desktop.core.calibration_snapshot import (
+    atomic_write_snapshot, auto_mask, empty_snapshot, get_joint, invalidate_calibration_snapshot_scope,
+    manual_fields, read_snapshot,
+)
+from _bundle_helpers import add_auto
 from desktop.core.protocol import (
-    CMD_RESET, CMD_MOTOR_ABS_ZERO,
+    CMD_RESET,
     HOST_PROTOCOL_VERSION, PROTO_ACK_STATUS_QUEUED, STATE_SYNC_MULTITURN_STATE,
     SYSTEM_STATE_IDLE,
 )
@@ -25,7 +28,8 @@ def controller(monkeypatch):
     result.comm.send_command.return_value = True
     state = result.current_state
     state.has_product_fingerprint = True
-    state.product_fingerprint = {"device_id": "0000123456789ABC", "protocol_version": HOST_PROTOCOL_VERSION}
+    state.product_fingerprint = {"device_id": "0000123456789ABC", "protocol_version": HOST_PROTOCOL_VERSION,
+                                 "schema_version": 2, "feedback_mapping_version": 3, "hardware_map_crc": 7}
     state.has_system_status_data = state.has_servo_route_status = True
     state.system_state = SYSTEM_STATE_IDLE
     state.system_status_last_rx_ts = time.time()
@@ -36,7 +40,6 @@ def controller(monkeypatch):
     state.has_servo_angle_data = True
     state.servo_feedback_p4_time_ms = 100
     result._invalidate_servo_rebase_zero_anchors = Mock()
-    result._invalidate_multiturn_anchor_mask = Mock()
     result._persist_multiturn_state = Mock(return_value=True)
     monkeypatch.setattr(core_logic, "invalidate_calibration_snapshot_scope", Mock())
     monkeypatch.setattr(core_logic, "SERVO_REBASE_ZERO_RESULT_TIMEOUT_S", 0)
@@ -208,55 +211,24 @@ def test_unrelated_final_result_does_not_complete_or_allow_retry(controller, bad
     assert controller.comm.send_command.call_args_list.count(call(("servo_rebase_zero", 3))) == 1
 
 
-
-
-
-
-
-
-
-
-
-
 @pytest.mark.parametrize("command_name", ["servo_rebase_zero", "motor_abs_zero"])
 @pytest.mark.parametrize("ending", ["stop", "caller_cancel", "timeout"])
-def test_unknown_or_cancelled_write_invalidates_runtime_and_device_auto_backup(
+def test_unknown_or_cancelled_write_invalidates_only_active_motor_and_its_auto(
     controller, monkeypatch, tmp_path, command_name, ending,
 ):
-    device_id = controller.current_state.product_fingerprint["device_id"]
-    device_dir = tmp_path / device_id / "model"
-    runtime = SeededBundleStore(device_dir / "multiturn_runtime.json")
-    identity = {"device_id": device_id, "urdf_repo_path": "models/hand.urdf",
-                "product_fingerprint": {"schema_version": 2}}
-    controller._multiturn_store = runtime
-    controller._multiturn_identity = lambda _state: identity
-    controller._multiturn_store_payload = runtime.save(
-        identity=identity, valid_motor_mask=7, logical_abs=[9000] * 27,
-        raw=[808] * 27, p4_time_ms=100,
-    )
-    snapshot_name = core_logic.CALIB_ACTIVE_SNAPSHOT_PATH.name
-    snapshot_path = device_dir / snapshot_name
-    foreign_snapshot = tmp_path / "0000FEDCBA987654" / "model" / snapshot_name
-    snapshot = {"multiturn_anchor_valid_bitmap": "0x00000007", "multiturn_anchor_logical_abs": [9000] * 27,
-                "multiturn_anchor_raw": [808] * 27, "active_motor_mask": "0x00000007",
-                "active_joint_mask": "0x00000003", "motor_abs_limit_valid_bitmap": "0x00000007",
-                "motor_abs_limit_min": [0] * 27, "motor_abs_limit_max": [20000] * 27,
-                "device_id": device_id, "urdf_repo_path": identity["urdf_repo_path"],
-                "joint_calib_results": [{"joint": 0, "success": True},
-                                        {"joint": 1, "success": True}] + [None] * 19,
-                "manual_reference_min_raw": [123] * 21,
-                "manual_reference_max_raw": [456] * 21,
-                "manual_reference_valid_bitmap": "0x001FFFFF"}
-    atomic_write_snapshot(snapshot_path, snapshot)
-    atomic_write_snapshot(foreign_snapshot, snapshot)
-    # 全局旧路径和当前设备路径不同，不能错误失效全局文件或另一设备。
-    legacy_path = tmp_path / "legacy" / snapshot_name
-    atomic_write_snapshot(legacy_path, snapshot)
-    monkeypatch.setattr(core_logic, "CALIB_ACTIVE_SNAPSHOT_PATH", legacy_path)
-    from desktop.core.calibration_snapshot import invalidate_calibration_snapshot_scope
+    identity = controller.calibration_data_identity
+    snapshot = empty_snapshot(identity)
+    snapshot['anchors'] = {'M00': 9000, 'M01': 8000, 'M02': 7000}
+    add_auto(snapshot, 0, M00=[9000, 9100], M01=[8000, 7900])
+    add_auto(snapshot, 1, M02=[7000, 7100])
+    atomic_write_snapshot(controller.calibration_snapshot_path, snapshot)
+    assert controller._multiturn_recovery_anchors(controller.current_state)[0] == 7
+
+    foreign = tmp_path / 'other' / controller.calibration_snapshot_path.name
+    other = dict(snapshot, identity=dict(snapshot['identity'], device_id='0000FEDCBA987654'))
+    atomic_write_snapshot(foreign, other)
+    original = foreign.read_bytes()
     monkeypatch.setattr(core_logic, "invalidate_calibration_snapshot_scope", invalidate_calibration_snapshot_scope)
-    controller._invalidate_multiturn_anchor_mask = (
-        HandController._invalidate_multiturn_anchor_mask.__get__(controller))
     controller._invalidate_servo_rebase_zero_anchors = (
         HandController._invalidate_servo_rebase_zero_anchors.__get__(controller))
     cancelled = [False]
@@ -275,10 +247,13 @@ def test_unknown_or_cancelled_write_invalidates_runtime_and_device_auto_backup(
         assert not controller.zero_direct_motor_abs(1, cancelled=cancel_check).ok
     else:
         assert not controller.rebase_servo_abs_zero(1, cancelled=cancel_check).ok
-    assert int(runtime.load(identity=identity)["valid_motor_mask"], 0) == 6
-    assert int(read_snapshot(snapshot_path)["multiturn_anchor_valid_bitmap"], 0) == 7
-    assert int(read_snapshot(foreign_snapshot)["multiturn_anchor_valid_bitmap"], 0) == 7
-    assert int(read_snapshot(legacy_path)["multiturn_anchor_valid_bitmap"], 0) == 6
+    assert controller._multiturn_recovery_anchors(controller.current_state)[0] == 6
+    after = read_snapshot(controller.calibration_snapshot_path)
+    assert after['anchors'] == {'M01': 8000, 'M02': 7000}
+    assert auto_mask(after) == 1 << 1
+    assert get_joint(after, 1) == get_joint(snapshot, 1)
+    assert manual_fields(after) == manual_fields(snapshot)
+    assert foreign.read_bytes() == original
     assert controller.comm.send_command.call_args_list.count(call((command_name, 1))) == 1
 
 
@@ -302,7 +277,6 @@ def test_fresh_rejection_and_stop_preserve_unaccepted_anchor_and_prevent_retry(c
     assert controller._multiturn_anchor_capture_blocked_mask == 2
     assert controller._multiturn_anchor_capture_pending_mask == 1
     controller._invalidate_servo_rebase_zero_anchors.assert_not_called()
-    controller._invalidate_multiturn_anchor_mask.assert_not_called()
     core_logic.invalidate_calibration_snapshot_scope.assert_not_called()
     assert controller.comm.send_command.call_args_list.count(call((command_name, 1))) == 1
 
@@ -320,6 +294,4 @@ def test_changed_device_unknown_write_never_invalidates_new_device_anchors(contr
     else:
         assert not controller.rebase_servo_abs_zero(1).ok
     controller._invalidate_servo_rebase_zero_anchors.assert_not_called()
-    controller._invalidate_multiturn_anchor_mask.assert_not_called()
     core_logic.invalidate_calibration_snapshot_scope.assert_not_called()
-

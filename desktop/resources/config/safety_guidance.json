@@ -1097,7 +1097,7 @@
       "impact": "The active calibration bundle belongs to another P4. The tendon release was blocked before motor zeroing.",
       "steps": [
         "Back up the existing bundle. Do not edit its device ID.",
-        "Open Joint Calibration > Load Joint & Motor Calibration and choose the bundle for the connected P4.",
+        "Open Joint Calibration or Motor Calibration, select Load Calibrations and choose the file for the connected P4.",
         "If you have no matching bundle, close the app, move the old bundle out of the active slot, and recalibrate this P4."
       ]
     },

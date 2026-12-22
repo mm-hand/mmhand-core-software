@@ -16,8 +16,6 @@ ABS_COMMAND_LIMIT = 30715
 # 电机比锚点倒退几十个计数是编码器抖动，不是丢了一整圈；低于这个阈值不参与 //4096。
 TURN_ROUNDING_DEADBAND = 50
 
-_SERVO_ABS_FIELDS = ("startServoAbs", "tightServoAbs", "zeroServoAbs")
-
 
 def turn_offset(anchor: int, current: int, shorten_sign: int) -> int:
     """原生 ABS 在第 0 圈时，按断电后只沿放绳方向移动不足一圈推算。"""
@@ -52,37 +50,11 @@ def shift_snapshot(snapshot: dict, offsets: dict[int, int]) -> dict:
                 f"+/-{ABS_COMMAND_LIMIT}; recalibrate instead")
         return result
 
-    def shift_list(key: str, valid_mask: int) -> None:
-        values = payload.get(key)
-        if not isinstance(values, list) or len(values) != 27:
-            return
-        payload[key] = [
-            shifted(motor, value) if (valid_mask >> motor) & 1 else value
-            for motor, value in enumerate(values)
-        ]
-
-    if isinstance(payload.get("multiturn_anchor_logical_abs"), list):
-        shift_list("multiturn_anchor_logical_abs",
-                   int(str(payload.get("multiturn_anchor_valid_bitmap", 0)), 0))
-    shift_list("motor_abs_limit_min",
-               int(str(payload.get("motor_abs_limit_valid_bitmap", 0)), 0))
-    shift_list("motor_abs_limit_max",
-               int(str(payload.get("motor_abs_limit_valid_bitmap", 0)), 0))
-    for result in payload.get("joint_calib_results") or []:
-        if not isinstance(result, dict):
-            continue
-        motors = result.get("tendonLutMotor") or []
-        # 标量端点属于主电机，双电机LUT的两列分别平移。
-        motor = motors[0] if motors else None
-        if isinstance(motor, int) and 0 <= motor < 27:
-            for field in _SERVO_ABS_FIELDS:
-                if isinstance(result.get(field), int):
-                    result[field] = shifted(motor, result[field])
-        lut = result.get("tendonLutMotorAbs")
-        if isinstance(lut, list):
-            for column, motor in enumerate(motors):
-                if not isinstance(motor, int) or motor >= 27:
-                    continue
-                if column < len(lut) and isinstance(lut[column], list):
-                    lut[column] = [shifted(motor, value) for value in lut[column]]
+    for key, value in payload['anchors'].items():
+        payload['anchors'][key] = shifted(int(key[1:]), value)
+    for finger in payload['fingers'].values():
+        for joint in finger.values():
+            lut = joint.get('auto', {}).get('lut', {})
+            for key, row in lut.items():
+                lut[key] = [shifted(int(key[1:]), value) for value in row]
     return payload

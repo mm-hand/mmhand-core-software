@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from desktop.core.calibration_snapshot import empty_snapshot, get_joint, pack_auto
 from desktop.core.host_calibration.config import (
     default_auto_calibration_params, finger_aa_joint, joint_motors,
     kAaMidpointSpeedCountsPerSec, kAaMidpointToleranceDeg,
@@ -94,7 +95,6 @@ def test_five_finger_midpoint_is_reached_then_held_at_fixed_targets(centered_io,
     held = io.hold_targets_except((aa, joint), joint, 0, default_auto_calibration_params())
     assert {m: held[m] for m in fixed} == fixed
     assert io.controller.current_state.joint_calib_results == before
-    io.snapshot_store.invalidate_scope.assert_not_called()
     io.snapshot_store.merge_calibration.assert_not_called()
 
 
@@ -320,12 +320,10 @@ def test_general_lut_interpolation_preserves_short_last_interval_and_rejects_ext
 
 def _snapshot_with_aa(io, aa):
     state = io.controller.current_state
-    snapshot = {
-        'joint_calib_results': [None] * 21,
-        'active_joint_mask': hex(1 << aa),
-        'motor_abs_limit_valid_bitmap': hex((1 << 27) - 1),
-    }
-    snapshot['joint_calib_results'][aa] = deepcopy(state.joint_calib_results[aa])
+    snapshot = empty_snapshot()
+    result = dict(state.joint_calib_results[aa], autoMinRaw=6384, autoMaxRaw=9384)
+    get_joint(snapshot, aa, create=True).update(
+        manual=dict(min_raw=6000, max_raw=10000), auto=pack_auto(aa, result))
     io.snapshot_store.load.return_value = snapshot
     return snapshot
 
@@ -352,24 +350,25 @@ def test_host_snapshot_aa_result_satisfies_cross_session_dependency(centered_io)
     assert io._finger_aa_plan(0)[0]['manualSpanCounts'] == 4000
 
 
-@pytest.mark.parametrize('fault', ['missing', 'manual_crc', 'manual_span', 'urdf_crc', 'inactive', 'limits'])
+@pytest.mark.parametrize('fault', ['missing', 'manual_crc', 'manual_span', 'urdf_crc', 'device', 'lut'])
 def test_unusable_host_snapshot_requests_aa_recalibration(centered_io, fault):
     io = centered_io
     state = io.controller.current_state
     snapshot = _snapshot_with_aa(io, 0)
-    result = snapshot['joint_calib_results'][0]
+    entry = get_joint(snapshot, 0)
     if fault == 'missing':
-        snapshot['joint_calib_results'][0] = None
+        del entry['auto']
     elif fault == 'manual_crc':
-        result['manualReferenceCrc'] ^= 1
+        entry['auto']['manual_crc'] ^= 1
     elif fault == 'manual_span':
-        result['manualSpanCounts'] = 0
+        entry['manual']['max_raw'] += 1
     elif fault == 'urdf_crc':
-        result['urdfConfigCrc'] ^= 1
-    elif fault == 'inactive':
-        snapshot['active_joint_mask'] = '0x0'
+        snapshot['identity']['urdf_config_crc'] ^= 1
+    elif fault == 'device':
+        state.has_product_fingerprint = True
+        state.product_fingerprint = {'device_id': '0123456789ABCDEF'}
     else:
-        snapshot['motor_abs_limit_valid_bitmap'] = '0x0'
+        del entry['auto']['lut']['M01']
     assert usable_snapshot_aa_result(snapshot, 0, state, io.urdf_config_crc()) is None
     assert missing_aa_joint_mask(1 << 1, snapshot, state, io.urdf_config_crc()) == 1
 

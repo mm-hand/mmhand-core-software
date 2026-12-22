@@ -20,7 +20,7 @@ from typing import Dict, Iterable, Optional, Tuple
 
 from desktop.paths import ROBOT_MODEL_PATH as DEFAULT_ROBOT_MODEL_PATH
 from .robot_model import RobotModelError, mapping as robot_model_mapping
-from .calibration_snapshot import validate_snapshot
+from .calibration_snapshot import auto_mask, read_snapshot, validate_snapshot_for_load
 
 from .protocol import ENCODER_COUNT
 
@@ -228,68 +228,21 @@ def get_spec(joint: int | str) -> JointAngleSpec:
     return JOINT_SPECS[resolve_joint(joint)]
 
 
-def _has_consistent_auto_raw_endpoints(item: dict) -> bool:
-    try:
-        start_oriented = int(item.get("startEncoder", 0)) % 16384
-        tight_oriented = int(item.get("tightEncoder", 0)) % 16384
-        auto_min_raw = int(item.get("autoMinRaw", -1))
-        auto_max_raw = int(item.get("autoMaxRaw", -1))
-    except (TypeError, ValueError):
-        return False
-    if not 0 <= auto_min_raw < 16384 or not 0 <= auto_max_raw < 16384:
-        return False
-    expected_min = start_oriented
-    expected_max = tight_oriented
-    return auto_min_raw == expected_min and auto_max_raw == expected_max
-
-
 def load_calibrated_ranges(
     snapshot_path: Path | str | None = None,
 ) -> Dict[int, tuple[float, float]]:
-    # Device ownership belongs to the backend. Pure mapping has no device identity
-    # and must never infer calibration from the legacy global file.
+    # Device ownership belongs to the backend; require an explicit snapshot.
     if snapshot_path is None:
         return {}
-    path = Path(snapshot_path)
-
-    ranges: Dict[int, tuple[float, float]] = {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        validate_snapshot(data)
-        results = data.get("joint_calib_results", [])
-        expected_version, expected_crc = urdf_manual_scaled_mapping_metadata()
-    except Exception:
-        results = []
-        expected_version, expected_crc = 0, 0
-
-    if isinstance(results, list):
-        for idx, item in enumerate(results[:ENCODER_COUNT]):
-            if not isinstance(item, dict) or not item.get("success"):
-                continue
-            try:
-                mapping_version = int(item.get("mappingVersion", 0) or 0)
-                mapping_crc = int(item.get("urdfConfigCrc", 0) or 0)
-                angle_min = float(item.get("angleMin", 0.0))
-                angle_max = float(item.get("angleMax", 0.0))
-            except (TypeError, ValueError):
-                continue
-            urdf_min, urdf_max = JOINT_SPECS[idx].urdf_range_deg
-            # 旧快照多余的 currentMinDeg/currentMaxDeg 字段直接忽略：host 只校验
-            # 静态 URDF 契约（mapping 版本/CRC 与 angleMin/angleMax）。
-            if (
-                mapping_version == expected_version
-                and mapping_crc == expected_crc
-                and math.isfinite(angle_min)
-                and math.isfinite(angle_max)
-                and abs(angle_min - urdf_min) <= 0.01
-                and abs(angle_max - urdf_max) <= 0.01
-                and _has_consistent_auto_raw_endpoints(item)
-            ):
-                # V4 快照只证明该关节已有有效 Auto/LUT；实际命令范围始终取
-                # 当前 URDF 静态上下限，不能让历史 Auto Span 再次改变比例。
-                ranges[idx] = (urdf_min, urdf_max)
-
-    return ranges
+        bundle = read_snapshot(snapshot_path)
+    except (OSError, ValueError):
+        return {}
+    if validate_snapshot_for_load(bundle):
+        return {}
+    # Auto/LUT proves calibration; the command range remains the static URDF range.
+    mask = auto_mask(bundle)
+    return {j: spec.urdf_range_deg for j, spec in JOINT_SPECS.items() if mask & (1 << j)}
 
 
 def calibrated_range_deg(joint: int | str) -> Optional[tuple[float, float]]:

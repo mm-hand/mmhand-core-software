@@ -79,7 +79,7 @@ def build(hand, _act):
     stale = solving = recording = False
     patches, arrows = {}, {}
     highlighted = ()
-    displayed = device_id = None
+    displayed = device_id = generation = None
     coverage = []
 
     with ui.row().classes('page-toolbar'):
@@ -178,6 +178,23 @@ def build(hand, _act):
         draw_forces(None)
         update_coverage()
 
+    def reset_session():
+        nonlocal archive, selected, solution, manual, recording, stale
+        session.clear()
+        pending.clear()
+        archive = selected = solution = manual = None
+        recording = stale = False
+        sample_file.set_text('')
+        reset_capture()
+
+    def sync_calibration(snapshot):
+        nonlocal generation
+        current = snapshot.get('calibration_generation', 0)
+        if current != generation and (recording or session):
+            reset_session()
+            status.set_text('Calibration changed. Record new trajectories.')
+        generation = current
+
     def busy():
         return recording or solving or zero_id is not None
 
@@ -192,6 +209,7 @@ def build(hand, _act):
         if busy():
             return
         snapshot = hand.application_snapshot(include_curves=False)
+        sync_calibration(snapshot)
         if not all(ok for _, ok in _preconditions(snapshot)):
             refresh(snapshot)
             return
@@ -270,6 +288,7 @@ def build(hand, _act):
 
     async def solve_now():
         nonlocal solving, solution, stale
+        sync_calibration(hand.application_snapshot(include_curves=False))
         if busy() or not session:
             return
         events = [event for rows in session for event in rows]
@@ -278,6 +297,9 @@ def build(hand, _act):
         try:
             mappings = initial_mappings(*manual)
             result = await run.cpu_bound(solve_dual_contact, events, mappings)
+            sync_calibration(hand.application_snapshot(include_curves=False))
+            if not session:
+                return
             if result:
                 solution, stale = result, False
                 source = 'Held out' if result['held_out'] else 'Training only'
@@ -306,7 +328,6 @@ def build(hand, _act):
         status.set_text('Saved on this PC. Motor Calibration applies compatible k/b only.')
 
     def clear_result():
-        nonlocal solution, stale, manual
         if busy():
             return
         try:
@@ -314,10 +335,7 @@ def build(hand, _act):
         except Exception as exc:  # noqa: BLE001
             status.set_text(f'Clear failed: {exc}')
             return
-        session.clear()
-        solution = manual = None
-        stale = False
-        reset_capture()
+        reset_session()
         status.set_text('Cleared. Motor Calibration will use the joint-calibration values.')
 
     def draw_forces(frame):
@@ -336,6 +354,7 @@ def build(hand, _act):
             else:
                 reset_capture()
             return
+        sync_calibration(snapshot)
         if zero_id is not None:
             for operation in snapshot.get('operations', ()):
                 if operation['operation_id'] == zero_id and operation['status'] in ('SUCCESS', 'FAILED'):

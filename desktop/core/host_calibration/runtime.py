@@ -16,12 +16,10 @@ from pathlib import Path
 import threading
 import time
 
-from desktop.paths import CALIB_ACTIVE_SNAPSHOT_PATH, LOG_DIR
+from desktop.paths import LOG_DIR
 
 from ..angle_mapping import get_spec, urdf_manual_scaled_mapping_metadata
-from ..calibration_snapshot import (
-    CalibrationSnapshotStore,
-)
+from ..calibration_snapshot import CalibrationSnapshotStore, auto_mask
 from ..data_models import HandModel, resolve_joint_workspace_range
 from ..communication.feedback_history import (
     FeedbackCursor, FeedbackHistoryError, TimestampedFeedbackHistory,
@@ -34,7 +32,7 @@ from ..protocol import (
     CALIB_DIAG_REASON_SERVO_RECOVERY_TIMEOUT, CALIB_DIAG_REASON_TARGET_APPLY_TIMEOUT,
     CMD_CALIB_LOAD_JOINT, CMD_CALIB_LOAD_LIMITS, CMD_MANUAL_ENCODER_SINGLE,
     CMD_MOTOR_DIRECT_RELEASE, CMD_MOTOR_POS_ABS,
-    CMD_RESET, CMD_PULL_JOINT_INTO_WORKSPACE, CMD_START, ControlMode, ENCODER_COUNT, HAND_PROFILE,
+    CMD_RESET, CMD_PULL_JOINT_INTO_WORKSPACE, CMD_START, ControlMode, ENCODER_COUNT,
     MOTOR_COUNT, PROTO_ACK_STATUS_OK, PROTO_ACK_STATUS_QUEUED,
     STATE_SYNC_ALL, SYSTEM_STATE_IDLE, SYSTEM_STATE_READY,
     SYSTEM_STATE_JOINT_BEYOND_WORKSPACE, SYSTEM_STATE_RUN_DIRECT,
@@ -86,7 +84,7 @@ class HostCalibrationIO:
         self.selected_joint_mask = int(selected_joint_mask)
         self.active_joint_mask = self.selected_joint_mask
         self.selected_motor_mask = int(selected_motor_mask) & VALID_MOTOR_MASK
-        self.snapshot_store = snapshot_store or CalibrationSnapshotStore(CALIB_ACTIVE_SNAPSHOT_PATH)
+        self.snapshot_store = snapshot_store or CalibrationSnapshotStore()
         self.snapshot_identity = {}
         self._cancel = threading.Event()
         self._initial_prepared = False
@@ -896,15 +894,12 @@ class HostCalibrationIO:
             return False
         state = self._state()
         try:
-            saved = self.snapshot_store.load()
+            saved_mask = auto_mask(self.snapshot_store.load()) if self.snapshot_store.exists() else 0
         except FileNotFoundError:
-            saved = {}
+            saved_mask = 0
         except (OSError, ValueError) as exc:
             self.feedback_recovery_error = f'cannot inspect saved helper calibration: {exc}'
             return False
-        saved = saved if isinstance(saved, dict) else {}
-        saved_limits = int(str(saved.get('motor_abs_limit_valid_bitmap', 0)), 0)
-        saved_joints = saved.get('joint_calib_results') or [None] * ENCODER_COUNT
         helpers = motor_mask & ~self.selected_motor_mask
         preserve = 0
         for joint in range(ENCODER_COUNT):
@@ -912,11 +907,9 @@ class HostCalibrationIO:
             if not pair & helpers:
                 continue
             result = state.joint_calib_results[joint]
-            persisted = saved_joints[joint] if joint < len(saved_joints) else None
-            if ((state.motor_abs_limit_valid_bitmap | saved_limits) & pair
-                    or state.auto_calibration_valid_bitmap & (1 << joint)
-                    or isinstance(result, dict) and result.get('success')
-                    or isinstance(persisted, dict) and persisted.get('success')):
+            if (state.motor_abs_limit_valid_bitmap & pair
+                    or (state.auto_calibration_valid_bitmap | saved_mask) & (1 << joint)
+                    or isinstance(result, dict) and result.get('success')):
                 preserve |= pair & helpers
         unknown = preserve & state.multi_turn_unknown_bitmap
         if unknown:
@@ -1208,26 +1201,8 @@ class HostCalibrationIO:
                       auto_calibration_valid_bitmap=state.auto_calibration_valid_bitmap | (1 << joint),
                       calibration_warning_bitmap=warning_mask,
                       has_calibration_warning_status=True)
-        self.snapshot_store.merge_calibration({
-            **self.snapshot_identity,
-            'saved_at_host_time': time.time(), 'hand_profile': HAND_PROFILE,
-            'feedback_mapping_version': int(
-                (self.snapshot_identity.get('product_fingerprint') or {}).get(
-                    'feedback_mapping_version', 3)),
-            'manual_scaled_mapping_version': int(
-                urdf_manual_scaled_mapping_metadata()[0]),
-            'urdf_config_crc': f'0x{self.urdf_config_crc():08X}',
-            'manual_reference_crc': f'0x{state.manual_reference_crc:08X}',
-            'active_joint_mask': hex(1 << joint), 'active_motor_mask': hex(mask),
-            'motor_abs_limit_valid_bitmap': hex(mask),
-            'motor_abs_limit_min': mins, 'motor_abs_limit_max': maxs,
-            'manual_reference_valid_bitmap': hex(state.manual_reference_valid_bitmap),
-            'manual_reference_min_raw': list(state.manual_reference_min_raw),
-            'manual_reference_max_raw': list(state.manual_reference_max_raw),
-            'joint_calib_results': [payload if j == joint else None for j in range(ENCODER_COUNT)],
-            'source': {'transport': 'host_calibration',
-                       'identity_contract': 'hand_profile+urdf_crc+manual_entry_crc'},
-        }, 1 << joint)
+        self.snapshot_store.merge_calibration(
+            joint, payload, (manual['minRaw'], manual['maxRaw']), self.snapshot_identity)
         self._committed_joint_results[joint] = deepcopy(payload)
         return True, f'J{joint:02d} Manual/LUT/limits and multi-turn anchors saved'
 

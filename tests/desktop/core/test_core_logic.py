@@ -4,30 +4,29 @@ from desktop.core.protocol import HOST_PROTOCOL_VERSION
 """Tests for core_logic.py - HandController.set_motor_positions_absolute"""
 
 import pytest
-from unittest.mock import MagicMock, call
+from unittest.mock import MagicMock
 
 import desktop.core.core_logic as core_logic
+from desktop.paths import active_calibration_path
 from desktop.core.angle_mapping import get_spec
 from desktop.core.calibration_snapshot import (
     atomic_write_snapshot,
-    merge_snapshot,
+    empty_snapshot,
+    get_joint,
     multiturn_anchor_fields,
-    seal_snapshot,
+    pack_auto,
+    validate_identity,
 )
-from desktop.core.core_logic import HandController, ServoRebaseZeroResult
+from desktop.core.core_logic import HandController
 from desktop.core.data_models import HandModel
 from desktop.core.device_state_store import BundleMultiTurnStore
-from _bundle_helpers import SeededBundleStore
 from desktop.core.protocol import (
     CMD_ACTIVE_SCOPE,
-    CMD_CALIB_LOAD_JOINT,
-    CMD_CALIB_LOAD_LIMITS,
     CMD_MANUAL_ENCODER_REFERENCE,
-    CMD_RESET,
     ControlMode,
     ENCODER_COUNT,
     MOTOR_COUNT,
-    TENDON_LUT_MAX_SAMPLES,
+    manual_encoder_reference_entry_crc,
     MOTOR_ABS_CMD_MIN,
     MOTOR_ABS_CMD_MAX,
     PROTO_ACK_STATUS_QUEUED,
@@ -52,13 +51,8 @@ def _trusted_multiturn_state(motor_idx: int) -> HandModel:
     return state
 
 
-def test_calibrated_anchor_is_saved_only_after_explicit_capture_request(
-    tmp_path, monkeypatch
-):
+def _with_calibrated_motors(*joints):
     controller = HandController()
-    controller._multiturn_store = SeededBundleStore(
-        tmp_path / "multiturn_runtime.json"
-    )
     identity = {
         "device_id": "0000123456789ABC",
         "urdf_repo_path": "models/hand.urdf",
@@ -69,39 +63,25 @@ def test_calibrated_anchor_is_saved_only_after_explicit_capture_request(
         }
     }
     controller._multiturn_identity = lambda _state: identity
+    bundle = empty_snapshot(identity)
+    for joint, motor in joints:
+        low, high = get_spec(joint).urdf_range_deg
+        entry = get_joint(bundle, joint, create=True)
+        entry['manual'] = dict(min_raw=100, max_raw=2100)
+        entry['auto'] = pack_auto(joint, dict(
+            success=True, angleK=(high - low) / 2000, angleB=low,
+            autoMinRaw=100, autoMaxRaw=2100, manualReferenceCrc=manual_encoder_reference_entry_crc(joint, 100, 2100),
+            tendonLutValid=True, tendonLutCount=3, tendonLutAngleStepDeg=(high - low) / 2,
+            tendonLutMotor=[motor, 0xFF], tendonLutMotorAbs=[[100, 200, 300], []],
+        ))
+    atomic_write_snapshot(active_calibration_path(), bundle)
+    return controller, identity
+
+
+def test_calibrated_anchor_is_saved_only_after_explicit_capture_request():
     motor_idx = 18
     bit = 1 << motor_idx
-    snapshot_path = tmp_path / "calibration_bundle.mmcal.json"
-    results = [None] * ENCODER_COUNT
-    results[14] = {
-        "joint": 14,
-        "success": True,
-        "tendonLutValid": True,
-        "tendonLutCount": 3,
-        "tendonLutMotor": [motor_idx, 0xFF],
-        "tendonLutMotorAbs": [[100, 200, 300], [0, 0, 0]],
-    }
-    atomic_write_snapshot(
-        snapshot_path,
-        merge_snapshot(
-            None,
-            {
-                **identity,
-                "active_joint_mask": 1 << 14,
-                "active_motor_mask": bit,
-                "motor_abs_limit_valid_bitmap": bit,
-                "motor_abs_limit_min": [0] * MOTOR_COUNT,
-                "motor_abs_limit_max": [0] * MOTOR_COUNT,
-                "manual_reference_min_raw": [0] * ENCODER_COUNT,
-                "manual_reference_max_raw": [0] * ENCODER_COUNT,
-                "manual_reference_valid_bitmap": 0,
-                "joint_calib_results": results,
-            },
-            updated_joint_mask=1 << 14,
-        ),
-    )
-    monkeypatch.setattr(HandController, "calibration_snapshot_path", property(lambda _controller: snapshot_path))
-    controller._multiturn_store = BundleMultiTurnStore(snapshot_path)
+    controller, identity = _with_calibrated_motors((14, motor_idx))
     state = _trusted_multiturn_state(motor_idx)
 
     controller._block_multiturn_anchor_capture(bit)
@@ -116,61 +96,16 @@ def test_calibrated_anchor_is_saved_only_after_explicit_capture_request(
     assert int(payload["valid_motor_mask"], 0) & bit
     assert controller._multiturn_anchor_capture_pending_mask == 0
     snapshot_mask, snapshot_abs, snapshot_raw = multiturn_anchor_fields(
-        core_logic.read_snapshot(snapshot_path)
+        core_logic.read_snapshot(active_calibration_path())
     )
     assert snapshot_mask & bit
     assert snapshot_abs[motor_idx] == 8192
     assert snapshot_raw[motor_idx] == 0
 
 
-def test_calibrated_anchors_are_saved_per_eligible_motor(tmp_path, monkeypatch):
-    controller = HandController()
-    controller._multiturn_store = SeededBundleStore(
-        tmp_path / "multiturn_runtime.json"
-    )
-    identity = {
-        "device_id": "0000123456789ABC",
-        "urdf_repo_path": "models/hand.urdf",
-        "product_fingerprint": {
-            "schema_version": 2,
-            "feedback_mapping_version": 3,
-            "hardware_map_crc": 0x1234,
-        }
-    }
-    controller._multiturn_identity = lambda _state: identity
+def test_calibrated_anchors_are_saved_per_eligible_motor():
+    controller, _ = _with_calibrated_motors((14, 18), (15, 19))
     motor_mask = (1 << 18) | (1 << 19)
-    snapshot_path = tmp_path / "calibration_bundle.mmcal.json"
-    results = [None] * ENCODER_COUNT
-    for joint_idx, motor_idx in ((14, 18), (15, 19)):
-        results[joint_idx] = {
-            "joint": joint_idx,
-            "success": True,
-            "tendonLutValid": True,
-            "tendonLutCount": 3,
-            "tendonLutMotor": [motor_idx, 0xFF],
-            "tendonLutMotorAbs": [[100, 200, 300], [0, 0, 0]],
-        }
-    atomic_write_snapshot(
-        snapshot_path,
-        merge_snapshot(
-            None,
-            {
-                **identity,
-                "active_joint_mask": (1 << 14) | (1 << 15),
-                "active_motor_mask": motor_mask,
-                "motor_abs_limit_valid_bitmap": motor_mask,
-                "motor_abs_limit_min": [0] * MOTOR_COUNT,
-                "motor_abs_limit_max": [0] * MOTOR_COUNT,
-                "manual_reference_min_raw": [0] * ENCODER_COUNT,
-                "manual_reference_max_raw": [0] * ENCODER_COUNT,
-                "manual_reference_valid_bitmap": 0,
-                "joint_calib_results": results,
-            },
-            updated_joint_mask=(1 << 14) | (1 << 15),
-        ),
-    )
-    monkeypatch.setattr(HandController, "calibration_snapshot_path", property(lambda _controller: snapshot_path))
-    controller._multiturn_store = BundleMultiTurnStore(snapshot_path)
     state = _trusted_multiturn_state(18)
 
     assert controller.request_multiturn_anchor_capture(motor_mask)
@@ -184,7 +119,7 @@ def test_calibrated_anchors_are_saved_per_eligible_motor(tmp_path, monkeypatch):
 
     assert controller._multiturn_anchor_capture_pending_mask == 0
     snapshot_mask, _snapshot_abs, _snapshot_raw = multiturn_anchor_fields(
-        core_logic.read_snapshot(snapshot_path)
+        core_logic.read_snapshot(active_calibration_path())
     )
     assert snapshot_mask & motor_mask == motor_mask
 
@@ -523,30 +458,32 @@ class TestAsyncPersistenceAck:
         controller._verify_manual_encoder_readback.assert_called_once()
         save_json.assert_called_once()
 
-def test_calibration_snapshot_uses_one_active_config_path():
+def test_calibration_snapshot_uses_one_active_config_path(tmp_path):
     controller = HandController()
     first = controller.calibration_snapshot_path
+    atomic_write_snapshot(first, empty_snapshot())
     controller.current_state.has_product_fingerprint = True
     controller.current_state.product_fingerprint = {"device_id": "0000123456789ABC", "protocol_version": HOST_PROTOCOL_VERSION}
     second = controller.calibration_snapshot_path
     assert first == second
-    assert first.name == "calibration_bundle.mmcal.json"
+    assert first == active_calibration_path()
+    assert first.parent == tmp_path
 
 
-def test_production_calibration_service_rejects_foreign_or_unproven_contract():
-    from desktop.core.calibration_workflow import CalibrationWorkflowService
+def test_calibration_identity_rejects_foreign_or_unproven_contract():
     from desktop.core.calibration_snapshot import CalibrationSnapshotError
     controller = HandController()
     controller.current_state.has_product_fingerprint = True
     controller.current_state.product_fingerprint = {"device_id": "0000123456789ABC", "protocol_version": HOST_PROTOCOL_VERSION,
         "schema_version": 2, "control_model_crc": 123, "hardware_map_crc": 456}
-    service = CalibrationWorkflowService(controller)
     identity = controller.calibration_data_identity
-    service._validate_device_identity(identity)
+    bundle = empty_snapshot(identity)
+    validate_identity(bundle, identity)
     with pytest.raises(CalibrationSnapshotError, match="identity mismatch"):
-        service._validate_device_identity(dict(identity, device_id="0000123456789ABD"))
+        validate_identity(empty_snapshot(dict(identity, device_id="0000123456789ABD")), identity)
     with pytest.raises(CalibrationSnapshotError, match="contract mismatch"):
-        service._validate_device_identity(dict(identity, product_fingerprint={}))
+        bundle['identity']['product_fingerprint'] = {}
+        validate_identity(bundle, identity)
 
 
 def test_device_change_clears_manual_drafts_and_calibration_transaction():

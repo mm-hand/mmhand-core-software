@@ -7,32 +7,28 @@ import json
 import pytest
 
 from desktop.core.device_state_store import (
+    BundleMultiTurnStore,
     DeviceStateStoreError,
     multiturn_identity_compatible,
 )
 from desktop.core.protocol import MOTOR_COUNT
-from desktop.core.calibration_snapshot import CalibrationSnapshotError
-from _bundle_helpers import SeededBundleStore
+from desktop.core.calibration_snapshot import CalibrationSnapshotError, read_snapshot
 
 
 def _identity() -> dict:
     return {
         "device_id": "0000123456789ABC",
         "urdf_repo_path": "models/hand.urdf",
-        "product_fingerprint": {"schema_version": 2, "hardware_map_crc": 7},
-        "calibration_snapshot_sha256": "abc",
+        "product_fingerprint": {"schema_version": 2, "feedback_mapping_version": 3, "hardware_map_crc": 7},
     }
 
 
-def test_runtime_store_round_trip_and_backup(tmp_path) -> None:
-    path = tmp_path / "multiturn_runtime.json"
-    store = SeededBundleStore(path)
+def test_runtime_store_round_trip_and_partial_update(tmp_path) -> None:
+    store = BundleMultiTurnStore(tmp_path / "hand.json")
     first = store.save(
         identity=_identity(),
         valid_motor_mask=0x5,
         logical_abs=range(MOTOR_COUNT),
-        raw=range(MOTOR_COUNT),
-        p4_time_ms=123,
     )
     assert store.load(identity=_identity())["logical_abs"][2] == 2
     assert store.load(identity=_identity())["logical_abs"][1] == 0
@@ -41,30 +37,31 @@ def test_runtime_store_round_trip_and_backup(tmp_path) -> None:
     store.save(
         identity=_identity(),
         valid_motor_mask=0x1,
-        logical_abs=[9] * MOTOR_COUNT,
-        raw=[4097] * MOTOR_COUNT,
-        p4_time_ms=456,
+        logical_abs=[4105] * MOTOR_COUNT,
     )
-    assert "multiturn_anchor_raw" not in json.loads(path.read_text())
+    assert read_snapshot(store.path)["anchors"] == {"M00": 4105, "M02": 2}
     assert store.load(identity=_identity())["raw"][0] == 9
     assert store.load(identity=_identity())["logical_abs"][2] == 2
 
 
 def test_runtime_store_rejects_identity_or_integrity_mismatch(tmp_path) -> None:
-    path = tmp_path / "multiturn_runtime.json"
-    store = SeededBundleStore(path)
+    path = tmp_path / "hand.json"
+    store = BundleMultiTurnStore(path)
     store.save(
         identity=_identity(),
         valid_motor_mask=1,
         logical_abs=[0] * MOTOR_COUNT,
-        raw=[0] * MOTOR_COUNT,
-        p4_time_ms=0,
     )
+    other = {**_identity(), "device_id": "0000123456789ABD"}
+    original = path.read_bytes()
     with pytest.raises(DeviceStateStoreError):
-        store.load(identity={"product_fingerprint": {}, "calibration_snapshot_sha256": "x"})
+        store.load(identity=other)
+    with pytest.raises(DeviceStateStoreError):
+        store.save(identity=other, valid_motor_mask=1, logical_abs=[99] * MOTOR_COUNT)
+    assert path.read_bytes() == original
 
     payload = json.loads(path.read_text(encoding="utf-8"))
-    payload["multiturn_anchor_logical_abs"][0] = 99
+    payload["anchors"]["M00"] = 99
     path.write_text(json.dumps(payload), encoding="utf-8")
     with pytest.raises(CalibrationSnapshotError):
         store.load(identity=_identity())

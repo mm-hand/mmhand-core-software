@@ -18,11 +18,12 @@ from .kinematics import Kinematics, origin_matrix
 FINGERS = ('Little', 'Ring', 'Middle', 'Index', 'Thumb')
 PALM_LINK = 'link_left_palm_1'
 TIP_LINKS = tuple(f'link_finger_tip_{i}' for i in (5, 4, 3, 2, 1))
-# Fixed mounts from the tag-plate CAD, followed by detector X/Y/Z = CAD -Z/-X/+Y.
+# URDF_FOR_CALIBRATION_1: the print fills the recess, so its center is at CAD Y=0.
+# Detector X/Y/Z = CAD -Z/-X/+Y. All five tip links share the same local mount.
 _TAG = np.eye(4)
 _TAG[:3, :3] = [[0., -1., 0.], [0., 0., 1.], [-1., 0., 0.]]
-PALM_TAG = origin_matrix((.013026, -.059043, .046275), (3.141593, -1.570796, 0.)) @ _TAG
-TIP_TAG = origin_matrix((-.000022, .057609, .007843), (1.570796, -.20944, 1.570796)) @ _TAG
+PALM_TAG = origin_matrix((.005526, -.059043, .053775), (3.141593, -1.570796, 0.)) @ _TAG
+TIP_TAG = origin_matrix((-.000022, .064945, .009402), (1.570796, -.20944, 1.570796)) @ _TAG
 
 
 def relative(palm, tip):

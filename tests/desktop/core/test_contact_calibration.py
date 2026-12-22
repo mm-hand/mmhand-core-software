@@ -1,17 +1,20 @@
 """Shared optional calibration geometry, encoder mapping and storage."""
 
 import math
+import xml.etree.ElementTree as ET
 
 import numpy as np
 import pytest
 
+from _bundle_helpers import add_auto
+from desktop import paths
 from desktop.core import contact_calibration as contact_module
 from desktop.core.angle_mapping import get_spec
 from desktop.core.calibration_snapshot import (
-    _empty_v7_snapshot,
     atomic_write_snapshot,
+    empty_snapshot,
+    get_joint,
     read_snapshot,
-    update_manual_snapshot,
 )
 from desktop.core.contact_calibration import (
     CONTACT_LINKS,
@@ -117,49 +120,46 @@ def test_relabel_lut_keeps_motor_values_and_tracks_same_counts():
                             abs_tol=1e-4)
 
 
-def test_contact_solution_lives_in_the_calibration_bundle(tmp_path, monkeypatch):
-    path = tmp_path / "bundle.mmcal.json"
-    atomic_write_snapshot(path, _empty_v7_snapshot())
+def test_contact_solution_lives_in_the_calibration_bundle():
+    path = paths.active_calibration_path()
+    device = '0000123456789ABC'
+    before = empty_snapshot({'device_id': device})
+    add_auto(before, 3, M04=[10, 20, 30])
+    before['anchors']['M04'] = 1200
+    atomic_write_snapshot(path, before)
     names = [get_spec(joint).urdf_joint_name for joint in range(21)]
-    solution = {"names": names, "k": [0.01] * 21, "b": [0.5] * 21,
+    solution = {"names": names, "joints": [3, 16], "k": [0.01] * 21, "b": [0.5] * 21,
                 "base_k": [0.02] * 21, "base_b": [0.4] * 21,
                 "origins": {names[3]: {"xyz": [0.001, 0.0, 0.0],
                                        "rpy": [0.0, 0.0, 0.0]}}}
-    save_contact(path, solution)
-    payload = read_snapshot(path)
+    save_contact(path, solution, device_id=device)
+    payload = read_snapshot(paths.active_calibration_path())
     stored = contact_mappings(payload)
-    assert len(stored) == 21 and stored[names[3]] == (0.01, 0.5)
-    assert payload["contact_calibration"][names[3]]["base_k"] == 0.02
-    assert payload["contact_calibration"][names[3]]["base_b"] == 0.4
-    assert "xyz" not in payload["contact_calibration"][names[0]]
-    assert "rpy" not in payload["contact_calibration"][names[0]]
-    # contact 结果只写自己的字段，不动 Joint Calibration 结果。
-    assert payload["joint_calib_results"] == [None] * 21
-
-    monkeypatch.setattr(contact_module, "CALIB_ACTIVE_SNAPSHOT_PATH", path)
+    assert stored == {names[j]: (0.01, 0.5) for j in (3, 16)}
+    assert get_joint(payload, 3)['kinematics'] == dict(k=.01, b=.5, **solution['origins'][names[3]])
+    assert get_joint(payload, 3)['auto'] == get_joint(before, 3)['auto']
+    assert payload['anchors'] == before['anchors']
     origins = contact_module.active_origins()
-    assert set(origins) == {names[3]}
+    assert set(origins) == {names[3], names[16]}
     assert origins[names[3]]["xyz"] == [0.001, 0.0, 0.0]
-
-    # 其它标定写入必须保留 contact 字段。
-    update_manual_snapshot(path, valid_mask=1 << 3, min_raw=[0] * 21,
-                           max_raw=[5000] * 21, updated_joint_mask=1 << 3)
-    assert contact_mappings(read_snapshot(path))[names[3]] == (0.01, 0.5)
+    node = ET.parse(DEFAULT_URDF_PATH).find(f"joint[@name='{names[16]}']/origin")
+    for key in ('xyz', 'rpy'):
+        assert origins[names[16]][key] == [float(v) for v in node.get(key).split()]
 
     fitted = solution | {"joints": [3], "k": [0.04] * 21, "b": [-12.] * 21, "origins": {}}
-    save_contact(path, fitted, endpoints=((0,) * 21, (5000,) * 21))
-    stored = contact_mappings(read_snapshot(path))
-    assert stored[names[3]] == (0.04, -12.) and stored[names[4]] == (0.01, 0.5)
-    assert names[3] not in contact_module.active_origins()  # Last save replaces the whole joint entry.
+    save_contact(path, fitted, endpoints=((100,) * 21, (5000,) * 21))
+    stored = contact_mappings(read_snapshot(paths.active_calibration_path()))
+    assert stored[names[3]] == (0.04, -12.) and stored[names[16]] == (0.01, 0.5)
+    assert contact_module.active_origins()[names[3]]['xyz'] == [0., .029, .000005]
     with pytest.raises(ValueError, match='Manual Min/Max'):
         save_contact(path, fitted, endpoints=((0,) * 21, (4000,) * 21))
     with pytest.raises(ValueError, match='different P4'):
         save_contact(path, fitted, device_id='not the recorded device')
 
     clear_contact(path)
-    payload = read_snapshot(path)
-    assert contact_mappings(payload) == {}
-    assert payload["joint_calib_results"] == [None] * 21
+    assert contact_module.active_origins() == {}
+    payload = read_snapshot(paths.active_calibration_path())
+    assert payload['fingers'] == before['fingers'] and payload['anchors'] == before['anchors']
 
 
 def test_joint_fit_averages_cost_and_preserves_fit_when_samples_repeat(monkeypatch):

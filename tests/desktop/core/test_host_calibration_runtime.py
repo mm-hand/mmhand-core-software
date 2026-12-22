@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from desktop.core.core_logic import HandController
+from desktop.core.calibration_snapshot import empty_snapshot
 from desktop.core.host_calibration import runtime
 from desktop.core.communication.feedback_history import TimestampedFeedbackHistory
 from desktop.core.host_calibration.time_alignment import TimeAlignmentError
@@ -60,6 +61,7 @@ def io(monkeypatch):
         encoder.raw_sensor = 10000
     store = MagicMock()
     store.path = 'unused.json'
+    store.load.return_value = empty_snapshot()
     port = controller.create_host_calibration_io(lambda: False, 2, 4, snapshot_store=store)
     monkeypatch.setattr(runtime, 'log_session', lambda *_args: None)
     return port
@@ -921,7 +923,7 @@ def test_each_joint_writes_manual_and_lut_once_then_limits_and_anchors(io, monke
     # 完整 5° 表随 result 一起提交/下发，不再压成 2 点直线。
     assert sent[1][1][1]['tendonLutCount'] == result['tendonLutCount'] > 2
     assert sent[2][1][1:3] == (4, 4)
-    io.snapshot_store.merge_calibration.assert_called_once()
+    io.snapshot_store.merge_calibration.assert_called_once_with(1, result, (6000, 10000), io.snapshot_identity)
     # 锚点持久化只读伺服状态；它在内存状态/快照更新之前完成。
     io.controller._persist_multiturn_state.assert_called_once()
     assert io.controller._persist_multiturn_state.call_args.kwargs == {'force': True}

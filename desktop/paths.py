@@ -10,7 +10,9 @@
 
 import json
 import os
+import re
 import tempfile
+from datetime import datetime
 from pathlib import Path
 
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -53,9 +55,19 @@ def atomic_write_json(path, payload, *, indent=2) -> None:
             os.unlink(name)
 
 
-# Active calibration snapshot. There is no separate checked-in template: the
-# first calibration creates this file, later calibrations replace it atomically.
-CALIB_ACTIVE_SNAPSHOT_PATH = DATA_DIR / "calibration_bundle.mmcal.json"
+def calibration_filename() -> str:
+    return datetime.now().strftime('calibration_%Y%m%d_%H%M.json')
+
+
+def active_calibration_path() -> Path:
+    """The data directory has one active file. Never choose a backup or a donor by age."""
+    files = [p for p in DATA_DIR.glob('calibration_????????_????.json')
+             if re.fullmatch(r'calibration_[0-9]{8}_[0-9]{4}\.json', p.name)]
+    if len(files) > 1:
+        raise ValueError('Multiple calibration files. Keep only the active one in the data directory.')
+    return files[0] if files else DATA_DIR / calibration_filename()
+
+
 # One merged robot-model contract: hand-authored source/manifest plus generated mapping.
 ROBOT_MODEL_PATH = CONFIG_DIR / "robot_model.json"
 PRODUCT_FINGERPRINT_PATH = CONFIG_DIR / "product_fingerprint.json"

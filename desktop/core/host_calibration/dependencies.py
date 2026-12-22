@@ -7,19 +7,16 @@
 状态所有权：只读取输入快照与设备状态；不写入快照、硬件或控制器。
 禁止依赖：禁止串口收发、运动命令、UI 控件或 P4 执行细节。
 
-A single-tendon joint (J09..J11, J13..J15) is calibrated relative to its
-finger's AA joint (J08 or J12).  The AA result needed here is the host-side
-mapping metadata produced by an earlier calibration.  P4 only stores the
-execution subset (LUT/limits/auto raw); the host snapshot keeps the complete
-result including the host-only ``manualSpanCounts`` field.
+Single-tendon joints use the finger's AA as a reference. The host rebuilds
+the complete result, including ``manualSpanCounts``, from Manual and Auto.
 """
 from __future__ import annotations
 
 from copy import deepcopy
 
-from ..calibration_snapshot import joint_calib_result_has_valid_tendon_lut, parse_mask
+from ..calibration_snapshot import auto_result, joint_calib_result_has_valid_tendon_lut
 from ..protocol import ENCODER_COUNT
-from .config import finger_aa_joint, joint_motors
+from .config import finger_aa_joint
 from .math import forward_encoder_delta, manual_entry_crc
 
 
@@ -51,30 +48,20 @@ def usable_snapshot_aa_result(
     if not isinstance(snapshot, dict):
         return None
     joint = int(joint)
-    results = snapshot.get("joint_calib_results") or []
-    result = results[joint] if 0 <= joint < len(results) else None
-    if not isinstance(result, dict) or not bool(result.get("success", False)):
-        return None
-    if int(result.get("mappingVersion", 0) or 0) != 5:
-        return None
-    if int(result.get("urdfConfigCrc", -1) or -1) != int(urdf_config_crc):
+    try:
+        result = auto_result(snapshot, joint)
+    except (KeyError, IndexError, TypeError, ValueError, OverflowError):
         return None
     if not joint_calib_result_has_valid_tendon_lut(result, joint):
         return None
-
-    # The snapshot must still be the active one for this joint and its motors.
-    active_joint_mask = parse_mask(snapshot.get("active_joint_mask"))
-    motor_mask = sum(1 << motor for motor in joint_motors(joint))
-    valid_limit_mask = parse_mask(snapshot.get("motor_abs_limit_valid_bitmap"))
-    if not active_joint_mask & (1 << joint) or (valid_limit_mask & motor_mask) != motor_mask:
+    if result["urdfConfigCrc"] != urdf_config_crc:
         return None
 
     # Identity guard: never reuse a result from another hand/model generation.
     state_device = ""
     if bool(state.has_product_fingerprint):
         state_device = str((getattr(state, "product_fingerprint", {}) or {}).get("device_id", ""))
-    snapshot_device = str(snapshot.get("device_id", "") or "")
-    if state_device and snapshot_device and state_device != snapshot_device:
+    if state_device and state_device != snapshot["identity"].get("device_id"):
         return None
 
     # Manual endpoints must still describe the same reference.

@@ -1,15 +1,16 @@
-"""Seed a valid temporary calibration bundle for persistence tests."""
-from desktop.core.device_state_store import BundleMultiTurnStore
-from desktop.core.calibration_snapshot import _empty_v7_snapshot, atomic_write_snapshot
-from desktop.core.protocol import VALID_MOTOR_MASK
+"""Minimal V8 calibration for tests that move a motor's ABS frame."""
+from desktop.core.angle_mapping import get_spec
+from desktop.core.calibration_snapshot import get_joint
+from desktop.core.protocol import manual_encoder_reference_entry_crc
 
 
-class SeededBundleStore(BundleMultiTurnStore):
-    def save(self, *, identity, **fields):
-        if not self.path.exists():
-            payload = _empty_v7_snapshot()
-            payload.update(identity, active_motor_mask=hex(VALID_MOTOR_MASK))
-            atomic_write_snapshot(self.path, payload)
-        fields.pop("raw", None)
-        fields.pop("p4_time_ms", None)
-        return super().save(identity=identity, **fields)
+def add_auto(bundle, joint, **lut):
+    low, high = get_spec(joint).urdf_range_deg
+    entry = get_joint(bundle, joint, create=True)
+    entry['manual'] = dict(min_raw=100, max_raw=5000)
+    entry['auto'] = dict(
+        min_raw=150, max_raw=4950, k=(high - low) / 4900, b=low,
+        manual_crc=manual_encoder_reference_entry_crc(joint, 100, 5000),
+        step_deg=5.0, lut=lut,
+    )
+    return entry

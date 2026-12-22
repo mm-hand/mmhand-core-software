@@ -2,6 +2,7 @@
 from copy import deepcopy
 from unittest.mock import Mock
 import pytest
+from _bundle_helpers import add_auto
 from test_host_calibration_runtime import io
 
 
@@ -9,7 +10,6 @@ from test_host_calibration_runtime import io
 def prepared_io(io):
     io.wait_servo_recovery = Mock(return_value=True)
     io.preflight_finger_aa = Mock(return_value=True)
-    io.snapshot_store.load.return_value = {}
     io._rebase = Mock(return_value=True)
     return io
 
@@ -45,7 +45,7 @@ def test_one_batch_zero_keeps_calibrated_helpers_and_no_per_joint_zero(prepared_
 
 def test_helper_calibration_in_json_is_preserved_even_if_not_loaded(prepared_io):
     io = prepared_io
-    io.snapshot_store.load.return_value = {'motor_abs_limit_valid_bitmap': '0x3'}
+    add_auto(io.snapshot_store.load.return_value, 0, M00=[0, 100, 200], M01=[200, 100, 0])
     assert io.prepare_coordinates((1,), 7)
     io._rebase.assert_called_once_with(4)
 

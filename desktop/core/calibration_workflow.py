@@ -1,7 +1,7 @@
-"""Calibration transaction service: current host flow, cancellation and file restore.
+"""Calibration transaction service: host flow, cancellation and device restore.
 
 职责：串行执行最新 Host Calibration 与经确认的联合快照恢复。
-线程：单工作执行器；取消只递增 epoch，机械收尾结束前保持互斥。
+线程：Host 标定使用单工作执行器；恢复直接运行在现有应用操作中。
 输入：标定范围、设备状态和已校验联合快照。
 输出：逐关节事件、读回结果与持久化快照。
 状态所有权：本服务唯一拥有执行器、事务 epoch、取消和事件回调。
@@ -11,18 +11,19 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import threading
 from typing import Callable, Optional
-from desktop.paths import CALIB_ACTIVE_SNAPSHOT_PATH
 from .angle_mapping import urdf_manual_scaled_mapping_metadata
-from .calibration_snapshot import CalibrationSnapshotError, CalibrationSnapshotStore, parse_mask, validate_snapshot_for_load as validate_calibration_snapshot_for_load
+from .calibration_snapshot import (
+    CalibrationSnapshotError, CalibrationSnapshotStore, auto_mask, manual_fields,
+    motor_mask_for_joint_mask, validate_identity, validate_snapshot_for_load,
+)
 from .calibration_diagnostics import format_calibration_warning
 from .data_models import HandModel
-from .protocol import ENCODER_COUNT, HAND_PROFILE, VALID_MOTOR_MASK
+from .protocol import ENCODER_COUNT, VALID_MOTOR_MASK
 from .session_log import log_session
-from .host_calibration.config import finger_aa_joint, joint_motors
+from .host_calibration.config import joint_motors
 from .host_calibration.dependencies import missing_aa_joint_mask
 from .host_calibration.flow import run as run_host_calibration
 
-_JOINT_MASK = (1 << ENCODER_COUNT) - 1
 
 @dataclass(frozen=True)
 class CalibrationWorkflowEvent:
@@ -38,12 +39,9 @@ class CalibrationWorkflowEvent:
 
 
 class CalibrationWorkflowService:
-    """One executor owns calibration and restore transactions."""
-
-    def __init__(self, controller, snapshot_path=CALIB_ACTIVE_SNAPSHOT_PATH):
+    def __init__(self, controller, snapshot_path=None):
         self._controller = controller
-        self._store_override = snapshot_path != CALIB_ACTIVE_SNAPSHOT_PATH
-        self._snapshot_store = CalibrationSnapshotStore(snapshot_path)
+        self._store = CalibrationSnapshotStore(snapshot_path)
         self._executor = ThreadPoolExecutor(
             max_workers=1,
             thread_name_prefix="mmhand-calibration",
@@ -52,30 +50,7 @@ class CalibrationWorkflowService:
         self._callbacks: list[Callable[[CalibrationWorkflowEvent], None]] = []
         self._epoch = 0
         self._operation = ""
-        self._import_worker_active = False
         self._host_worker_active = False
-
-    @property
-    def _store(self):
-        if not self._store_override:
-            path = self._controller.calibration_snapshot_path
-            if self._snapshot_store.path != path:
-                self._snapshot_store = CalibrationSnapshotStore(path)
-        return self._snapshot_store
-
-    def _validate_device_identity(self, snapshot):
-        if self._store_override:
-            return
-        current = self._controller.calibration_data_identity
-        if any(snapshot.get(key) != current[key]
-               for key in ("device_id", "urdf_repo_path")):
-            raise CalibrationSnapshotError("calibration device or URDF identity mismatch")
-        stored = snapshot.get("product_fingerprint", {})
-        expected = current["product_fingerprint"]
-        if any(stored.get(key) != expected[key] for key in (
-                "schema_version", "manual_scaled_mapping_version",
-                "control_model_crc", "hardware_map_crc")):
-            raise CalibrationSnapshotError("calibration model or feedback contract mismatch")
 
     @property
     def snapshot_path(self):
@@ -84,10 +59,6 @@ class CalibrationWorkflowService:
     def is_host_calibration_active(self) -> bool:
         with self._lock:
             return self._host_worker_active
-
-    def is_import_active(self) -> bool:
-        with self._lock:
-            return self._import_worker_active
 
     def last_diagnostic(self):
         """本轮标定最近一次失败记录；没有则 None。"""
@@ -114,17 +85,12 @@ class CalibrationWorkflowService:
 
     def _next_epoch(self, operation: str) -> Optional[int]:
         with self._lock:
-            if self._operation or self._import_worker_active or self._host_worker_active:
+            if self._operation or self._host_worker_active:
                 return None
             self._epoch += 1
             self._operation = operation
             self._host_worker_active = operation == "host_calibration"
             return self._epoch
-
-    def _finish_operation(self, epoch: int) -> None:
-        with self._lock:
-            if epoch == self._epoch:
-                self._operation = ""
 
     def _clear_calibration_tracking(self, epoch: int) -> None:
         with self._lock:
@@ -153,85 +119,36 @@ class CalibrationWorkflowService:
 
     def inspect_snapshot(self, path) -> dict:
         snapshot = self._store.inspect(path)
-        self._validate_device_identity(snapshot)
-        if str(snapshot.get("hand_profile", "")) != HAND_PROFILE:
-            raise CalibrationSnapshotError(
-                f"hand_profile mismatch: {snapshot.get('hand_profile')} != {HAND_PROFILE}"
-            )
-        error = validate_calibration_snapshot_for_load(snapshot)
+        validate_identity(snapshot, self._controller.calibration_data_identity)
+        error = validate_snapshot_for_load(snapshot)
         if error:
             raise CalibrationSnapshotError(error)
         return snapshot
 
-    def begin_import(self, snapshot: dict, source: str = "") -> bool:
-        epoch = self._next_epoch("import")
-        if epoch is None:
-            return False
-        with self._lock:
-            self._import_worker_active = True
-
-        def worker() -> None:
-            activated = False
-            stage = 'Validate import'
-            try:
-                if not self._is_current(epoch):
-                    return
-                self._validate_device_identity(snapshot)
-                error = validate_calibration_snapshot_for_load(snapshot)
-                if error:
-                    raise CalibrationSnapshotError(error)
-                if not self._is_current(epoch):
-                    return
-                stage = 'Restore P4 and read back'
-                ok, message = self._controller.load_calibration_snapshot(snapshot)
-                if not self._is_current(epoch):
-                    self._emit(CalibrationWorkflowEvent(epoch, 'import', False,
-                        'Import cancelled after device write; local snapshot unchanged. Check device readback.'))
-                    return
-                if ok:
-                    stage = 'P4 readback succeeded; activate local snapshot'
-                    self._controller.activate_calibration_snapshot(snapshot, self._store)
-                    activated = True
-                    stage = 'Calibration installed; recover multi-turn positions'
-                    recovered, recovery_message = self._controller.wait_for_multiturn_recovery(
-                        parse_mask(snapshot.get("active_motor_mask")) & VALID_MOTOR_MASK,
-                        cancelled=lambda: not self._is_current(epoch),
-                    )
-                    ok = bool(recovered)
-                    message = (
-                        f"{message}; {recovery_message}" if recovered else
-                        f"Calibration installed, but multi-turn recovery failed: {recovery_message}"
-                    )
-                self._emit(
-                    CalibrationWorkflowEvent(
-                        epoch,
-                        "import",
-                        bool(ok),
-                        str(message),
-                        parse_mask(snapshot.get("active_joint_mask")) & _JOINT_MASK,
-                        parse_mask(snapshot.get("active_motor_mask")) & VALID_MOTOR_MASK,
-                        details={"source": str(source), "activated": activated},
-                    )
-                )
-            except Exception as exc:
-                self._emit(
-                    CalibrationWorkflowEvent(
-                        epoch, "import", False, f"{stage}: {type(exc).__name__}: {exc}"
-                    )
-                )
-            finally:
-                self._finish_operation(epoch)
-                with self._lock:
-                    self._import_worker_active = False
-                    cancelled = epoch != self._epoch
-                    current_epoch = self._epoch
-                if cancelled:
-                    self._emit(CalibrationWorkflowEvent(current_epoch, 'import', False,
-                        ('Import cancelled after local activation; check device readback.' if activated else
-                         'Import cancelled; local snapshot unchanged. Check device readback.')))
-
-        self._executor.submit(worker)
-        return True
+    def restore_calibration(self, *, replace_mask, cancelled):
+        """Read the current bundle once, then verify P4 before trusting its coordinates."""
+        snapshot = self._store.load() if self._store.exists() else None
+        if snapshot is not None:
+            validate_identity(snapshot, self._controller.calibration_data_identity)
+        if cancelled():
+            return False, 'Calibration sync cancelled'
+        if snapshot is None or not (manual_fields(snapshot)[0] or auto_mask(snapshot) or replace_mask):
+            if replace_mask:
+                return False, 'The imported calibration file is missing'
+            self._controller.finish_calibration_sync()
+            return True, 'EMPTY: no local calibration to apply'
+        ok, message = self._controller.load_calibration_snapshot(
+            snapshot, cancelled=cancelled, replace_mask=replace_mask)
+        if not ok:
+            return False, message
+        if cancelled():
+            return False, 'Calibration sync cancelled after device write'
+        self._controller.finish_calibration_sync()
+        recovered, detail = self._controller.wait_for_multiturn_recovery(
+            motor_mask_for_joint_mask(auto_mask(snapshot)), cancelled=cancelled)
+        if not recovered:
+            return False, f'Multi-turn recovery failed: {detail}'
+        return True, f'APPLIED: {message}; {detail}'
 
     def begin_calibration(
         self,
@@ -249,10 +166,11 @@ class CalibrationWorkflowService:
 
         def worker() -> None:
             records: list[dict] = []
+            effective_joint_mask, effective_motor_mask = joint_mask, motor_mask
             try:
                 if not self._is_current(epoch):
                     return
-                identity = {} if self._store_override else self._controller.calibration_data_identity
+                identity = getattr(self._controller, 'calibration_data_identity', {})
                 # Single-tendon joints need their finger AA as a reference. If the
                 # host snapshot has no usable full AA result, add that AA to this
                 # same transaction so the flow calibrates it first.

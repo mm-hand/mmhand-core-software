@@ -2,8 +2,7 @@
 
 import pytest
 
-from desktop.core.device_state_store import DeviceStateStoreError
-from _bundle_helpers import SeededBundleStore
+from desktop.core.device_state_store import BundleMultiTurnStore, DeviceStateStoreError
 
 
 def _identity(*, hardware_map_crc: int, firmware_crc: int, snapshot: str) -> dict:
@@ -26,7 +25,7 @@ def _identity(*, hardware_map_crc: int, firmware_crc: int, snapshot: str) -> dic
 
 
 def test_multiturn_anchor_survives_firmware_and_calibration_update(tmp_path):
-    store = SeededBundleStore(tmp_path / "multiturn_runtime.json")
+    store = BundleMultiTurnStore(tmp_path / "hand.json")
     saved_identity = _identity(
         hardware_map_crc=0x12345678,
         firmware_crc=0x11111111,
@@ -36,8 +35,6 @@ def test_multiturn_anchor_survives_firmware_and_calibration_update(tmp_path):
         identity=saved_identity,
         valid_motor_mask=1,
         logical_abs=[4097] + [0] * 26,
-        raw=[1] + [0] * 26,
-        p4_time_ms=100,
     )
 
     # 普通重烧录或局部重新标定不改变舵机 raw/logical ABS 坐标关系。
@@ -50,7 +47,7 @@ def test_multiturn_anchor_survives_firmware_and_calibration_update(tmp_path):
 
 
 def test_multiturn_anchor_rejects_different_hardware_map(tmp_path):
-    store = SeededBundleStore(tmp_path / "multiturn_runtime.json")
+    store = BundleMultiTurnStore(tmp_path / "hand.json")
     store.save(
         identity=_identity(
             hardware_map_crc=0x12345678,
@@ -59,8 +56,6 @@ def test_multiturn_anchor_rejects_different_hardware_map(tmp_path):
         ),
         valid_motor_mask=1,
         logical_abs=[4097] + [0] * 26,
-        raw=[1] + [0] * 26,
-        p4_time_ms=100,
     )
 
     with pytest.raises(DeviceStateStoreError, match="another product/calibration"):

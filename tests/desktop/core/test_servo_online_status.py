@@ -1,14 +1,13 @@
 """Online firmware reports, blocked motors and the sole native coordinate bundle."""
 import struct
 import time
-from unittest.mock import Mock
 import pytest
 from desktop.core.comm_layer import LowerComputerComm
 from desktop.core.data_models import HandModel
 from desktop.core.protocol import (PACKET_TYPE_SERVO_ONLINE_STATUS, ServoOnlineCheck,
                                    parse_servo_online_status_packet)
 from desktop.core.device_state_store import BundleMultiTurnStore
-from desktop.core.calibration_snapshot import read_snapshot
+from desktop.core.calibration_snapshot import auto_mask, manual_fields, read_snapshot
 from _clock_helpers import stamp
 
 
@@ -33,14 +32,12 @@ def test_malformed_online_packet_does_not_become_a_version(payload):
 def test_new_hand_native_bundle_has_no_fabricated_motor_calibration(tmp_path):
     identity = dict(device_id='0000123456789ABC', urdf_repo_path='models/hand.urdf',
                     product_fingerprint=dict(schema_version=2, feedback_mapping_version=4, hardware_map_crc=123))
-    store = BundleMultiTurnStore(tmp_path / 'new.mmcal.json')
+    store = BundleMultiTurnStore(tmp_path / 'new.json')
     saved = store.save(identity=identity, valid_motor_mask=3, logical_abs=[0] * 27)
     assert int(saved['valid_motor_mask'], 0) == 3
     payload = read_snapshot(store.path)
-    assert int(payload['motor_abs_limit_valid_bitmap'], 0) == 0
-    assert not any(payload['joint_calib_results'])
-    assert int(payload['manual_reference_valid_bitmap'], 0) == 0
-    assert 'multiturn_anchor_raw' not in payload
+    assert payload['anchors'] == {'M00': 0, 'M01': 0}
+    assert auto_mask(payload) == manual_fields(payload)[0] == 0
     assert store.load(identity=identity)['logical_abs'] == [0] * 27
 
 
@@ -71,7 +68,7 @@ def test_motor_maintenance_no_longer_returns_a_profile():
 
 def test_new_hand_cannot_create_coordinate_file_without_valid_identity(tmp_path):
     from desktop.core.device_state_store import DeviceStateStoreError
-    store = BundleMultiTurnStore(tmp_path / 'invalid.mmcal.json')
+    store = BundleMultiTurnStore(tmp_path / 'invalid.json')
     with pytest.raises(DeviceStateStoreError):
         store.save(identity={}, valid_motor_mask=1, logical_abs=[0] * 27)
     assert not store.path.exists()

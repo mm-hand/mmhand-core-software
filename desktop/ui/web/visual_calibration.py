@@ -87,7 +87,6 @@ def build(hand, camera, *, opening_from_url=False):
         summary = ui.label().classes('text-xs whitespace-pre-wrap tabular-nums')
     message = ('Reconnect the camera to resume preview. Interrupted recordings must be started again.'
                if opening_from_url else '')
-    next_jitter = 0.
 
     def set_status(text):
         nonlocal message
@@ -97,14 +96,15 @@ def build(hand, camera, *, opening_from_url=False):
     preview_height = 'height:clamp(300px, 42dvh, 540px)'
     with ui.row().classes('w-full items-start gap-3'):
         with ui.column().classes('grow basis-80 gap-1 min-w-0'):
-            ui.label('Left infrared · AprilTag ID').classes('text-sm')
+            ui.label('Left IR · 1 s σ · T (mm) / R (°)').classes('text-sm')
             with ui.element('div').classes('relative w-full bg-black').style(preview_height):
                 image = VisualPreview()
         with ui.column().classes('grow basis-80 gap-1 min-w-0'):
-            ui.label('Gray: Joint Calibration · Light blue: fitted pose').classes('text-sm')
+            ui.label('Gray: live URDF · Joint Calibration | Light blue: visual fit').classes('text-sm')
             scene = ui.scene(grid=False, camera=make_camera(), background_color='#ffffff',
                              width=620, height=460).classes('w-full').style(preview_height)
             view = HandScene(scene)
+            pose_status = ui.label().classes('text-xs')
 
     cells, actions = calibration_table(FINGERS, ('Pos. mm', 'Rot. °'), lambda i: record_one(i))
 
@@ -121,7 +121,7 @@ def build(hand, camera, *, opening_from_url=False):
         if not all(signed_counts(endpoints[0][j], endpoints[0][j], endpoints[1][j]) is not None
                    for i in tips for j in FINGER_JOINTS[i]):
             return None
-        return device, endpoints, hand.calibration_snapshot_path
+        return device, endpoints, snapshot.get('calibration_generation', 0)
 
     def update_row(i, rows, metrics=None):
         def show(col, text, red=False, yellow=False):
@@ -147,7 +147,6 @@ def build(hand, camera, *, opening_from_url=False):
         return coverage
 
     async def choose(name, value):
-        nonlocal next_jitter
         picker = selectors[name]
         if not visible or picker.is_deleted or picker.value != value or value == assigned[name]:
             return
@@ -159,10 +158,7 @@ def build(hand, camera, *, opening_from_url=False):
             picker.set_value(assigned[name])
             set_status('Use each AprilTag ID for only one position.')
             return
-        next_jitter = 0.
         assigned[name] = value
-        if not any(tag is not None for tag in assigned.values()):
-            camera.preview_jitter(owner, ())
         set_status('')
         refresh(current())
 
@@ -170,34 +166,6 @@ def build(hand, camera, *, opening_from_url=False):
         fields = [f"Palm ID: {assigned['Palm']}"] if stream is not None else []
         fields.extend(f'{FINGERS[i]}: {len(session.samples[i])}' for i in sorted(session.samples, reverse=True))
         return '    '.join(fields)
-
-    def preview_text(connected):
-        nonlocal next_jitter
-        if not connected:
-            next_jitter = 0.
-            summary.set_text('Use 50 mm AprilTags on the original mounts.')
-            return 'Connect camera to preview'
-        tags = [tag for tag in assigned.values() if tag is not None]
-        if not tags:
-            summary.set_text('Use 50 mm AprilTags · Hold the hand still to check jitter')
-            return 'Select Palm and fingertip tags'
-        now = monotonic()
-        if now >= next_jitter:
-            values = camera.preview_jitter(owner, tags)
-            next_jitter = now + .2
-
-            def value(tag):
-                if tag is None:
-                    return '--'
-                if tag not in values:
-                    return '…'
-                if values[tag] is None:
-                    return 'Lost'
-                mm, deg = values[tag]
-                return f'{mm:.2f}/{deg:.2f}'
-
-            summary.set_text('    '.join(f'{name}: {value(assigned[name])}' for name in selectors))
-        return 'Jitter (3s RMS) · Translation mm / Rotation ° · Hold still'
 
     def interrupt(text):
         nonlocal stream, session
@@ -217,7 +185,7 @@ def build(hand, camera, *, opening_from_url=False):
     def capture(reference_now):
         nonlocal stream, frame_seq, next_update
         if reference_now != active_reference:
-            interrupt('P4 or Manual Min/Max changed. Record again.')
+            interrupt('P4 or calibration changed. Record again.')
             return
         updated, feedback = hand.read_contact_feedback(stream)
         if updated is None or updated[0] is not stream[0]:
@@ -345,8 +313,12 @@ def build(hand, camera, *, opening_from_url=False):
         set_status('Fitting the recorded poses…')
         refresh(current())
         try:
+            if not reference:
+                return
             changed = {i: samples[i] for i in sorted(dirty)}
             fit = await run.cpu_bound(solve_visual, changed, initial_mappings(*reference[1]))
+            if not reference or current().get('calibration_generation', 0) != reference[2]:
+                return
             if fit is None:
                 set_status('Fit interrupted. Try Solve again.')
                 return
@@ -374,12 +346,14 @@ def build(hand, camera, *, opening_from_url=False):
         if not save.enabled:
             return
         state = hand.get_state_snapshot()
-        if recording_reference(current(), state, samples, _manual(state)) != reference:
-            set_status('Reconnect the same P4 with unchanged Manual Min/Max to save.')
+        snapshot = current()
+        if recording_reference(snapshot, state, samples, _manual(state)) != reference:
+            set_status('Reconnect the same P4 with unchanged calibration to save.')
+            refresh(snapshot)
             return
-        device, endpoints, path = reference
+        device, endpoints, _ = reference
         try:
-            save_contact(path, solution, device_id=device, endpoints=endpoints)
+            save_contact(hand.calibration_snapshot_path, solution, device_id=device, endpoints=endpoints)
         except (OSError, ValueError) as exc:
             set_status(f'Save failed: {exc}')
             return
@@ -394,15 +368,23 @@ def build(hand, camera, *, opening_from_url=False):
         rendered = None
 
     def refresh(snapshot):
-        nonlocal visible, rendered
+        nonlocal visible, rendered, reference, solution
         visible = snapshot is not None
         if not visible:
+            rendered = None
             camera.stop(owner)
             image._props['endpoint'] = ''
             if stream is not None:
                 interrupt('Recording interrupted. Record again.')
             return
 
+        if reference and snapshot.get('calibration_generation', 0) != reference[2]:
+            reference = solution = None
+            samples.clear()
+            dirty.clear()
+            summary.set_text('')
+            restore_rows()
+            set_status('Calibration imported. Record again.')
         running, synced, error, has_preview, ids = camera.snapshot(owner)
         image._props['endpoint'] = f'/visual-preview/{owner}.jpg' if has_preview else ''
         connect.set_text('Disconnect Camera' if running else 'Connect Camera')
@@ -421,20 +403,16 @@ def build(hand, camera, *, opening_from_url=False):
         if running:
             waiting = 'Connecting D435…' if not has_preview else (
                 'D435 connected' if synced else 'Preview only · No usable D435 backend timestamps')
-        hint = preview_text(has_preview) if session is None and not samples else ''
-        if running and not has_preview:
-            hint = ''
         warning = ''
-        if synced and not any(value is not None for value in raw):
-            warning = 'No current encoder feedback'
-        elif synced and assigned['Palm'] is not None and tips and not ready:
+        if synced and assigned['Palm'] is not None and tips and not ready:
             warning = 'Have P4 idle with valid Manual Min/Max'
         if stream is not None:
             missing = [name for name in ('Palm', *(FINGERS[i] for i in session.samples)) if assigned[name] not in ids]
             if missing:
                 warning = 'Recording · Tag lost: ' + ', '.join(missing)
-        live.set_text(' · '.join(part for part in (error or waiting, warning or message, hint if not message else '')
-                                 if part))
+        hint = 'Hold still to check stability' if synced and stream is None and not samples else ''
+        live.set_text(' · '.join(part for part in (error or waiting, warning or message or hint) if part))
+        summary.set_visibility(bool(summary.text))
         locked = stream is not None or solving
         choices = {tag: str(tag) for tag in ids}
         for name, picker in selectors.items():
@@ -459,22 +437,30 @@ def build(hand, camera, *, opening_from_url=False):
         save.set_enabled(solution is not None and not saved and not dirty and not locked
                          and recording_reference(snapshot, state, samples, endpoints) == reference)
 
+        counts = tuple(signed_counts(*values) for values in zip(raw, *endpoints))
+        has_pose = any(c is not None for c in counts)
+        pose_status.set_text('' if has_pose else 'Waiting for joint feedback')
+        pose_status.set_visibility(not has_pose)
         if view.models:
-            counts = tuple(signed_counts(*values) for values in zip(raw, *endpoints))
             fitted = solution if not dirty and reference is not None and reference[:2] == (state.product_fingerprint.get('device_id'), endpoints) else None
             shown = counts, endpoints, id(fitted)
             if shown != rendered:
+                resize = rendered is None
                 rendered = shown
-                mappings = initial_mappings(*endpoints)
+                baseline = initial_mappings(*endpoints)
+                angles = [None if c is None else c * m['k'] + m['b'] for c, m in zip(counts, baseline)]
                 with scene._batch_calls():
-                    view.apply('gray', [None if c is None else c * m['k'] + m['b'] for c, m in zip(counts, mappings)])
+                    if resize:
+                        scene.run_method('resize')
+                    view.show('gray', has_pose)
+                    view.apply('gray', angles)
                     if fitted is not None:
                         if 'fitted' not in view.models:
                             view.add_model('fitted', '#93c5fd', .55)
                         view.set_origins('fitted', fitted['origins'])
                         view.apply('fitted', [None if c is None else c * k + b for c, k, b in zip(counts, fitted['k'], fitted['b'])])
                     if 'fitted' in view.models:
-                        view.show('fitted', fitted is not None)
+                        view.show('fitted', fitted is not None and has_pose)
 
     for name, picker in selectors.items():
         async def on_tag(event, name=name):

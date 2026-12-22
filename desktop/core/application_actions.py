@@ -20,8 +20,9 @@ import threading
 import time
 from uuid import uuid4
 
-from desktop.paths import RUN_DATA_DIR, CALIB_ACTIVE_SNAPSHOT_PATH, CONFIG_DIR, relative_display
+from desktop.paths import RUN_DATA_DIR
 from .angle_mapping import get_spec
+from .calibration_snapshot import manual_fields, validate_identity
 from .calibration_diagnostics import (
     format_calibration_diagnostic, format_calibration_warning, format_calibration_batch_summary,
 )
@@ -90,6 +91,12 @@ def validate_manual_pair(minimum: int, maximum: int) -> int:
     if not 0 < span < 8192:
         raise ValueError('Manual endpoints are equal or reversed. Capture again; endpoints are never swapped automatically.')
     return span
+
+
+def _saved_manual_pairs(bundle):
+    valid, mins, maxs = manual_fields(bundle)
+    return {j: (mins[j], maxs[j]) for j in range(ENCODER_COUNT) if valid & (1 << j)}
+
 
 # 电机不能动的分类：同一套口径用于点击前的拒绝和报错历史，避免两处各写一套文案。
 _READINESS_RULES = (
@@ -220,10 +227,13 @@ class ApplicationActions(IdResetActions):
         self._import_previews = {}
         self._preview_generation = 0
         self._recording_path = ''
-        self._import_operation_id = None
+        self._sync_calibration = False
+        self._calibration_sync = 'OFF'
+        self._calibration_generation = 0
+        self._calibration_replace_mask = 0
+        self._stop_before_connect = 0.0
         self._motor_transactions = {}
         self._joint_transactions = {}
-        self._import_scope = 0
         self.register_calibration_workflow_callback(self._application_calibration_event)
 
     def control_parameter_snapshot(self):
@@ -335,12 +345,17 @@ class ApplicationActions(IdResetActions):
         result = self.submit_operation('Apply Control Parameters', self._synchronize_control_parameters)
         if not result.accepted: self._control_parameter_sync = 'PENDING'
 
-    def open_application(self, *, discover=None, replay_service=None):
+    def open_application(self, *, discover=None, replay_service=None, sync_calibration=False):
         """进程级启动；页面刷新不调用此方法。"""
         with self._application_lock:
             if self._discovery_thread or self._application_closed:
                 return
             self._replay_service = replay_service
+            self._sync_calibration = sync_calibration
+            if sync_calibration:
+                self._calibration_sync = 'PENDING: waiting for P4'
+                if self.is_comm_connected():
+                    self._controller.prepare_calibration_sync()
             if discover is None:
                 from .comm_layer import list_ports
                 discover = list_ports
@@ -374,6 +389,7 @@ class ApplicationActions(IdResetActions):
                     self._poll_p4_reconnect(now)
                     self._reconcile_recording()
                     self._schedule_control_parameter_sync()
+                    self._schedule_calibration_sync()
                     self._application_stop.wait(0.2)
 
             self._discovery_thread = threading.Thread(target=poll, name='mmhand-devices', daemon=True)
@@ -472,13 +488,10 @@ class ApplicationActions(IdResetActions):
 
     def calibration_storage_paths(self):
         try:
-            current = self._controller.calibration_snapshot_path
-        except (ValueError, RuntimeError):
-            current = CALIB_ACTIVE_SNAPSHOT_PATH
-        return dict(current=str(current), default=str(CALIB_ACTIVE_SNAPSHOT_PATH),
-                    data_dir=relative_display(CONFIG_DIR))
-
-
+            path = self.calibration_snapshot_path
+            return {'current': str(path) if path.is_file() else ''}
+        except (OSError, ValueError):
+            return {'current': ''}
 
     def request_task_diagnostics(self, enabled):
         return self.submit_operation('Task Diagnostics Subscription', lambda _: (self.set_task_diag_subscription(bool(enabled)), 'Task diagnostics subscription requested'))
@@ -541,9 +554,11 @@ class ApplicationActions(IdResetActions):
                 self._application_epoch += 1
                 self._controller._applied_output_margins = None
                 self._control_parameter_sync = 'PENDING'
+                if self._sync_calibration:
+                    self._calibration_sync = 'PENDING: waiting for P4 identity and parameters'
             self._manual_drafts.clear()
             self._manual_saved_pairs.clear()
-            self._import_previews.clear()
+            self.clear_calibration_preview()
             return True
 
     def _finish_application_operation(self, operation_id, ok, message, *, phase=None, user_issue=None):
@@ -572,7 +587,7 @@ class ApplicationActions(IdResetActions):
         with self._application_lock:
             if self._application_closed:
                 return OperationResult(False, None, 'Application is shutting down')
-            if not cleanup and (self._application_busy or self._calibration_workflow.is_host_calibration_active() or self._calibration_workflow.is_import_active()):
+            if not cleanup and (self._application_busy or self._calibration_workflow.is_host_calibration_active() or self._manual_transaction_active):
                 return OperationResult(False, None, 'An operation is still finishing. Use STOP to cancel.')
             if requires_device and not self._fresh_application_state():
                 return OperationResult(False, None, 'P4 is disconnected or status data is stale. Check the connection.')
@@ -720,11 +735,9 @@ class ApplicationActions(IdResetActions):
                 self._control_parameter_sync = 'INVALID' if self._control_parameters.error else 'PENDING'
                 saved_pairs = {}
                 try:
-                    from .calibration_snapshot import parse_mask
                     payload = self._calibration_workflow._store.load()
-                    valid = parse_mask(payload.get('manual_reference_valid_bitmap'))
-                    saved_pairs = {j: (payload['manual_reference_min_raw'][j], payload['manual_reference_max_raw'][j])
-                                   for j in range(ENCODER_COUNT) if valid & (1 << j)}
+                    validate_identity(payload, self._controller.calibration_data_identity)
+                    saved_pairs = _saved_manual_pairs(payload)
                 except (OSError, ValueError, KeyError):
                     pass
                 with self._application_lock:
@@ -762,7 +775,7 @@ class ApplicationActions(IdResetActions):
             self._selected_motors = ()
 
         def disconnect(_):
-            while self._calibration_workflow.is_host_calibration_active() or self._calibration_workflow.is_import_active():
+            while self._calibration_workflow.is_host_calibration_active() or self._manual_transaction_active:
                 if self._application_stop.wait(0.01):
                     return False, 'Application is shutting down'
             if tactile:
@@ -861,6 +874,8 @@ class ApplicationActions(IdResetActions):
             False, 'P4 did not reach a stopped maintenance state')
 
     def _prepare_control_switch(self, epoch):
+        if self._calibration_blocked():
+            return False, self._calibration_sync
         ok, message = self._reset_if_latched(epoch, self.get_state_snapshot())
         if not ok:
             return False, message
@@ -877,6 +892,8 @@ class ApplicationActions(IdResetActions):
         return self._synchronize_control_parameters(epoch)
 
     def request_enable(self):
+        if self._calibration_blocked():
+            return OperationResult(False, None, self._calibration_sync)
         joints = self._selected_joints
         if not joints:
             return OperationResult(False, None, 'Select joints before enabling')
@@ -1231,6 +1248,8 @@ class ApplicationActions(IdResetActions):
 
     def request_calibration(self, origin='Motor Calibration'):
         with self._application_lock:
+            if self._calibration_blocked():
+                return OperationResult(False, None, self._calibration_sync)
             if self._application_busy or self._calibration_workflow.is_host_calibration_active():
                 return OperationResult(False, None, 'The current operation is still finishing')
             state = self.get_state_snapshot()
@@ -1290,23 +1309,6 @@ class ApplicationActions(IdResetActions):
         log_session('CALIB', f'{event.phase}: {event.message}')
         self._recorder.event('calibration_phase', source='CALIB', detail=f'{event.phase}: {event.message}')
         with self._application_lock:
-            if self._import_operation_id and event.phase == 'import':
-                # 导入是整包操作。数据已安装但坐标恢复失败时，只报告恢复问题，
-                # 不能把文件范围内所有关节标成校准失败（它们的数据没有被逐个尝试）。
-                installed = bool(event.ok or event.details.get('activated'))
-                for j in range(ENCODER_COUNT):
-                    if installed and self._import_scope & (1 << j):
-                        self._manual_drafts.pop(j, None)
-                        self._joint_transactions.pop(j, None)
-                        self._motor_transactions.pop(j, None)
-                        pair = self._import_manual_pairs.get(j)
-                        if pair is not None:
-                            self._manual_saved_pairs[j] = pair
-                        else:
-                            self._manual_saved_pairs.pop(j, None)
-                self._finish_application_operation(self._import_operation_id, event.ok, event.message, phase='import')
-                self._import_operation_id = None
-                return
             operation_id = self._calibration_operation_id
             if not operation_id:
                 return
@@ -1424,6 +1426,8 @@ class ApplicationActions(IdResetActions):
         return None
 
     def request_direct_enable(self):
+        if self._calibration_blocked():
+            return OperationResult(False, None, self._calibration_sync)
         if not self._selected_motors:
             return OperationResult(False, None, 'Select motors before enabling')
         mask = sum(1 << m for m in self._selected_motors)
@@ -1622,77 +1626,119 @@ class ApplicationActions(IdResetActions):
         return self.submit_operation('Release Selected Tendons', release,
                                      scope=' / '.join(f'J{j:02d}' for j in joints))
 
+    def _calibration_blocked(self):
+        return self._calibration_sync.startswith(('PENDING', 'SYNCING', 'FAILED'))
+
+    def _calibration_identity(self):
+        state = self.get_state_snapshot()
+        if (state.protocol_compatible and self._controller.servo_abs_zero_device_id(state)
+                and self._fresh_application_state()):
+            return self._controller.calibration_data_identity
+        return None
+
+    def _calibration_sync_ready(self):
+        # Called during ACK waits too. Do not take the application or I/O lock here.
+        state = self.get_current_state()
+        return (self._control_parameter_sync.startswith('APPLIED')
+                and self._controller._applied_output_margins is not None
+                and (not self._estop_requested_at or self._estop_requested_at == self._stop_before_connect)
+                and self.is_comm_connected()
+                and getattr(self.comm, '_protocol_compatible', False) and state.protocol_compatible
+                and self._controller.servo_abs_zero_device_id(state) and state.has_system_status_data
+                and 0 <= time.monotonic() - state.received_at('system_status_last_rx_ts') <= 0.6
+                and not state.control_enabled and not state.servo_target_owner
+                and state.system_state in (SYSTEM_STATE_UNCONTROLLABLE, SYSTEM_STATE_IDLE,
+                                           SYSTEM_STATE_READY, SYSTEM_STATE_JOINT_BEYOND_WORKSPACE))
+
+    def _schedule_calibration_sync(self):
+        if not self._sync_calibration or not self._calibration_sync.startswith('PENDING'):
+            return
+        if (self._application_busy or self._manual_transaction_active or self._replay_motion_active
+                or self.ros2_output_armed() or not self._calibration_sync_ready()):
+            return
+        self.submit_operation('Sync Calibrations', self._synchronize_calibration)
+
+    def _synchronize_calibration(self, epoch):
+        comm = self.comm
+        self._calibration_sync = 'SYNCING: applying local calibrations to P4'
+
+        def restore(cancelled):
+            return self._calibration_workflow.restore_calibration(
+                replace_mask=self._calibration_replace_mask,
+                cancelled=lambda: (cancelled() or epoch != self._application_epoch
+                                   or self.comm is not comm or not self._calibration_sync_ready()))
+
+        try:
+            ok, message = self._run_manual_transaction(restore, (False, 'Device is busy'), passive=True)
+        except Exception as exc:
+            ok, message = False, str(exc)
+        with self._application_lock:
+            if epoch != self._application_epoch or self.comm is not comm or not self._calibration_sync_ready():
+                ok, message = False, 'Calibration sync cancelled'
+            if ok:
+                self._calibration_replace_mask = 0
+            else:
+                message = f'FAILED: {message}. Check P4 and reconnect or load again.'
+            self._calibration_sync = ' '.join(message.splitlines())
+            return ok, self._calibration_sync
+
     def clear_calibration_preview(self):
         with self._application_lock:
             self._import_previews.clear()
             self._preview_generation += 1
 
     def request_calibration_preview(self, name, content):
-        self.clear_calibration_preview()
-        generation = self._preview_generation
-        def preview(_):
+        with self._application_lock:
+            self.clear_calibration_preview()
+            generation = self._preview_generation
+
+        def preview(epoch):
             if len(content) > 10_000_000:
                 return False, 'Calibration file exceeds 10 MB'
-            directory = RUN_DATA_DIR / 'imports'
-            directory.mkdir(parents=True, exist_ok=True)
-            path = directory / (uuid4().hex + '.mmcal.json')
-            path.write_bytes(content)
-            try:
-                payload = self.inspect_calibration_snapshot(path)
-            finally:
-                path.unlink(missing_ok=True)
-            token = uuid4().hex
+            data = self._calibration_workflow._store.preview(content, self._calibration_identity())
             with self._application_lock:
-                if generation != self._preview_generation:
+                if generation != self._preview_generation or epoch != self._application_epoch:
                     return False, 'Calibration preview cancelled'
-                self._import_previews.clear()
-                self._import_previews[token] = {'payload': payload, 'name': Path(name).name}
-            return True, 'Calibration validated; confirm Load to P4 to apply'
+                self._import_previews[self._application_busy] = dict(data, name=Path(name).name)
+            return True, 'Calibration validated; confirm Load to save locally'
+
         return self.submit_operation('Inspect Calibration', preview, requires_device=False)
 
     def request_calibration_import(self, token):
+        def load(epoch):
+            def install(cancelled):
+                identity = self._calibration_identity()
+                if cancelled() or epoch != self._application_epoch:
+                    return False, 'Calibration import cancelled'
+                bundle = self._controller.install_calibration_preview(
+                    self._calibration_workflow._store, preview, identity)
+                with self._application_lock:
+                    self._calibration_generation += 1
+                    self._calibration_replace_mask |= preview['joint_mask']
+                    self._calibration_sync = 'PENDING: saved locally; waiting for an idle P4'
+                    self._manual_saved_pairs = _saved_manual_pairs(bundle)
+                    for j in range(ENCODER_COUNT):
+                        if preview['joint_mask'] & (1 << j):
+                            self._manual_drafts.pop(j, None)
+                            self._manual_capture_status.pop(j, None)
+                            self._joint_transactions.pop(j, None)
+                            self._motor_transactions.pop(j, None)
+                return True, 'Calibrations saved locally; P4 sync pending'
+
+            return self._run_manual_transaction(install, (False, 'Device is busy'), passive=True)
+
         with self._application_lock:
             preview = self._import_previews.get(token)
-            state = self.get_state_snapshot()
-            if not preview or self._application_busy or not self._fresh_application_state():
-                return OperationResult(False, None, 'Import requires a validated file and fresh, idle P4 connection')
-            if self._controller._applied_output_margins is None:
-                return OperationResult(False, None, IssueMessage('Control parameters are not applied. Wait for parameter synchronization before loading calibration.', 'HOST_PARAMETERS_PENDING'))
-            operation_id = uuid4().hex[:12]
-            from .calibration_snapshot import parse_mask
-            payload = preview['payload']
-            valid = parse_mask(payload.get('manual_reference_valid_bitmap'))
-            self._import_scope = valid | state.manual_reference_valid_bitmap | parse_mask(payload.get('active_joint_mask'))
-            self._import_manual_pairs = {j: (payload['manual_reference_min_raw'][j], payload['manual_reference_max_raw'][j])
-                for j in range(ENCODER_COUNT) if valid & (1 << j)}
-            self._import_operation_id = self._application_busy = operation_id
-            self._application_operations.append({'operation_id': operation_id, 'name': 'Load Calibration',
-                'time': time.strftime('%H:%M:%S'), 'scope': f"File joints 0x{self._import_scope:06X}",
-                'status': 'RUNNING', 'phase': 'import', 'message': 'Restoring device calibration',
-                'origin': 'Joint Calibration', 'finished_at': None, 'alert_acknowledged': False})
-
-            def start_import():
-                epoch = self._application_epoch
-                switched, message = self._prepare_maintenance_switch(epoch)
-                if not switched:
-                    self._finish_application_operation(operation_id, False, message)
-                    with self._application_lock:
-                        self._import_operation_id = None
-                    return
-                if epoch != self._application_epoch:
-                    self._finish_application_operation(operation_id, False, 'Import cancelled')
-                    with self._application_lock:
-                        self._import_operation_id = None
-                    return
-                if not self.begin_calibration_import(deepcopy(preview['payload']), preview['name']):
-                    self._finish_application_operation(operation_id, False, 'Import transaction is busy')
-                    with self._application_lock:
-                        self._import_operation_id = None
-
-            threading.Thread(target=start_import, name='mmhand-import-prepare', daemon=True).start()
-            return OperationResult(True, operation_id, 'Calibration import started')
+            if not preview:
+                return OperationResult(False, None, 'Select the calibration file again')
+            result = self.submit_operation('Load Calibrations', load, requires_device=False)
+            if result.accepted:
+                self.clear_calibration_preview()
+            return result
 
     def _application_direct(self, targets, epoch, *, relative=False):
+        if self._calibration_blocked():
+            return False, self._calibration_sync
         mask = sum(1 << m for m in targets)
         from .motor_mapping import MOTOR_TO_JOINT_INDEX
         joints = sum(1 << j for j in {MOTOR_TO_JOINT_INDEX[m] for m in targets})
@@ -1739,6 +1785,8 @@ class ApplicationActions(IdResetActions):
 
 
     def request_replay_start(self):
+        if self._calibration_blocked():
+            return OperationResult(False, None, self._calibration_sync)
         joints = self._selected_joints
         if not joints:
             return OperationResult(False, None, 'Select joints explicitly before playing a motion')
@@ -1918,6 +1966,8 @@ class ApplicationActions(IdResetActions):
                 self._calibration_operation_id = None
             snapshot = {
                 'calibration_storage': storage_paths,
+                'calibration_sync': self._calibration_sync,
+                'calibration_generation': self._calibration_generation,
                 'communication': communication, 'device': device, 'problems': problems,
                 'control_parameters': control_parameters,
                 'control_parameter_sync': self._control_parameter_sync,

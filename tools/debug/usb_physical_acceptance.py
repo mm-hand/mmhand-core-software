@@ -28,7 +28,7 @@ def main():
         parser.error('cycles must be positive')
     args.output.mkdir(parents=True, exist_ok=False)
     log = (args.output / 'physical.jsonl').open('w', encoding='utf-8', buffering=1)
-    hand = HandBackend(); hand._save_data = False; hand.open_application()
+    hand = HandBackend(); hand._save_data = False; hand.open_application(sync_calibration=True)
 
     def record(kind, **values):
         row = dict(time=time.time(), kind=kind, **values)
@@ -62,10 +62,17 @@ def main():
             time.sleep(.05)
         else:
             raise RuntimeError('connect did not finish')
-        snapshot = hand._calibration_workflow.inspect_snapshot(Path(hand.calibration_storage_paths()['current']))
-        ok, message = hand._controller.load_calibration_snapshot(snapshot)
-        if not ok:
-            raise RuntimeError(message)
+        end = time.monotonic() + 30
+        while time.monotonic() < end:
+            snapshot = hand.application_snapshot(include_curves=False)
+            status = snapshot['calibration_sync']
+            if status.startswith(('EMPTY', 'FAILED')):
+                raise RuntimeError(status)
+            if status.startswith('APPLIED') and not snapshot['busy']:
+                break
+            time.sleep(.05)
+        else:
+            raise RuntimeError('Calibration sync timed out')
         end = time.monotonic() + 12
         while time.monotonic() < end:
             state = hand.get_state_snapshot()

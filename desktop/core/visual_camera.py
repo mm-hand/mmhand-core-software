@@ -3,7 +3,7 @@
 职责：双目 AprilTag 位姿、左图标注和相机生命周期。
 禁止依赖：不操作机械手，不导入 UI。
 """
-from collections import Counter, deque
+from collections import Counter, defaultdict, deque
 from contextlib import closing
 from dataclasses import dataclass
 from threading import Condition, Event, Thread
@@ -69,42 +69,70 @@ def _detect(image, detector):
     return corners, ids
 
 
-def _unique_corners(corners, ids, selected):
+def _unique_corners(corners, ids):
     counts = Counter(ids)
-    return {tag: corner for tag, corner in zip(ids, corners) if counts[tag] == 1 and tag in selected}
+    return {tag: corner for tag, corner in zip(ids, corners) if counts[tag] == 1}
 
 
-def _left_preview(left, detector):
-    corners, ids = _detect(left, detector)
-    draw = cv2.cvtColor(left, cv2.COLOR_GRAY2BGR)
-    if ids:
-        cv2.aruco.drawDetectedMarkers(draw, corners)
+def _left_preview(left, corners, ids, jitter):
     height, width = left.shape
     if width > PREVIEW_WIDTH:
-        draw = cv2.resize(draw, (PREVIEW_WIDTH, round(height * PREVIEW_WIDTH / width)),
+        left = cv2.resize(left, (PREVIEW_WIDTH, round(height * PREVIEW_WIDTH / width)),
                           interpolation=cv2.INTER_AREA)
-    h, w = draw.shape[:2]
+    h, w = left.shape
+    draw = cv2.cvtColor(left, cv2.COLOR_GRAY2BGR)
     font = cv2.FONT_HERSHEY_SIMPLEX
-    for tag, corner in zip(ids, corners):
-        x, y = np.rint(corner.reshape(4, 2).mean(axis=0) * (w / width, h / height)).astype(int)
+    cyan = (255, 255, 0)
+
+    def write(text, origin, scale, color):
+        cv2.putText(draw, text, origin, font, scale, (0, 0, 0), 3, cv2.LINE_AA)
+        cv2.putText(draw, text, origin, font, scale, color, 1, cv2.LINE_AA)
+
+    scale = np.float32((w / width, h / height))
+    marks = [corner.reshape(4, 2) * scale for corner in corners]
+    occupied = [cv2.boundingRect(points) for points in marks]
+    for tag, (x, y, dx, dy) in zip(ids, occupied):
+        cx, cy = x + dx // 2, y + dy // 2
         text = f'id={tag}'
-        (tw, th), base = cv2.getTextSize(text, font, .5, 2)
-        origin = (max(3, min(x - tw // 2, w - tw - 3)), max(th + 3, min(y + th // 2, h - base - 3)))
-        cv2.putText(draw, text, origin, font, .5, (0, 0, 0), 5, cv2.LINE_AA)
-        cv2.putText(draw, text, origin, font, .5, (0, 255, 0), 2, cv2.LINE_AA)
-    ok, jpeg = cv2.imencode('.jpg', draw, [cv2.IMWRITE_JPEG_QUALITY, 72])
-    return jpeg.tobytes() if ok else b'', ids, corners
+        (tw, th), base = cv2.getTextSize(text, font, .36, 1)
+        write(text, (max(2, min(cx - tw // 2, w - tw - 2)), max(th + 2, min(cy + th // 2, h - base - 2))),
+              .36, (0, 255, 0))
+
+        value = jitter.get(tag)
+        t, r = ('T --', 'R --') if value is None else (f'T {value[0]:.2f}', f'R {value[1]:.2f}')
+        tw = max(cv2.getTextSize(line, font, .43, 1)[0][0] for line in (t, r))
+        # Prefer a free side, then above/below for crowded or edge tags.
+        u, v = max(3, min(cx - tw // 2, w - tw - 3)), max(3, min(cy - 15, h - 33))
+        slots = [(x + dx + 7, v), (x - tw - 7, v), (u, y - 37), (u, y + dy + 7)]
+        slots = [(a, b) for a, b in slots if 3 <= a <= w - tw - 3 and 3 <= b <= h - 33]
+
+        def overlaps(slot):
+            a, b = slot
+            return sum(a < i + m + 6 and i < a + tw + 6 and b < j + n + 6 and j < b + 36
+                       for i, j, m, n in occupied)
+
+        a, b = min(slots, key=overlaps, default=(u, 3))
+        occupied.append((a, b, tw, 30))
+        write(t, (a, b + 10), .43, cyan)
+        write(r, (a, b + 25), .43, (0, 160, 255))
+
+    # Keep the actual refined vertices on top, with four fractional bits.
+    for points in marks:
+        fixed = np.rint(points * 16).astype(np.int32)
+        cv2.polylines(draw, [fixed], True, cyan, 1, cv2.LINE_AA, shift=4)
+        for point in fixed:
+            cv2.circle(draw, point, 4 * 16, (0, 0, 0), -1, cv2.LINE_AA, shift=4)
+            cv2.circle(draw, point, 3 * 16, (0, 255, 255), -1, cv2.LINE_AA, shift=4)
+    ok, jpeg = cv2.imencode('.jpg', draw, [cv2.IMWRITE_JPEG_QUALITY, 82,
+                                         cv2.IMWRITE_JPEG_SAMPLING_FACTOR, cv2.IMWRITE_JPEG_SAMPLING_FACTOR_444])
+    return jpeg.tobytes() if ok else b''
 
 
-def _stereo_poses(left, right, rig, detector, palm):
-    corners, ids = _detect(right, detector)
-    matched = _unique_corners(corners, ids, left)
-    if palm is not None and (palm not in matched or len(matched) < 2):
-        return {}
+def _stereo_poses(pairs, rig):
     poses = {}
-    for tag, corner in matched.items():
+    for tag, (left, right) in pairs.items():
         try:
-            T = stereo_pose(left[tag].reshape(4, 2).astype(float), corner.reshape(4, 2).astype(float), rig)
+            T = stereo_pose(left.reshape(4, 2).astype(float), right.reshape(4, 2).astype(float), rig)
         except (ValueError, cv2.error):
             continue
         if T is not None:
@@ -198,8 +226,7 @@ def _pose_rms(poses):
 
 
 class _Jitter:
-    def __init__(self, now):
-        self.started = now
+    def __init__(self):
         self.samples = deque()
 
     def add(self, now, pose):
@@ -207,26 +234,21 @@ class _Jitter:
             self.samples.clear()
             self.started = now
         self.samples.append((now, pose))
-        while self.samples[0][0] < now - 3:
+        while self.samples[0][0] < now - 1:
             self.samples.popleft()
-
-    def window(self, now):
-        last = self.samples[-1][0] if self.samples else self.started
-        if now - last >= .5:
-            return None
-        if now - self.started < 3:
-            return ()
-        return tuple(pose for stamp, pose in self.samples if stamp >= now - 3)
+        if now - self.started >= 1:
+            return _pose_rms([pose for _, pose in self.samples])
+        return None
 
 
 class VisualCamera:
-    """One tab owns the stream. A null palm in a tracking task means preview only."""
+    """One tab owns the stream. Recording filters poses, never the preview."""
 
     def __init__(self):
         self._ready, self._stop = Condition(), Event()
         self._owner = self._thread = None
-        self._tracking = self._pending = None
-        self._jitter = {}
+        self._recording = self._pending = None
+        self._jitter = (0., {})
         self._sequence = 0
         self._frames = deque(maxlen=90)
         self._ids = set()
@@ -277,36 +299,18 @@ class VisualCamera:
         with self._ready:
             return self._preview if self._running(owner) else None
 
-    def preview_jitter(self, owner, tags):
-        """Track selected IDs independently. Missing keys warm up, None means lost."""
-        selected = frozenset(tags)
-        with self._ready:
-            if not self._running(owner) or (self._tracking and self._tracking[0] is not None):
-                return {}
-            now = time.monotonic()
-            if selected != self._jitter.keys():
-                self._tracking = (None, selected) if selected else None
-                self._pending = None
-                self._jitter = {tag: self._jitter.get(tag) or _Jitter(now) for tag in selected}
-            windows = {tag: history.window(now) for tag, history in self._jitter.items()}
-        return {tag: None if rows is None else _pose_rms(rows)
-                for tag, rows in windows.items() if rows is None or rows}
-
     def begin_recording(self, owner, palm, tips):
         with self._ready:
             if not self._running(owner) or not self._synced:
                 return None
-            self._tracking = (palm, frozenset((palm, *tips)))
-            self._jitter.clear()
-            self._pending = None
+            self._recording = (palm, frozenset((palm, *tips)))
             self._frames.clear()
             return self._sequence
 
     def end_recording(self, owner):
         with self._ready:
             if owner == self._owner:
-                self._tracking = self._pending = None
-                self._jitter.clear()
+                self._recording = None
 
     def frames(self, owner, after):
         with self._ready:
@@ -314,23 +318,25 @@ class VisualCamera:
 
     def _fit_poses(self):
         try:
-            detector = _tag_detector()
+            histories = defaultdict(_Jitter)
             while True:
                 with self._ready:
                     self._ready.wait_for(lambda: self._stop.is_set() or self._pending is not None)
                     if self._stop.is_set():
                         return
-                    tracking, sequence, stamp, received, hits, right, rig = self._pending
+                    recording, sequence, stamp, received, pairs, rig = self._pending
                     self._pending = None
-                poses = _stereo_poses(hits, right, rig, detector, tracking[0])
+                poses = _stereo_poses(pairs, rig)
+                values = {tag: histories[tag].add(received, pose) for tag, pose in poses.items()}
                 with self._ready:
-                    if self._tracking is not tracking or self._stop.is_set():
-                        continue
-                    if tracking[0] is None:
-                        for tag, pose in poses.items():
-                            self._jitter[tag].add(received, pose)
-                    else:
-                        self._frames.append(VisualFrame(sequence, stamp, poses))
+                    if self._stop.is_set():
+                        return
+                    self._jitter = received, values
+                    if recording is not None and recording is self._recording:
+                        palm, selected = recording
+                        rows = {tag: pose for tag, pose in poses.items() if tag in selected}
+                        if palm in rows and len(rows) > 1:
+                            self._frames.append(VisualFrame(sequence, stamp, rows))
         except Exception as exc:
             with self._ready:
                 self._error = str(exc)
@@ -344,30 +350,32 @@ class VisualCamera:
             with closing(_real_frames(self._stop)) as frames:
                 for left, right, rig, stamp in frames:
                     with self._ready:
-                        tracking = self._tracking
+                        recording = self._recording
                     received = time.monotonic()
-                    jpeg, ids, corners = _left_preview(left, detector)
+                    corners, ids = _detect(left, detector)
+                    hits = _unique_corners(corners, ids)
+                    pairs = {}
+                    if hits and stamp is not None and right is not None:
+                        other = _unique_corners(*_detect(right, detector))
+                        pairs = {tag: (hits[tag], other[tag]) for tag in hits.keys() & other.keys()}
                     with self._ready:
                         if self._stop.is_set():
                             break
                         self._sequence += 1
                         sequence = self._sequence
-                        self._synced = stamp is not None
+                        self._synced = stamp is not None and right is not None
                         self._ids.update(ids)
+                        last, values = self._jitter
+                        # Queue only owned corner arrays, never SDK frame buffers.
+                        self._pending = (recording, sequence, stamp, received, pairs, rig) if pairs else None
+                        if pairs:
+                            self._ready.notify()
+                    # A recent solve cannot vouch for a missing or ambiguous pair in this frame.
+                    jitter = {tag: values[tag] for tag in pairs.keys() & values.keys()} if received - last < .5 else {}
+                    jpeg = _left_preview(left, corners, ids, jitter)
+                    with self._ready:
                         if jpeg:
                             self._preview = (sequence, jpeg)
-                    if tracking is None or stamp is None or right is None:
-                        continue
-                    palm, selected = tracking
-                    hits = _unique_corners(corners, ids, selected)
-                    if not hits or (palm is not None and (palm not in hits or len(hits) < 2)):
-                        continue
-                    # OpenCV owns the corners, but the SDK reuses its frame buffers.
-                    task = (tracking, sequence, stamp, received, hits, right.copy(), rig)
-                    with self._ready:
-                        if self._tracking is tracking and not self._stop.is_set():
-                            self._pending = task
-                            self._ready.notify()
         except Exception as exc:  # Show SDK errors without exiting the console.
             with self._ready:
                 if not self._error:
@@ -375,8 +383,8 @@ class VisualCamera:
         finally:
             with self._ready:
                 self._stop.set()
-                self._tracking = self._pending = None
-                self._jitter.clear()
+                self._recording = self._pending = None
+                self._jitter = (0., {})
                 self._ready.notify_all()
             if poses.ident is not None:
                 poses.join()

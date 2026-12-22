@@ -8,9 +8,9 @@ from pathlib import Path
 
 import pytest
 
+from _bundle_helpers import add_auto
 from desktop.core import angle_mapping
-from desktop.core.calibration_snapshot import seal_snapshot
-from desktop.core.protocol import ENCODER_COUNT, MOTOR_COUNT
+from desktop.core.calibration_snapshot import empty_snapshot, get_joint, seal_snapshot
 from desktop.paths import DEFAULT_URDF_PATH, ROBOT_MODEL_PATH
 from tools.generate_robot_model import normalize_limit_deg
 
@@ -91,53 +91,22 @@ def test_endpoint_mapping_round_trip_without_calib_snapshot(monkeypatch, tmp_pat
         assert math.degrees(angle_mapping.calibrated_to_urdf(idx, calib_max)) == pytest.approx(urdf_max)
 
 
-def test_auto_raw_endpoints_must_match_the_fixed_conversion(tmp_path):
-    version, crc = angle_mapping.urdf_manual_scaled_mapping_metadata()
-    results = [{} for _ in range(21)]
-    results[14] = {
-        "success": True,
-        "mappingVersion": version,
-        "urdfConfigCrc": crc,
-        "startEncoder": 6398,
-        "tightEncoder": 10598,
-        "autoMinRaw": 9986,
-        "autoMaxRaw": 5786,
-        "angleMin": angle_mapping.get_spec(14).urdf_range_deg[0],
-        "angleMax": angle_mapping.get_spec(14).urdf_range_deg[1],
-        "currentMinDeg": angle_mapping.get_spec(14).urdf_range_deg[0],
-        "currentMaxDeg": angle_mapping.get_spec(14).urdf_range_deg[1],
-    }
-    snapshot = tmp_path / "bad_snapshot.json"
-    def write_current_snapshot():
-        payload = seal_snapshot({
-            "format": "mmhand_calibration_bundle",
-            "schema_version": 7,
-            "active_joint_mask": 1 << 14,
-            "active_motor_mask": 1 << 18,
-            "motor_abs_limit_valid_bitmap": 1 << 18,
-            "motor_abs_limit_min": [0] * MOTOR_COUNT,
-            "motor_abs_limit_max": [0] * MOTOR_COUNT,
-            "manual_reference_valid_bitmap": (1 << ENCODER_COUNT) - 1,
-            "manual_reference_min_raw": [0] * ENCODER_COUNT,
-            "manual_reference_max_raw": [1] * ENCODER_COUNT,
-            "joint_calib_results": results,
-        })
-        snapshot.write_text(json.dumps(payload), encoding="utf-8")
+def test_valid_auto_selects_static_urdf_range_not_the_measured_span(tmp_path):
+    path = tmp_path / 'hand.json'
+    data = empty_snapshot()
+    get_joint(data, 13, create=True)['manual'] = dict(min_raw=100, max_raw=5000)
+    auto = add_auto(data, 14, M18=[100, 300, 600])['auto']
+    auto['b'] += .5
+    path.write_text(json.dumps(seal_snapshot(data)), encoding='utf-8')
+    assert angle_mapping.load_calibrated_ranges(path) == {14: angle_mapping.get_spec(14).urdf_range_deg}
 
-    write_current_snapshot()
-
-    assert 14 not in angle_mapping.load_calibrated_ranges(snapshot)
-
-    results[14]["autoMinRaw"] = 6398
-    results[14]["autoMaxRaw"] = 10598
-    write_current_snapshot()
-    assert angle_mapping.load_calibrated_ranges(snapshot)[14] == pytest.approx(
-        angle_mapping.get_spec(14).urdf_range_deg
-    )
+    auto['manual_crc'] ^= 1
+    path.write_text(json.dumps(seal_snapshot(data)), encoding='utf-8')
+    assert angle_mapping.load_calibrated_ranges(path) == {}
 
 
-def test_identity_free_mapping_does_not_read_legacy_global_calibration(monkeypatch):
+def test_identity_free_mapping_does_not_read_calibration(monkeypatch):
     def reject_read(*args, **kwargs):
-        raise AssertionError("legacy calibration must not be read without device identity")
-    monkeypatch.setattr(angle_mapping.Path, "read_text", reject_read)
+        raise AssertionError("calibration must not be read without device identity")
+    monkeypatch.setattr(angle_mapping, "read_snapshot", reject_read)
     assert angle_mapping.load_calibrated_ranges() == {}

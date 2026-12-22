@@ -56,6 +56,31 @@ This is the only GUI: Qt pages, compatibility helpers and Qt-only tests were
 removed and are not coming back. Core control, communications, calibration,
 ROS2 and replay stay independent of UI.
 
+## Load Calibrations
+
+Joint and Motor Calibration share **Load Calibrations**. Choose a V8 JSON file,
+check **Replace** and **Clear**, then click **Load**. This saves on the PC first.
+The GUI syncs the latest calibration when the matching P4 is online, idle and
+has confirmed its control parameters. It does not enable motion or clear STOP.
+If sync fails, inspect the error and reconnect or load again.
+
+Each finger with calibration data replaces that **entire** finger, including
+missing joints and its motors' recovery anchors. A Manual-only index finger
+replaces J12–15 and M15–19; it inherits no previous motor or kinematic results.
+Other fingers are untouched. Only transfer a complete finger with its own motors
+at the same joint and motor IDs. A file containing Manual data for all five
+fingers replaces all five, even if it contains only one automatic calibration.
+
+The single active file is `calibration_YYYYMMDD_HHmm.json` in `MMHAND_DATA_DIR`
+(default `desktop/resources/config`). Previous calibrations go to `backups/`.
+Position-only refreshes do not rotate the file or create backups. V7 files are
+not migrated. V8 stores `identity`, `fingers`, `anchors` and an integrity digest.
+Each joint can contain `manual`, `kinematics` (k, b, xyz in m, rpy in rad) and
+`auto` (its own accepted mapping, measured endpoints, Manual CRC and motor LUTs).
+Limits are rebuilt from the LUTs and current margins. Anchors are trusted motor
+positions, not motion targets. Re-establish coordinates if the motor could have
+turned a full revolution or moved against the release direction while unpowered.
+
 ## Page roles and control handover
 
 - Joint Calibration captures Manual Min/Max, loads a calibration bundle and
@@ -86,17 +111,23 @@ ROS2 and replay stay independent of UI.
   Stopping, deleting an in-page trajectory, clearing optional calibration, or
   closing the page does not remove previously written batches.
 - Visual Calibration needs a D435 and `python -m pip install pyrealsense2` in the
-  console's Python environment. Use 50 mm AprilTag 36h11 black borders on the
-  original mounts, with the same print orientation. Connect Camera, select the
-  palm and any fingertips by their visible IDs, and Start Recording with P4 idle
+  console's Python environment. Use the `URDF_FOR_CALIBRATION_1` palm and fingertip
+  mounts. Center each AprilTag 36h11 in the recess with its original orientation.
+  The black border measures **50 mm** across, not the 70 mm plate width. The print
+  fills the 0.5 mm recess flush with the rim. Record new samples after changing mounts.
+  Connect Camera, select the palm and any fingertips by their visible IDs,
+  and Start Recording with P4 idle
   after Joint Calibration. Move the selected fingers slowly by hand, then Stop
   Recording and Solve. The D435 uses only the two infrared streams at
   848×480 (30 FPS), falling back to 640×480 (30 or 15 FPS). The browser fetches
   one left IR preview JPEG at a time, at most 512 pixels wide.
   Both eyes must detect the same unique ID. The worker triangulates the four
   full-resolution corners and refines the pose against both images (2 px RMS
-  limit per eye). Hold still to check 3 s RMS jitter in left-camera coordinates
-  (mm / degrees). Recording requires the palm and at least one selected tip.
+  limit per eye). The left image shows the four measured yellow corners, a cyan
+  outline and the tag ID. Hold still to check each tag's last second of motion:
+  T is the norm of the three translation standard deviations (mm), R the angular
+  RMS about the mean orientation (degrees). `--` means warming up or no valid
+  stereo pair. Recording requires the palm and at least one selected tip.
   Both streams need valid D435 `backend_timestamp` values (Unix milliseconds on
   Windows) within 12 ms of each other. Otherwise only the left preview is available.
   A reload returns to Visual Calibration without reopening the camera or recording.
@@ -117,14 +148,22 @@ ROS2 and replay stay independent of UI.
   stores the finger, camera timestamp `t_s` (Unix seconds), signed encoder counts
   and `palm_T_tip`, a 4×4 fingertip Tag pose in the palm Tag frame, with position
   in metres. No images are saved. An interruption leaves completed batches on disk.
+  `PALM_TAG` and `TIP_TAG` in `desktop/core/visual_calibration.py` store the fixed
+  tag poses relative to the palm and each fingertip link, not the printed IDs.
+  To recover the fingertip link in the palm link frame, compose
+  `PALM_TAG @ palm_T_tip @ inverse(TIP_TAG)`. Solve runs this relation in reverse:
+  it predicts the tag pose from the hand model and compares it with the recording.
+  Save stores fitted joint parameters, not the fixed mounts.
 - Contact and Visual share projected LM. Both fit translation, two joint-axis
   tilt components and encoder gain and offset. The joint origin is corrected
   in its local frame. Save stores the fitted joints on this PC. The last save for a
   joint wins. Motor Calibration applies only values accepted by its existing
   mapping checks. Clear Optional Calibration on the Contact page clears both
   methods' saved results without commanding motors.
-- Motor Calibration runs the host automatic calibration and shows Auto
-  Min/Max/Span plus return-offset/travel-shortfall diagnostics.
+- Motor Calibration runs host automatic calibration and shows Auto Min/Max/Span
+  and diagnostics. Both Joint and Motor Calibration have **Release Selected Tendons**
+  and **Release All Tendons**. Each confirmed release unwinds another 1500 counts,
+  invalidates the affected motor calibration and anchors, and keeps Manual pairs.
 - Feedback Control and Direct Control own one control mode each. Pressing
   `ENABLE Selected` on the target page performs the P4 ownership handover; tabs
   only change the view. The top-right button is `■ STOP` while running and

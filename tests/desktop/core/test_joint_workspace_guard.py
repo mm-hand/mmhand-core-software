@@ -604,7 +604,7 @@ def test_rejected_joint_command_does_not_preempt_direct_mode_or_queue(
     elif blocked_by == "maintenance":
         backend._manual_transaction_active = True
     elif blocked_by == "import":
-        backend._calibration_workflow._import_worker_active = True
+        backend._calibration_sync = 'PENDING: calibration saved locally'
     else:
         source = "Replay:expired-token"
         kwargs["motion_token"] = 123

@@ -1,12 +1,14 @@
 """Console transactions, cancellation and recording lifecycle with simulated hardware."""
 
 from _clock_helpers import live_status_feedback, stamp
+import json
 import threading
 import time
 from unittest.mock import ANY, Mock
 import pytest
 from _conftest_support import wait_operation
 from desktop.core.hand_backend import HandBackend
+from desktop.core.calibration_snapshot import atomic_write_snapshot, empty_snapshot, get_joint, seal_snapshot
 from desktop.core.calibration_workflow import CalibrationWorkflowEvent
 from desktop.core.core_logic import ManualPrepareResult
 from desktop.core.comm_layer import LowerComputerComm
@@ -374,7 +376,6 @@ def test_release_selected_tendons_freezes_only_selected_joint_motors(hand, monke
 
 @pytest.mark.parametrize(('joints', 'previous_mask'), [((12,), 0x60), ((16, 17, 18, 19, 20), 0)])
 def test_release_explains_wrong_p4_bundle_without_resetting_motors(hand, monkeypatch, joints, previous_mask):
-    from desktop.core.calibration_snapshot import _empty_v7_snapshot, atomic_write_snapshot
     from desktop.core.protocol import HOST_PROTOCOL_VERSION
 
     controller = hand._controller
@@ -385,7 +386,7 @@ def test_release_explains_wrong_p4_bundle_without_resetting_motors(hand, monkeyp
     }
     controller._servo_rebase_zero_capture_mask = previous_mask
     path = controller.calibration_snapshot_path
-    atomic_write_snapshot(path, dict(_empty_v7_snapshot(), device_id='000080F1B2D06BA5'))
+    atomic_write_snapshot(path, empty_snapshot({'device_id': '000080F1B2D06BA5'}))
     original = path.read_bytes()
     monkeypatch.setattr(hand, '_prepare_maintenance_switch', lambda _: (True, ''))
     hand._selected_joints = joints
@@ -398,7 +399,7 @@ def test_release_explains_wrong_p4_bundle_without_resetting_motors(hand, monkeyp
     assert issue['code'] == 'HOST_CALIBRATION_DEVICE_MISMATCH'
     assert issue['title'] == 'Load a calibration bundle for the connected P4'
     assert '000080F1B2D0B931' in issue['detail'] and '000080F1B2D06BA5' in issue['detail']
-    assert any('Load Joint & Motor Calibration' in step for step in issue['steps'])
+    assert any('Load Calibrations' in step for step in issue['steps'])
     assert not hand._motor_transactions
     assert path.read_bytes() == original
     controller.comm.send_command.assert_not_called()
@@ -473,7 +474,8 @@ def test_joint_workspace_badge_and_motor_limit_reach(hand):
 def test_manual_transaction_blocks_other_motion_owners(hand):
     hand._manual_transaction_active = True
     assert not hand.begin_replay_motion()[0]
-    assert not hand.begin_calibration_import({})
+    hand._import_previews['verified'] = {'joint_mask': 1}
+    assert not hand.request_calibration_import('verified').accepted
     assert not hand.begin_calibration_workflow(joint_mask=1, motor_mask=3)
     assert not hand.set_active_scope(3, 1, True)
     hand._manual_transaction_active = False
@@ -501,18 +503,27 @@ def test_stop_does_not_wait_for_scope_ack(hand, monkeypatch):
     hand._controller.start.assert_not_called()
     assert hand.get_control_mode() == ControlMode.DIRECT_MOTOR
 
-def test_import_full_manual_scope_resets_confirmations_outside_auto_scope(hand, monkeypatch):
-    monkeypatch.setattr(hand._controller, 'wait_for_multiturn_recovery', Mock(return_value=(True, 'recovered')))
-    monkeypatch.setattr('desktop.core.calibration_workflow.validate_calibration_snapshot_for_load', lambda _: None)
-    monkeypatch.setattr(hand._calibration_workflow._store, 'activate', Mock())
-    monkeypatch.setattr(hand._controller, 'load_calibration_snapshot', lambda _: (True, 'readback OK'))
-    hand._manual_drafts = {0: {'min': 12000}, 1: {'min': 13000}, 2: {'min': 14000}}
-    payload = dict(active_joint_mask=1, active_motor_mask=3, manual_reference_valid_bitmap=3,
-                   manual_reference_min_raw=[12000] * 21, manual_reference_max_raw=[11000] * 21)
-    hand._import_previews['token'] = dict(name='test.json', payload=payload)
-    assert wait_operation(hand, hand.request_calibration_import('token'))['status'] == 'SUCCESS'
-    assert set(hand._manual_drafts) == {2}
-    assert hand._manual_saved_pairs[1] == (12000, 11000)
+def _preview(hand):
+    payload = empty_snapshot({'device_id': '000080F1B2D06BA5'})
+    get_joint(payload, 1, create=True)['manual'] = dict(min_raw=100, max_raw=5000)
+    result = hand.request_calibration_preview('test.json', json.dumps(seal_snapshot(payload)).encode())
+    assert wait_operation(hand, result)['status'] == 'SUCCESS'
+    return result.operation_id
+
+
+def test_load_offline_resets_only_replaced_finger_and_consumes_token(hand, monkeypatch):
+    monkeypatch.setattr(hand, 'is_comm_connected', lambda: False)
+    hand._manual_drafts = {0: {'min': 12000}, 1: {'min': 13000}, 20: {'min': 14000}}
+    assert hand.application_snapshot()['calibration_generation'] == 0
+    token = _preview(hand)
+    assert wait_operation(hand, hand.request_calibration_import(token))['status'] == 'SUCCESS'
+    assert set(hand._manual_drafts) == {20}
+    assert hand._manual_saved_pairs[1] == (100, 5000)
+    snapshot = hand.application_snapshot()
+    assert snapshot['calibration_generation'] == 1
+    assert snapshot['calibration_storage']['current'] == str(hand.calibration_snapshot_path)
+    assert snapshot['calibration_sync'].startswith('PENDING')
+    assert not hand.request_calibration_import(token).accepted
 
 def test_max_first_and_repeated_same_end_require_the_other_end(hand, monkeypatch):
     writer = Mock(return_value=True)
@@ -563,55 +574,29 @@ def test_stop_bypasses_real_manual_backend_transaction_lock(hand, monkeypatch):
     assert wait_operation(hand, result)['status'] == 'FAILED'
     assert hand._manual_drafts[0]['status'] == 'CANCELLED'
 
-def test_preview_only_validates_and_bad_new_file_clears_old_token(hand, monkeypatch, tmp_path):
-    monkeypatch.setattr('desktop.core.application_actions.RUN_DATA_DIR', tmp_path)
-    inspect = Mock(return_value={'active_joint_mask': 1, 'active_motor_mask': 3})
-    activate = Mock()
-    monkeypatch.setattr(hand, 'inspect_calibration_snapshot', inspect)
-    monkeypatch.setattr(hand._calibration_workflow._store, 'activate', activate)
-    wait_operation(hand, hand.request_calibration_preview('test.mmcal.json', b'{}'))
-    assert len(hand._import_previews) == 1
-    activate.assert_not_called()
-    inspect.side_effect = ValueError('bad integrity')
+def test_preview_only_validates_and_bad_new_file_clears_old_token(hand):
+    token = _preview(hand)
+    snapshot = hand.application_snapshot()
+    preview = snapshot['import_preview']
+    assert set(preview) == {'name', 'token', 'replace', 'clear'}
+    assert preview['token'] == token and preview['name'] == 'test.json'
+    assert preview['replace'] and all(isinstance(s, str) for s in preview.values())
+    assert not snapshot['calibration_storage']['current']
     assert wait_operation(hand, hand.request_calibration_preview('bad.json', b'{}'))['status'] == 'FAILED'
     assert not hand._import_previews
-    assert not list((tmp_path / 'imports').glob('*.json'))
+    assert not hand.request_calibration_import(token).accepted
+    assert not hand.calibration_snapshot_path.exists()
 
-@pytest.mark.parametrize('ok', [False, True])
-def test_import_activates_only_after_readback_and_resets_only_file_scope(hand, monkeypatch, ok):
-    monkeypatch.setattr(hand._controller, 'wait_for_multiturn_recovery', Mock(return_value=(True, 'recovered')))
-    monkeypatch.setattr('desktop.core.calibration_workflow.validate_calibration_snapshot_for_load', lambda _: None)
-    activate = Mock()
-    monkeypatch.setattr(hand._calibration_workflow._store, 'activate', activate)
-    monkeypatch.setattr(hand._controller, 'load_calibration_snapshot', lambda _: (ok, 'readback result'))
-    hand._manual_drafts = {0: {'min': 12000}, 1: {'min': 13000}}
-    hand._import_previews['token'] = dict(name='test.json', payload={'active_joint_mask': 1, 'active_motor_mask': 3})
-    result = hand.request_calibration_import('token')
-    assert wait_operation(hand, result)['status'] == ('SUCCESS' if ok else 'FAILED')
-    assert activate.call_count == int(ok)
-    assert (0 not in hand._manual_drafts) == ok
-    assert 1 in hand._manual_drafts
-    if not ok:
-        # 整包加载失败时没有关节被实际尝试；不能把关节标成校准失败。
-        assert hand.application_snapshot()['joints'][0]['joint_quality'] == ['PENDING']
-        assert 0 not in hand._joint_transactions
 
-def test_cancelled_import_remains_busy_until_worker_leaves_and_never_activates(hand, monkeypatch):
-    monkeypatch.setattr('desktop.core.calibration_workflow.validate_calibration_snapshot_for_load', lambda _: None)
-    entered, release, activate = threading.Event(), threading.Event(), Mock()
-    def load(_):
-        entered.set(); assert release.wait(2)
-        return True, 'read back'
-    monkeypatch.setattr(hand._controller, 'load_calibration_snapshot', load)
-    monkeypatch.setattr(hand._calibration_workflow._store, 'activate', activate)
-    hand._import_previews['token'] = dict(name='test.json', payload={'active_joint_mask': 1, 'active_motor_mask': 3})
-    result = hand.request_calibration_import('token')
-    assert entered.wait(1)
-    hand.stop_motion()
-    assert not hand.request_enable().accepted
-    release.set()
-    assert wait_operation(hand, result)['status'] == 'FAILED'
-    activate.assert_not_called()
+def test_local_save_failure_retains_drafts_and_does_not_trigger_sync(hand, monkeypatch):
+    token = _preview(hand)
+    hand._manual_drafts = {0: {'min': 12000}}
+    monkeypatch.setattr(hand._controller, 'install_calibration_preview', Mock(side_effect=OSError('disk full')))
+    assert wait_operation(hand, hand.request_calibration_import(token))['status'] == 'FAILED'
+    assert hand._manual_drafts == {0: {'min': 12000}}
+    assert hand._calibration_generation == 0
+    assert hand._calibration_sync == 'OFF'
+    assert not hand.calibration_snapshot_path.exists()
 
 class Recorder:
     def __init__(self):

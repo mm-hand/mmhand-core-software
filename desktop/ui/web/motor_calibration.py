@@ -9,7 +9,7 @@
 """
 from nicegui import ui
 from .common import (FINGERS, finger_cards, selection, label, show, quality, table, set_rows, joint_label, display_joints,
-                     maintenance_allowed, maintenance_button, auto_span, select_all_and_request, encoder_badge,
+                     calibration_toolbar, auto_span, select_all_and_request, encoder_badge,
                      motor_badge)
 
 
@@ -26,20 +26,15 @@ def detail_text(row, limits='—'):
     ])
 
 
-def build(hand, act, load_calibration):
+def build(hand, act, load_calibration, confirm):
     refreshers = []
 
     def request():
         return hand.request_calibration(origin='Motor Calibration')
 
-    with ui.row().classes('page-toolbar'):
-        ui.button('Load Joint & Motor Calibration', on_click=load_calibration)
-        calibrate = maintenance_button(ui.button(
-            'Calibrate Selected', on_click=lambda: act(request)))
-        calibrate_all = maintenance_button(ui.button(
-            'Calibrate All', on_click=lambda: act(lambda: select_all_and_request(
-                hand, 'selected_joints', request))))
-        selected = label()
+    toolbar = calibration_toolbar(hand, load_calibration, confirm,
+        ('Calibrate Selected', lambda: act(request)),
+        ('Calibrate All', lambda: act(lambda: select_all_and_request(hand, 'selected_joints', request))))
     with finger_cards():
         for name, indices in FINGERS:
             with ui.card().classes('w-full'):
@@ -78,10 +73,8 @@ def build(hand, act, load_calibration):
                         info.set_text(detail_text(row, limits))
                     refreshers.append(refresh)
     def refresh(snapshot):
-        calibrate.set_enabled(maintenance_allowed(snapshot))
-        calibrate_all.set_enabled(maintenance_allowed(snapshot))
         chosen = set(snapshot['selected_joints'])
-        selected.set_text(f"Selected: {len(chosen)} joints / {sum(m['joint'] in chosen for m in snapshot['motors'])} motors")
+        toolbar(snapshot, f"Selected: {len(chosen)} joints / {sum(m['joint'] in chosen for m in snapshot['motors'])} motors")
         for update in refreshers:
             update(snapshot)
     return refresh

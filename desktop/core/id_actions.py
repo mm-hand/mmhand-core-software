@@ -128,8 +128,7 @@ class IdResetActions:
             return OperationResult(False, None, 'No motors were found')
 
         def renumber(epoch):
-            from .calibration_snapshot import invalidate_calibration_snapshot_scope
-            from .motor_mapping import MOTOR_TO_JOINT_INDEX
+            from .calibration_snapshot import joint_mask_for_motor_mask
             controller = self._controller
             comm = self.comm
             current_scan = self.id_reset_snapshot()['motor']
@@ -161,10 +160,8 @@ class IdResetActions:
                         raise ValueError(f'Target ID {identifier} is occupied on BUS{bus}')
 
                 affected = sum(1 << identifier for identifier in {i for _, old, new in planned for i in (old, new) if i < 27})
-                joints = sum(1 << j for j in {MOTOR_TO_JOINT_INDEX[m] for m in range(27) if affected & (1 << m)})
+                joints = joint_mask_for_motor_mask(affected)
                 if affected:
-                    invalidate_calibration_snapshot_scope(controller.calibration_snapshot_path, motor_mask=affected,
-                                                          joint_mask=joints, reason='servo_id_reset')
                     controller._invalidate_coordinate_anchors(affected, 'servo_id_reset', self.get_state_snapshot())
                     with self._application_lock:
                         for joint in range(21):

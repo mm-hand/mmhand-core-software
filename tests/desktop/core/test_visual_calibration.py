@@ -11,7 +11,9 @@ from desktop.paths import DEFAULT_URDF_PATH
 from desktop.core import contact_calibration as contact, visual_camera
 from desktop.core.communication.feedback_history import FeedbackFrame
 from desktop.core.kinematics import Kinematics
-from desktop.core.visual_calibration import VisualRecording, solve_visual, tag_predictions
+from desktop.core.visual_calibration import (
+    FINGERS, PALM_TAG, TIP_TAG, VisualRecording, solve_visual, tag_predictions,
+)
 from desktop.core.visual_camera import CORNERS, VisualFrame, _pair_time, stereo_pose
 
 
@@ -64,35 +66,49 @@ def _images(tag=17, bit_errors=0):
 
 def test_preview_marks_ids_and_stereo_uses_only_unique_pairs():
     left, right, rig, detector = _images()
-    jpeg, ids, corners = visual_camera._left_preview(left, detector)
+    corners, ids = visual_camera._detect(left, detector)
+    jpeg = visual_camera._left_preview(left, corners, ids, {})
     preview = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
     width = visual_camera.PREVIEW_WIDTH
     assert preview.shape[:2] == (round(left.shape[0] * width / left.shape[1]), width)
     assert np.any(preview[:, :, 0] != preview[:, :, 1])
     selected = {17, 42}
     assert set(ids) == selected
-    hits = visual_camera._unique_corners(corners, ids, selected)
-    poses = visual_camera._stereo_poses(hits, right, rig, detector, 17)
+    hits = visual_camera._unique_corners(corners, ids)
+    other = visual_camera._unique_corners(*visual_camera._detect(right, detector))
+    pairs = {tag: (hits[tag], other[tag]) for tag in selected}
+    poses = visual_camera._stereo_poses(pairs, rig)
     assert set(poses) == selected
     # Preview can track a single tag, but still requires both eyes.
-    tip = {42: hits[42]}
-    assert set(visual_camera._stereo_poses(tip, right, rig, detector, None)) == {42}
-    assert visual_camera._stereo_poses(tip, np.full_like(right, 255), rig, detector, None) == {}
-    assert visual_camera._stereo_poses(tip, right, rig, detector, 17) == {}
+    assert set(visual_camera._stereo_poses({42: pairs[42]}, rig)) == {42}
     np.testing.assert_allclose(poses[17][:3, 3], [0, 0, .43], atol=.004)
-    assert visual_camera._stereo_poses(hits, np.full_like(right, 255), rig, detector, 17) == {}
-    assert set(visual_camera._unique_corners((*corners, corners[0]), (*ids, ids[0]), selected)) == selected - {ids[0]}
+    assert set(visual_camera._unique_corners((*corners, corners[0]), (*ids, ids[0]))) == selected - {ids[0]}
 
 
 @pytest.mark.parametrize('background', [0, 255])
-def test_green_id_and_outline_on_scaled_preview(monkeypatch, background):
-    corners = np.float32([[[320, 140], [528, 140], [528, 340], [320, 340]]])
-    monkeypatch.setattr(visual_camera, '_detect', lambda *_: ([corners], (42,)))
-    jpeg, *_ = visual_camera._left_preview(np.full((480, 848), background, np.uint8), None)
+def test_preview_marks_refined_corners_and_moves_labels_at_edges(monkeypatch, background):
+    corners = np.float32([[[320.6, 140.3], [528.2, 146.7], [512.5, 340.8], [320.4, 328.2]]])
+    text = {}
+    put = cv2.putText
+    def trace(image, label, origin, font, scale, color, *args):
+        text[label] = origin, color
+        return put(image, label, origin, font, scale, color, *args)
+    monkeypatch.setattr(cv2, 'putText', trace)
+    left = np.full((480, 848), background, np.uint8)
+    edge = corners + np.float32((305, 0))
+    jpeg = visual_camera._left_preview(left, [corners, edge], (42, 7), {42: (.124, 1.789)})
     image = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
     b, g, r = cv2.split(image[125:165, 220:292])
-    assert np.count_nonzero((g > 180) & (b < 100) & (r < 100)) > 50
+    assert np.count_nonzero((g > 150) & (b < 100) & (r < 100)) > 20
     assert np.count_nonzero((g < 60) & (b < 60) & (r < 60)) > 50
+    for x, y in np.rint(corners[0] * (512 / 848, 290 / 480)).astype(int):
+        b, g, r = image[y, x]
+        assert b < 70 and min(g, r) > 180
+    assert text['T 0.12'][1] == (255, 255, 0) and text['R 1.79'][1] == (0, 160, 255)
+    # The gap between the tags is too narrow for the first label. Keep it off both tags.
+    x = text['T 0.12'][0][0]
+    assert x == text['R 1.79'][0][0] and 0 < x < 193
+    assert text['T --'][0][0] == text['R --'][0][0] < 377
 
 
 def test_jitter_rms_wraparound_and_independent_loss():
@@ -101,30 +117,26 @@ def test_jitter_rms_wraparound_and_independent_loss():
     for pose, angle in [(a, 179.), (b, -179.)]:
         pose[:3, :3] = cv2.Rodrigues(np.array([0., 0., np.deg2rad(angle)]))[0]
     assert visual_camera._pose_rms([a, b]) == pytest.approx((5., 1.))
-    histories = [visual_camera._Jitter(0.) for _ in range(6)]
-    for i in range(25):
-        for history in histories:
-            history.add(i / 8, b if i == 0 else a)
-    assert histories[0].window(2.9) == ()
-    assert len(histories[0].window(3.)) == 25
-    for history in histories[1:]:
-        history.add(3.25, a)
-        assert visual_camera._pose_rms(history.window(3.5)) == pytest.approx((0., 0.), abs=2e-6)
-    assert histories[0].window(3.5) is None
-    histories[0].add(3.6, a)
-    assert histories[0].window(3.6) == ()
+    one, two = visual_camera._Jitter(), visual_camera._Jitter()
+    for i in range(4):
+        for history in (one, two):
+            assert history.add(i / 4, b if i == 0 else a) is None
+    assert one.add(1., a) == pytest.approx(visual_camera._pose_rms([b, a, a, a, a]))
+    assert one.add(1.25, a) == pytest.approx((0., 0.), abs=2e-6)
+    assert two.add(1.25, a) is None  # Exactly .5 s since its last pose.
 
 
 @pytest.mark.parametrize('bit_errors', [0, 1, 2])
 def test_palm_tag_corrects_at_most_one_bit(bit_errors):
     left, right, rig, detector = _images(tag=0, bit_errors=bit_errors)
-    _, ids, corners = visual_camera._left_preview(left, detector)
+    corners, ids = visual_camera._detect(left, detector)
     expected = {0, 42} if bit_errors < 2 else {42}
     assert set(ids) == expected
-    hits = visual_camera._unique_corners(corners, ids, {0, 42})
-    poses = visual_camera._stereo_poses(hits, right, rig, detector, 0)
-    assert set(poses) == (expected if bit_errors < 2 else set())
-    if poses:
+    hits = visual_camera._unique_corners(corners, ids)
+    other = visual_camera._unique_corners(*visual_camera._detect(right, detector))
+    poses = visual_camera._stereo_poses({tag: (hits[tag], other[tag]) for tag in hits}, rig)
+    assert set(poses) == expected
+    if 0 in poses:
         np.testing.assert_allclose(poses[0][:3, 3], [0, 0, .43], atol=.004)
 
 
@@ -202,15 +214,20 @@ def test_recording_uses_latest_owned_pair_without_blocking_preview(monkeypatch, 
             yield n, right, None, float(n)
             consumed.put(n)
 
-    def fit(left, right, _rig, _detector, palm):
+    def fit(pairs, _rig):
         if not fits:
             entered.set()
             assert release.wait(3)
-        fits.append((palm, left, int(right[0, 0])))
-        return dict.fromkeys(left, np.eye(4))
+        fits.append(pairs)
+        return dict.fromkeys(pairs, np.eye(4))
+
+    def detect(image, _detector):
+        n = image if isinstance(image, int) else int(image[0, 0])
+        return (n, n, n), (17, 42, 99)
 
     monkeypatch.setattr(visual_camera, '_real_frames', frames)
-    monkeypatch.setattr(visual_camera, '_left_preview', lambda n, _: (bytes([n]), (17, 42, 99), (n, n, n)))
+    monkeypatch.setattr(visual_camera, '_detect', detect)
+    monkeypatch.setattr(visual_camera, '_left_preview', lambda n, *_: bytes([n]))
     monkeypatch.setattr(visual_camera, '_stereo_poses', fit)
     camera = visual_camera.VisualCamera()
     owner = 'preview-owner'
@@ -223,13 +240,10 @@ def test_recording_uses_latest_owned_pair_without_blocking_preview(monkeypatch, 
     try:
         assert camera.start(owner)
         send(1)
-        assert not fits and not camera.frames(owner, 0)
-        if restart == 'preview':
-            assert camera.preview_jitter(owner, [42]) == {}
-        else:
+        assert entered.wait(2)
+        if restart != 'preview':
             assert camera.begin_recording(owner, 17, [42]) == 1
         send(2)
-        assert entered.wait(2)
         send(3)
         send(4)
         assert not fits and not camera.frames(owner, 0)
@@ -239,14 +253,14 @@ def test_recording_uses_latest_owned_pair_without_blocking_preview(monkeypatch, 
             assert camera.begin_recording(owner, 17, [99]) == 4
             send(5)
         release.set()
-        expected = [5] if restart else [2, 4]
+        expected = [5] if restart else [4]
         until = time.monotonic() + 2
         while len(camera.frames(owner, 0)) < len(expected) and time.monotonic() < until:
             time.sleep(.005)
         rows = camera.frames(owner, 0)
         assert [(f.sequence, f.stamp) for f in rows] == [(n, float(n)) for n in expected]
-        assert fits == [(None, {42: 2}, 2) if restart == 'preview' else (17, {17: 2, 42: 2}, 2),
-                        (17, {17: 5, 99: 5}, 5) if restart else (17, {17: 4, 42: 4}, 4)]
+        assert fits == [dict.fromkeys((17, 42, 99), (n, n)) for n in (1, *expected)]
+        assert set(rows[0].poses) == {17, 99 if restart else 42}
         assert camera.frames('another-tab', 0) == ()
         camera.end_recording(owner)
         send(6 if restart else 5)
@@ -304,6 +318,36 @@ def test_visual_recording_drops_bad_timing_or_feedback_per_finger():
     assert len(capture.samples[3]) == 1 and not capture.samples[4]
     with pytest.raises(ValueError, match='Encoder clock reset'):
         capture.observe([_encoder(8, 90, 100.06)], [])
+
+
+def test_flush_tag_centers_and_detector_axes_match_calibration_urdf():
+    # URDF_FOR_CALIBRATION_1: center on the rim plane, not the recessed floor.
+    np.testing.assert_allclose(PALM_TAG[:3, 3] * 1000, [5.526, -59.043, 53.775], atol=.01)
+    np.testing.assert_allclose(TIP_TAG[:3, 3] * 1000, [-.022, 64.945, 9.402], atol=.01)
+    np.testing.assert_allclose(PALM_TAG[:3, :3], [[-1, 0, 0], [0, 0, -1], [0, -1, 0]], atol=1e-6)
+    c, s = np.cos(np.deg2rad(12)), np.sin(np.deg2rad(12))
+    np.testing.assert_allclose(TIP_TAG[:3, :3], [[-1, 0, 0], [0, -c, -s], [0, -s, c]], atol=1e-6)
+    np.testing.assert_allclose(np.abs(CORNERS[:, :2]), .025)
+
+
+@pytest.mark.parametrize('finger, tip_number, zero_mm', [
+    ('Thumb', 1, [85.078, 34.775, 154.698]),
+    ('Index', 2, [45.871, -186.088, -6.333]),
+    ('Middle', 3, [21.571, -186.088, -6.333]),
+    ('Ring', 4, [-2.129, -186.088, -6.333]),
+    ('Little', 5, [-27.267, -172.707, -6.333]),
+])
+def test_tag_predictions_recover_straight_and_bent_links(finger, tip_number, zero_mm):
+    model = Kinematics(DEFAULT_URDF_PATH)
+    geometry = contact._geometry_from_mappings(contact.initial_mappings())
+    angles = np.array([[0.] * 21, [5., 25., 45., 20.] * 5 + [30.]])
+    counts = (angles - geometry[:, 6]) / geometry[:, 5]
+    observed = tag_predictions(model, geometry, counts, FINGERS.index(finger))
+    # Independent FK reference: desktop joint zeros with the six CAD fixed mounts.
+    np.testing.assert_allclose(observed[0, :3, 3] * 1000, zero_mm, atol=.01)
+    links = model.link_transforms(angles, link_names=('link_left_palm_1', f'link_finger_tip_{tip_number}'))
+    recovered = PALM_TAG @ observed @ np.linalg.inv(TIP_TAG)
+    np.testing.assert_allclose(recovered, np.linalg.solve(links[:, 0], links[:, 1]), atol=1e-12)
 
 
 def test_visual_fit_is_projected_and_improves_independent_end_of_trajectory():

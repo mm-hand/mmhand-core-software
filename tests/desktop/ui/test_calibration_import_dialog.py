@@ -1,11 +1,14 @@
-"""The calibration import dialog reports failed validation instead of freezing at 'Validating…'."""
+"""Only the JSON validated for this dialog can be loaded."""
 import asyncio
 import time
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 from nicegui import ui
+import pytest
 
-from test_native_pages import page
+from test_native_pages import click, page
+from desktop.core.application_actions import OperationResult
 from desktop.ui.browser_view import build_page
 
 
@@ -14,21 +17,26 @@ def console(page):
     build_page(hand)
     timer = next(element for element in client.elements.values() if isinstance(element, ui.timer)
                  and getattr(element.callback, '__qualname__', '') == 'build_page.<locals>.refresh')
-    dialog = next(element for element in client.elements.values() if isinstance(element, ui.dialog)
-                  and not element._props.get('persistent')
-                  and any(isinstance(child, ui.label) and child.text == 'Load Joint & Motor Calibration'
-                          for child in element.default_slot.children[0].default_slot.children))
-    info = next(element for element in client.elements.values() if isinstance(element, ui.label)
-                and element.text == 'Choose a calibration file to validate.')
-    load = next(element for element in client.elements.values() if isinstance(element, ui.button)
-                and element.text == 'Load to P4')
-    upload = next(element for element in client.elements.values() if isinstance(element, ui.upload))
-    return hand, timer.callback, dialog, info, load, upload
+    entries = [e for e in client.elements.values() if isinstance(e, ui.button) and e.text == 'Load Calibrations']
+    assert len(entries) == 2
+    click(entries[0])
+    dialog, = [e for e in client.elements.values() if isinstance(e, ui.dialog) and e.value]
+    buttons = {e.text: e for e in dialog.descendants() if isinstance(e, ui.button)}
+    assert list(buttons) == ['Choose JSON', 'Cancel', 'Load']
+    assert not buttons['Load'].enabled
+    upload, = [e for e in dialog.descendants() if isinstance(e, ui.upload)]
+    return SimpleNamespace(hand=hand, refresh=timer.callback, dialog=dialog, entries=entries,
+                           cancel=buttons['Cancel'], load=buttons['Load'], upload=upload)
+
+
+def labels(view):
+    return [e.text for e in view.dialog.descendants() if isinstance(e, ui.label) and e.visible and e.text]
 
 
 def upload_file(upload, name, content):
     async def read():
         return content
+    upload._begin_upload_handlers[0]()
     asyncio.run(upload._upload_handlers[0](SimpleNamespace(file=SimpleNamespace(name=name, read=read))))
 
 
@@ -44,24 +52,79 @@ def wait_for_inspect(hand, timeout=5.0):
 
 
 def test_failed_inspect_shows_error_and_keeps_load_disabled(page):
-    hand, refresh, dialog, info, load, upload = console(page)
-    dialog.open()
-    upload_file(upload, 'broken.mmcal.json', b'not json')
-    operation = wait_for_inspect(hand)
+    view = console(page)
+    upload_file(view.upload, 'broken.json', b'not json')
+    operation = wait_for_inspect(view.hand)
     assert operation['status'] == 'FAILED'
-    refresh()
-    assert info.text.startswith('Validation failed:')
-    assert operation['message'] in info.text
-    assert not load.enabled
+    view.refresh()
+    assert 'Validation failed: ' + operation['message'] in labels(view)
+    assert not view.load.enabled
 
 
-def test_successful_preview_still_shows_file_and_enables_load(page):
-    hand, refresh, dialog, info, load, upload = console(page)
-    hand._import_previews['token-1'] = {'name': 'hand.mmcal.json', 'payload': {
-        'saved_at_host_time': 1785258110.0, 'hand_profile': 'v2',
-        'active_joint_mask': '0x000F000F', 'active_motor_mask': '0x01F0001F',
-        'manual_reference_valid_bitmap': '0x001FFFFF'}}
-    dialog.open()
-    refresh()
-    assert info.text.startswith('File: hand.mmcal.json')
-    assert load.enabled
+def preview(view, clear=''):
+    snapshot = view.hand.application_snapshot()
+    view.hand.application_snapshot = lambda **_: snapshot
+    view.hand.request_calibration_preview = Mock(return_value=OperationResult(True, 'inspect', ''))
+    view.hand.request_calibration_import = Mock(return_value=OperationResult(True, 'save', ''))
+    upload_file(view.upload, 'index.json', b'{}')
+    view.hand.request_calibration_preview.assert_called_once_with('index.json', b'{}')
+    snapshot['import_preview'] = dict(token='inspect', name='index.json', replace='Index · J12–15 · M15–19', clear=clear)
+    operation = dict(operation_id='inspect', name='Inspect Calibration', status='RUNNING')
+    snapshot['operations'] = [operation]
+    view.refresh()
+    assert not view.load.enabled
+    operation['status'] = 'SUCCESS'
+    view.refresh()
+    assert view.load.enabled
+    return snapshot
+
+
+@pytest.mark.parametrize('clear', ['', 'J14–15 · Auto · Anchors'])
+def test_both_entries_show_only_filenames_and_scope_then_load_offline(page, tmp_path, clear):
+    current = tmp_path / 'calibration_20261219_0824.json'
+    page[0].calibration_storage_paths = lambda: {'current': str(current)}
+    view = console(page)
+    assert labels(view) == ['Load Calibrations', 'Current  —']
+    click(view.cancel)
+    current.write_text('{}')
+    click(view.entries[1])
+    assert view.dialog.value
+    snapshot = preview(view, clear)
+    assert labels(view) == ['Load Calibrations', 'Current  ' + current.name, 'index.json',
+                            'Replace  Index · J12–15 · M15–19' + ('\nClear  ' + clear if clear else '')]
+    click(view.load)
+    view.hand.request_calibration_import.assert_called_once_with('inspect')
+    assert not view.load.enabled and view.dialog.value
+    snapshot['operations'].append(dict(operation_id='save', name='Load Calibrations', status='SUCCESS'))
+    snapshot['import_preview'] = None
+    view.refresh()
+    assert not view.dialog.value
+
+
+def test_replacement_and_expired_uploads_cannot_load_a_previous_preview(page):
+    view = console(page)
+    snapshot = preview(view)
+    view.upload._begin_upload_handlers[0]()
+    view.refresh()
+    assert not view.load.enabled and 'index.json' not in labels(view)
+    view.hand.request_calibration_preview.return_value = OperationResult(False, None, 'Invalid JSON')
+    upload_file(view.upload, 'index.json', b'bad')
+    view.refresh()
+    assert not view.load.enabled and 'Validation failed: Invalid JSON' in labels(view)
+    preview(view)
+    snapshot['import_preview']['token'] = 'another-client'
+    click(view.load)  # A different preview arrived between refresh and click.
+    view.hand.request_calibration_import.assert_not_called()
+    assert not view.load.enabled
+    assert any('expired' in text for text in labels(view))
+
+
+def test_failed_save_is_reported_in_the_open_dialog(page):
+    view = console(page)
+    snapshot = preview(view)
+    click(view.load)
+    snapshot['operations'].append(dict(operation_id='save', name='Load Calibrations',
+                                       status='FAILED', message='Disk full'))
+    view.refresh()
+    assert view.dialog.value and view.cancel.enabled and not view.load.enabled
+    assert 'Load failed: Disk full' in labels(view)

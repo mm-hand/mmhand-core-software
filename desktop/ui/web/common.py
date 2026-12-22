@@ -182,6 +182,33 @@ def select_all_and_request(hand, key, request):
     return request() if result.accepted else result
 
 
+def calibration_toolbar(hand, load_calibration, confirm, *actions):
+    warning = (' tendons by another 1500 counts. Their motor calibration and multi-turn anchors '
+               'will be reset. Stop motion first.')
+    with ui.row().classes('page-toolbar'):
+        load = ui.button('Load Calibrations', on_click=load_calibration)
+        buttons = [maintenance_button(ui.button(name, on_click=action)) for name, action in actions]
+        buttons.append(maintenance_button(ui.button('Release Selected Tendons', on_click=lambda: confirm(
+            "Release only the selected joints'" + warning, hand.request_release_rope))))
+        buttons.append(maintenance_button(ui.button('Release All Tendons', on_click=lambda: confirm(
+            "Release all joints'" + warning, lambda: select_all_and_request(
+                hand, 'selected_joints', hand.request_release_rope)))))
+        for button in buttons:
+            button.disable()
+    status = label()
+
+    def refresh(snapshot, counts):
+        allowed = maintenance_allowed(snapshot)
+        load.set_enabled(allowed or (snapshot.get('communication') == 'Disconnected' and not snapshot.get('busy')))
+        for button in buttons:
+            button.set_enabled(allowed)
+        code, _, detail = snapshot.get('calibration_sync', '').partition(': ')
+        sync = {'PENDING': 'Sync pending', 'SYNCING': 'Syncing…', 'APPLIED': 'Synced',
+                'FAILED': f'Sync failed: {detail}'}.get(code)
+        status.set_text(f'{counts} · {sync}' if sync else counts)
+    return refresh
+
+
 def selection(hand, key, indices, text):
     syncing = [False]
     def changed(event):

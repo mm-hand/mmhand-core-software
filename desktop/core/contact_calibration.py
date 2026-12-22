@@ -8,19 +8,20 @@ from __future__ import annotations
 
 import math
 import struct
+import xml.etree.ElementTree as ET
 from functools import lru_cache
 
 import numpy as np
 
-from desktop.paths import CALIB_ACTIVE_SNAPSHOT_PATH
+from desktop.paths import DEFAULT_URDF_PATH
 
-from .angle_mapping import get_spec
-from .calibration_snapshot import CalibrationSnapshotStore, parse_mask, snapshot_write_transaction
+from .angle_mapping import JOINT_SPECS, get_spec
+from .calibration_snapshot import (
+    CalibrationSnapshotStore, _trim, atomic_write_snapshot, get_joint, snapshot_write_transaction,
+)
 from .kinematics import Kinematics, decompose_origin
 from .tactile_geometry import SENSOR_LINKS, module_points
 
-# 保留活动标定包的既有字段，供接触和视觉标定共用。
-CONTACT_KEY = "contact_calibration"
 ENCODER_MODULO = 16384
 
 # 接触判定旋钮：点云最近点间隙在真接触时约 0.2–1.5 mm，margin 吸收离散化偏差。
@@ -306,33 +307,32 @@ def relabel_lut(result, old_k, old_b, new_k, new_b):
 
 
 def save_contact(snapshot_path, solution, *, device_id=None, endpoints=None):
-    """Merge fitted joints into the shared optional calibration fields."""
+    """Save only the fitted joints, shared by Contact and Visual Calibration."""
     store = CalibrationSnapshotStore(snapshot_path)
     names = solution["names"]
-    joints = solution.get("joints", range(len(names)))
-    base_k = solution.get("base_k", solution["k"])
-    base_b = solution.get("base_b", solution["b"])
+    urdf = None
     entries = {}
-    for index in joints:
+    for index in solution.get("joints", range(len(names))):
         name = names[index]
-        k, b = float(solution["k"][index]), float(solution["b"][index])
-        origin = solution["origins"].get(name) or {}
-        if not np.isfinite([k, b, *origin.get("xyz", ()), *origin.get("rpy", ())]).all():
-            raise ValueError(f"Non-finite optional calibration for {name}")
-        entries[name] = dict(k=k, b=b, base_k=float(base_k[index]), base_b=float(base_b[index]), **origin)
+        origin = solution["origins"].get(name)
+        if origin is None:
+            # A fitted joint with zero geometric correction keeps its exact URDF angles.
+            if urdf is None:
+                urdf = ET.parse(DEFAULT_URDF_PATH)
+            node = urdf.find(f"joint[@name='{name}']/origin")
+            origin = {key: list(map(float, node.get(key, '0 0 0').split())) for key in ('xyz', 'rpy')}
+        entries[index] = dict(k=float(solution["k"][index]), b=float(solution["b"][index]),
+                              xyz=origin["xyz"], rpy=origin["rpy"])
     with snapshot_write_transaction():
         bundle = store.load()
-        if device_id is not None and bundle.get("device_id") != device_id:
+        if device_id is not None and bundle["identity"]["device_id"] != device_id:
             raise ValueError("Active calibration belongs to a different P4")
-        if endpoints is not None:
-            valid = parse_mask(bundle.get("manual_reference_valid_bitmap"))
-            low = bundle["manual_reference_min_raw"]
-            high = bundle["manual_reference_max_raw"]
-            if any(not valid & (1 << j) or (low[j], high[j]) != (endpoints[0][j], endpoints[1][j])
-                   for j in joints):
+        for j, fitted in entries.items():
+            entry = get_joint(bundle, j, create=True)
+            if endpoints is not None and entry.get("manual") != dict(min_raw=endpoints[0][j], max_raw=endpoints[1][j]):
                 raise ValueError("Active calibration Manual Min/Max does not match this recording")
-        bundle[CONTACT_KEY] = (bundle.get(CONTACT_KEY) or {}) | entries
-        store.activate(bundle)
+            entry["kinematics"] = fitted
+        atomic_write_snapshot(store.path, bundle)
 
 
 def clear_contact(snapshot_path):
@@ -341,22 +341,30 @@ def clear_contact(snapshot_path):
         if not store.exists():
             return
         bundle = store.load()
-        if bundle.pop(CONTACT_KEY, None) is not None:
-            store.activate(bundle)
+        changed = False
+        for joint in JOINT_SPECS:
+            if get_joint(bundle, joint).pop("kinematics", None) is not None:
+                changed = True
+        if changed:
+            _trim(bundle)
+            atomic_write_snapshot(store.path, bundle)
+
+
+def _kinematics(bundle):
+    for joint, spec in JOINT_SPECS.items():
+        if item := get_joint(bundle, joint).get("kinematics"):
+            yield spec.urdf_joint_name, item
 
 
 def contact_mappings(payload):
     """Motor Calibration 用：{urdf_joint_name: (k, b)}。"""
-    return {name: (float(item["k"]), float(item["b"]))
-            for name, item in (payload.get(CONTACT_KEY) or {}).items()}
+    return {name: (item["k"], item["b"]) for name, item in _kinematics(payload)}
 
 
 def active_origins():
     """Hand 页用：从活动标定包读几何修正；没有就返回空。"""
     try:
-        bundle = CalibrationSnapshotStore(CALIB_ACTIVE_SNAPSHOT_PATH).load()
+        bundle = CalibrationSnapshotStore().load()
     except (OSError, ValueError):
         return {}
-    return {name: {"xyz": item["xyz"], "rpy": item["rpy"]}
-            for name, item in (bundle.get(CONTACT_KEY) or {}).items()
-            if "xyz" in item and "rpy" in item}
+    return {name: {"xyz": item["xyz"], "rpy": item["rpy"]} for name, item in _kinematics(bundle)}

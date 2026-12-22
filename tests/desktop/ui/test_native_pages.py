@@ -49,7 +49,7 @@ def test_every_native_page_builds_and_refreshes_unknown_feedback(page, name):
         'Joint Calibration': lambda: joint_calibration.build(hand, act, load, confirm),
         'Contact Calibration (optional)': lambda: contact_view.build(hand, act),
         visual_view.PAGE: lambda: visual_view.build(hand, VisualCamera()),
-        'Motor Calibration': lambda: motor_calibration.build(hand, act, load),
+        'Motor Calibration': lambda: motor_calibration.build(hand, act, load, confirm),
         'Feedback Control': lambda: feedback_control.build(hand, act),
         'Direct Control': lambda: direct_control.build(hand, act, confirm),
         'Replay': lambda: replay.build(hand, act), 'Curves': lambda: plots.build(),
@@ -238,7 +238,7 @@ def test_finger_joint_labels_and_order(page, name):
     hand, client = page
     builders = {
         'Joint Calibration': lambda: joint_calibration.build(hand, Mock(), Mock(), Mock()),
-        'Motor Calibration': lambda: motor_calibration.build(hand, Mock(), Mock()),
+        'Motor Calibration': lambda: motor_calibration.build(hand, Mock(), Mock(), Mock()),
         'Feedback Control': lambda: feedback_control.build(hand, Mock()),
         'Replay': lambda: replay.build(hand, Mock()),
     }
@@ -565,7 +565,7 @@ def test_joint_page_has_no_manual_save_buttons_or_progress_panels(page):
     joint_calibration.build(hand, Mock(), Mock(), Mock())
     labels = [e.text for e in client.elements.values() if isinstance(e, ui.button)]
     assert labels.count('Set Min') == labels.count('Set Max') == 21
-    assert 'Load Joint & Motor Calibration' in labels
+    assert 'Load Calibrations' in labels
     assert all(word not in ' '.join(labels) for word in ('Retry', 'Write Modified', 'Validate', 'Install', 'Read back'))
 
 def test_shell_has_one_stop_default_recording_and_exact_navigation(page):
@@ -651,32 +651,22 @@ def test_visual_connect_waits_for_first_frame_and_tag_selection(page):
     refresh(snapshot)
     preview, = (e for e in client.elements.values() if isinstance(e, visual_view.VisualPreview))
     assert not preview._props['endpoint']
-    assert 'Left infrared · AprilTag ID' in label_texts(client)
+    assert 'Left IR · 1 s σ · T (mm) / R (°)' in label_texts(client)
     camera.snapshot.return_value = (True, True, '', True, (0, 1))
     refresh(snapshot)
     assert preview._props['endpoint'].startswith('/visual-preview/')
     assert any('D435 connected' in text for text in label_texts(client))
-    camera.preview_jitter.assert_not_called()
     palm = next(e for e in client.elements.values() if isinstance(e, ui.select) and e._props['label'] == 'Palm')
-    camera.preview_jitter.return_value = {}
-    run_ui_action(lambda: palm.set_value(0))
-    camera.preview_jitter.assert_called_once()
-    assert camera.preview_jitter.call_args.args[1] == [0]
-    camera.preview_jitter.reset_mock()
-    run_ui_action(lambda: palm.set_value(1))
-    camera.preview_jitter.assert_called_once()
-    assert camera.preview_jitter.call_args.args[1] == [1]
-    camera.preview_jitter.reset_mock()
-    run_ui_action(lambda: palm.set_value(None))
-    camera.preview_jitter.assert_called_once()
-    assert camera.preview_jitter.call_args.args[1] == ()
-    camera.preview_jitter.reset_mock()
+    camera.reset_mock()
+    for value in (0, 1, None):
+        run_ui_action(lambda: palm.set_value(value))
+        assert palm.value == value
     run_ui_action(lambda: (palm.set_value(0), palm.set_value(1)))
-    camera.preview_jitter.assert_called_once()
-    assert camera.preview_jitter.call_args.args[1] == [1]
-    camera.preview_jitter.reset_mock()
+    assert palm.value == 1 and camera.snapshot.call_count == 4
+    assert all(call[0] == 'snapshot' for call in camera.method_calls)
     run_ui_action(lambda: (palm.set_value(0), refresh(None)))
-    camera.preview_jitter.assert_not_called()
+    assert camera.snapshot.call_count == 4
+    camera.stop.assert_called_once()
 
 
 def test_visual_scene_batches_creation_and_pose(page, monkeypatch):
@@ -706,6 +696,12 @@ def test_visual_scene_batches_creation_and_pose(page, monkeypatch):
     sent.reset_mock()
     refresh(snapshot)
     sent.assert_not_called()
+    refresh(None)
+    sent.reset_mock()
+    refresh(snapshot)
+    assert sent.call_count == 1
+    method, calls = sent.call_args.args
+    assert method == 'run_methods' and any(call[0] == 'resize' for call in calls)
 
 
 def test_visual_preview_endpoint_never_caches(monkeypatch):
@@ -882,7 +878,7 @@ def test_joint_page_detail_is_manual_urdf_json_only_in_order(page):
     assert 'Auto' not in details[0] and 'Current' not in details[0] and 'RAM' not in details[0]
     maintenance = [element for element in client.elements.values()
                    if isinstance(element, ui.button) and element.text in (
-                       'Set Min', 'Set Max', 'Load Joint & Motor Calibration',
+                       'Set Min', 'Set Max', 'Load Calibrations',
                        'Clear Manual Selected', 'Release Selected Tendons')]
     assert len(maintenance) == 45 and all(element.enabled for element in maintenance)
 
@@ -892,10 +888,10 @@ def test_joint_page_maintenance_disabled_while_controlling_and_enabled_after_sto
     refresh = joint_calibration.build(hand, Mock(), Mock(), Mock())
     snapshot = idle_snapshot(hand)
     refresh(snapshot)
-    assert button(client, 'Load Joint & Motor Calibration').enabled
+    assert button(client, 'Load Calibrations').enabled
     snapshot['control_mode'] = 'FEEDBACK'
     refresh(snapshot)
-    assert not button(client, 'Load Joint & Motor Calibration').enabled
+    assert not button(client, 'Load Calibrations').enabled
     assert not button(client, 'Set Min').enabled and not button(client, 'Set Max').enabled
     snapshot['control_mode'] = 'IDLE'
     snapshot['stop_latched'] = True
@@ -903,6 +899,44 @@ def test_joint_page_maintenance_disabled_while_controlling_and_enabled_after_sto
     # STOP no longer disables maintenance: the operation runs RESET itself.
     assert button(client, 'Set Min').enabled
     assert button(client, 'Release Selected Tendons').enabled
+
+
+@pytest.mark.parametrize('view', [joint_calibration, motor_calibration])
+def test_calibration_toolbar_load_sync_and_confirmed_tendon_release(page, view):
+    hand, client = page
+    load, confirm = Mock(), Mock()
+    hand.request_release_rope = Mock()
+    refresh = view.build(hand, Mock(), load, confirm)
+    selected = button(client, 'Release Selected Tendons')
+    all_tendons = button(client, 'Release All Tendons')
+    open_file = button(client, 'Load Calibrations')
+    snapshot = idle_snapshot(hand)
+    for state in (dict(communication='Disconnected', control_mode='UNKNOWN'),
+                  dict(communication='Stale data'), dict(control_mode='DIRECT'), dict(busy=True)):
+        refresh(dict(snapshot, **state, calibration_sync='PENDING'))
+        assert not selected.enabled and not all_tendons.enabled
+        assert open_file.enabled == (state.get('communication') == 'Disconnected')
+        assert any('Sync pending' in text for text in label_texts(client))
+    refresh(dict(snapshot, calibration_sync='FAILED: Readback timeout'))
+    assert any('Sync failed: Readback timeout' in text for text in label_texts(client))
+    assert open_file.enabled and selected.enabled and all_tendons.enabled
+    click(open_file)
+    load.assert_called_once()
+    hand.select_joints = Mock(return_value=Mock(accepted=True))
+    click(selected)
+    hand.request_release_rope.assert_not_called()
+    message, release = confirm.call_args.args
+    assert 'selected' in message and '1500 counts' in message and 'anchors' in message
+    release()
+    hand.select_joints.assert_not_called()
+    hand.request_release_rope.assert_called_once()
+    click(all_tendons)
+    hand.select_joints.assert_not_called()
+    message, release_all = confirm.call_args.args
+    assert 'all joints' in message and '1500 counts' in message and 'anchors' in message
+    release_all()
+    assert list(hand.select_joints.call_args.args[0]) == list(range(21))
+    assert hand.request_release_rope.call_count == 2
 
 
 def test_pending_quality_badges_read_need_calibration(page):
@@ -919,7 +953,7 @@ def test_pending_quality_badges_read_need_calibration(page):
 
 def test_motor_page_has_compact_motor_columns_and_auto_fields(page):
     hand, client = page
-    refresh = motor_calibration.build(hand, Mock(), Mock())
+    refresh = motor_calibration.build(hand, Mock(), Mock(), Mock())
     snapshot = idle_snapshot(hand)
     for row in snapshot['joints']:
         row.update(auto_min=111, auto_max=222, auto_span=105, angle=1.5)
@@ -943,7 +977,7 @@ def test_motor_page_has_compact_motor_columns_and_auto_fields(page):
 
 def test_motor_page_points_at_a_suspect_manual_endpoint(page):
     hand, client = page
-    refresh = motor_calibration.build(hand, Mock(), Mock())
+    refresh = motor_calibration.build(hand, Mock(), Mock(), Mock())
     snapshot = idle_snapshot(hand)
     for row in snapshot['joints']:
         row.update(motor_quality=['READY'],
@@ -976,7 +1010,7 @@ def test_motor_calibrate_passes_page_origin_and_disables_while_controlling(page,
     hand, client = page
     hand.request_calibration = Mock()
     act = Mock(side_effect=lambda callback: callback())
-    refresh = motor_calibration.build(hand, act, Mock())
+    refresh = motor_calibration.build(hand, act, Mock(), Mock())
     snapshot = idle_snapshot(hand)
     refresh(snapshot)
     calibrate = button(client, label)
@@ -1023,7 +1057,7 @@ def test_control_pages_show_joint_workspace_and_motor_limit_only_when_present(pa
 def test_joint_and_direct_rows_show_offline_motor_badges(page):
     hand, client = page
     joint_refresh = joint_calibration.build(hand, Mock(), Mock(), Mock())
-    motor_refresh = motor_calibration.build(hand, Mock(), Mock())
+    motor_refresh = motor_calibration.build(hand, Mock(), Mock(), Mock())
     feedback_refresh = feedback_control.build(hand, Mock())
     direct_refresh = direct_control.build(hand, Mock(), Mock())
     snapshot = idle_snapshot(hand)
@@ -1058,7 +1092,7 @@ def test_joint_and_direct_rows_show_offline_motor_badges(page):
 def test_joint_and_direct_rows_show_servo_fault_badges(page):
     hand, client = page
     joint_refresh = joint_calibration.build(hand, Mock(), Mock(), Mock())
-    motor_refresh = motor_calibration.build(hand, Mock(), Mock())
+    motor_refresh = motor_calibration.build(hand, Mock(), Mock(), Mock())
     feedback_refresh = feedback_control.build(hand, Mock())
     direct_refresh = direct_control.build(hand, Mock(), Mock())
     snapshot = idle_snapshot(hand)
@@ -1646,27 +1680,36 @@ def test_visual_page_selects_palm_records_one_finger_and_compares_the_same_count
     camera = Mock(spec=VisualCamera)
     camera.snapshot.return_value = (True, True, '', True, (17, 42))
     camera.begin_recording.return_value = 1
-    camera.preview_jitter.return_value = {17: (.12, .31), 42: None}
     camera.frames.return_value = ()
     models = Mock(models={'gray': {}})
     monkeypatch.setattr(visual_view, 'HandScene', lambda _: models)
     refresh = visual_view.build(hand, camera, opening_from_url=True)
     refresh(snapshot)
+    assert not any('Live joints:' in text or 'Waiting for joint feedback' in text for text in label_texts(client))
+    first = models.apply.call_args.args[1][12]
+    snapshot['joints'][12]['raw'] = 3020
+    refresh(snapshot)
+    low, high = visual_view.get_spec(12).urdf_range_deg
+    assert models.apply.call_args.args[1][12] - first == pytest.approx((high - low) / 2)
+    refresh(dict(snapshot, joints=[]))
+    models.show.assert_called_with('gray', False)
+    assert 'Waiting for joint feedback' in label_texts(client)
+    snapshot['joints'][12]['raw'] = 1020
+    refresh(snapshot)
+    models.show.assert_called_with('gray', True)
     toolbar = next(e for e in client.elements.values() if 'page-toolbar' in e.classes)
     assert [e.text for e in toolbar.default_slot.children] == [
         'Disconnect Camera', 'Start Recording', 'Stop Recording', 'Solve', 'Save Visual Calibration']
     preview, = (e for e in client.elements.values() if isinstance(e, visual_view.VisualPreview))
     scene, = (e for e in client.elements.values() if isinstance(e, ui.scene))
-    summary = next(e for e in client.elements.values() if isinstance(e, ui.label) and e.text.startswith('Use 50 mm AprilTags'))
-    notices = summary.parent_slot.parent
+    status = next(e for e in client.elements.values() if isinstance(e, ui.label) and 'Interrupted recordings' in e.text)
+    notices = status.parent_slot.parent
     preview_row = scene.parent_slot.parent.parent_slot.parent
     assert preview.parent_slot.parent.parent_slot.parent.parent_slot.parent is preview_row
     siblings = preview_row.parent_slot.children
     assert siblings.index(notices) < siblings.index(preview_row)
-    texts = [e.text for e in notices.default_slot.children]
-    assert len(texts) == 2
-    assert any('Interrupted recordings' in text for text in texts)
-    assert any(text.startswith('Use 50 mm AprilTags') for text in texts)
+    _, summary = notices.default_slot.children
+    assert not summary.visible and not summary.text
     first_source = preview._props['endpoint']
     assert first_source.startswith('/visual-preview/') and first_source.endswith('.jpg')
     assert not any(isinstance(e, ui.timer) for e in client.elements.values())
@@ -1677,8 +1720,7 @@ def test_visual_page_selects_palm_records_one_finger_and_compares_the_same_count
     run_ui_action(lambda: pickers['Thumb'].set_value(17))
     assert pickers['Palm'].value == 17 and pickers['Thumb'].value is None
     run_ui_action(lambda: pickers['Index'].set_value(42))
-    assert summary.text == 'Palm: 0.12/0.31    Thumb: --    Index: Lost    Middle: --    Ring: --    Little: --'
-    assert any('Jitter (3s RMS)' in text for text in label_texts(client))
+    assert not summary.visible and not any('Jitter' in text for text in label_texts(client))
     camera.snapshot.return_value = (True, False, '', True, (17, 42))
     refresh(snapshot)
     assert not button(client, 'Start Recording').enabled
@@ -1692,7 +1734,7 @@ def test_visual_page_selects_palm_records_one_finger_and_compares_the_same_count
     assert button(client, 'Stop Recording').enabled and not pickers['Palm'].enabled
     recording, = (tmp_path / 'visual_calibration').glob('visual_*.jsonl')
     assert not any('Raw samples:' in text or str(recording) in text for text in label_texts(client))
-    assert summary.text == 'Palm ID: 17    Index: 0'
+    assert summary.visible and summary.text == 'Palm ID: 17    Index: 0'
     for ms, raw in [(10, 1010), (30, 1030)]:
         history.record('encoder_raw', ms, (raw,) * 21, (1 << 21) - 1, 100 + ms / 1000)
     poses = {17: np.eye(4), 42: np.eye(4)}
@@ -1738,7 +1780,9 @@ def test_visual_page_selects_palm_records_one_finger_and_compares_the_same_count
     assert 'Index (no holdout, 0 removed) 2.00/1.00 → 0.40/0.30' in summary.text
     saver = Mock()
     monkeypatch.setattr(visual_view, 'save_contact', saver)
+    monkeypatch.setattr(type(hand), 'calibration_snapshot_path', property(lambda _: tmp_path / 'current.mmcal.json'))
     click(button(client, 'Save Visual Calibration'))
+    assert saver.call_args.args[0] == tmp_path / 'current.mmcal.json'
     assert saver.call_args.kwargs['device_id'] == '1234567812345678'
     refresh(None)
     camera.stop.assert_called_once()
@@ -1759,7 +1803,6 @@ def test_visual_rerecord_keeps_other_fingers_and_recovers_empty_or_interrupted_t
     monkeypatch.setattr(visual_view, 'HandScene', lambda _: Mock(models={}))
     camera = Mock(spec=VisualCamera)
     camera.snapshot.return_value = (True, True, '', True, (1, 2, 5))
-    camera.preview_jitter.return_value = {}
     camera.frames.return_value = ()
     camera.begin_recording.return_value = 0
     takes = []
@@ -1874,3 +1917,16 @@ def test_contact_retake_replaces_only_selected_pairs_after_stop(page, monkeypatc
     monkeypatch.setattr(contact_view.run, 'cpu_bound', solve)
     click_async(button(client, 'Solve'))
     assert [(e['traj'], e['pair']) for e in fitted if e['y']] == [(1, (0, 9)), (2, (3, 6))]
+
+    # A whole-finger import may reuse the same device and Manual endpoints.
+    async def import_during_fit(*_):
+        snapshot['calibration_generation'] = 1
+        refresh(snapshot)
+        return dict(metrics={}, held_out=False, rejected=0, false_contacts=0, released=2)
+
+    monkeypatch.setattr(contact_view.run, 'cpu_bound', import_during_fit)
+    click_async(button(client, 'Solve'))
+    refresh(snapshot)
+    assert recorded_counts(client) == [0] * 5
+    assert not button(client, 'Solve').enabled and not button(client, 'Save Contact Calibration').enabled
+    assert 'Calibration changed. Record new trajectories.' in label_texts(client)

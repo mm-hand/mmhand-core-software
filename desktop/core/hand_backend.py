@@ -28,8 +28,6 @@ from .core_logic import HandController, ManualPrepareResult
 from .angle_mapping import urdf_manual_scaled_mapping_metadata
 from .data_models import HandModel, clone_hand_model
 from .protocol import ControlMode, ENCODER_COUNT, READY_WORKSPACE_TOLERANCE_DEG
-from desktop.paths import CALIB_ACTIVE_SNAPSHOT_PATH
-from .calibration_snapshot import CalibrationSnapshotError, joint_calib_result_tendon_lut_abs_ranges
 from .session_log import log_session
 from .teleop_input import TeleopInputFilter
 
@@ -171,11 +169,7 @@ class HandBackend(ApplicationActions):
 
     @property
     def calibration_snapshot_path(self):
-        try:
-            return self._calibration_workflow.snapshot_path
-        except CalibrationSnapshotError:
-            # Only the file-dialog starting directory; active persistence never falls back.
-            return CALIB_ACTIVE_SNAPSHOT_PATH
+        return self._calibration_workflow.snapshot_path
 
     def read_contact_feedback(self, stream=None, *, tactile=False):
         history = getattr(self.tactile_comm if tactile else self.comm, 'feedback_history', None)
@@ -273,13 +267,20 @@ class HandBackend(ApplicationActions):
         with self._application_lock:
             self._manual_drafts.clear()
             self._manual_saved_pairs.clear()
-            self._import_previews.clear()
+            self.clear_calibration_preview()
+            if self._sync_calibration:
+                # A requested disconnect calls STOP. A new connection may restore
+                # passive RAM data, never reset that latch or resume motion.
+                self._stop_before_connect = self._estop_requested_at
+                self._calibration_sync = 'PENDING: waiting for P4 and control parameters'
         self._calibration_workflow.cancel()
         self.cancel_replay_motion("connect")
         self.set_ros2_output_armed(False, reason="connect")
         self._ensure_controller_callback_registered()
         self._requested_active_joint_mask = None
         self._requested_active_scope = None
+        if self._sync_calibration:
+            self._controller.prepare_calibration_sync()
         connected = bool(self._controller.initialize(str(port)))
         self._connected_at_monotonic = time.monotonic() if connected else 0.0
         return connected
@@ -296,7 +297,9 @@ class HandBackend(ApplicationActions):
         with self._application_lock:
             self._manual_drafts.clear()
             self._manual_saved_pairs.clear()
-            self._import_previews.clear()
+            self.clear_calibration_preview()
+            if self._sync_calibration:
+                self._calibration_sync = 'PENDING: waiting for P4'
         with self._ros2_output_lock:
             self._set_ros2_output_armed_locked(False, reason="shutdown")
             self._requested_active_joint_mask = None
@@ -433,9 +436,9 @@ class HandBackend(ApplicationActions):
         state = self.get_current_state()
         input_targets = list(angles)
         raw_input_targets = list(raw_targets) if raw_targets is not None else list(input_targets)
-        if self._manual_transaction_active or self._calibration_workflow.is_import_active():
+        if self._manual_transaction_active or self._calibration_blocked():
             return JointCommandResult(sent=False, blocked=list(range(ENCODER_COUNT)), clamped=[],
-                                      message='Device maintenance or calibration import is active', targets=input_targets)
+                                      message='Device maintenance or calibration sync is incomplete', targets=input_targets)
         if self._calibration_workflow.is_host_calibration_active():
             return JointCommandResult(
                 sent=False,
@@ -567,8 +570,8 @@ class HandBackend(ApplicationActions):
 
         if self._calibration_workflow.is_host_calibration_active():
             return False, "ROS2 enable blocked: host calibration is active"
-        if self._manual_transaction_active or self._calibration_workflow.is_import_active():
-            return False, 'ROS2 enable blocked: device transaction is active'
+        if self._manual_transaction_active or self._calibration_blocked():
+            return False, 'ROS2 enable blocked: device transaction or calibration sync is incomplete'
 
         if not self.is_comm_connected():
             return False, "ROS2 enable blocked: P4 serial is not connected"
@@ -708,8 +711,8 @@ class HandBackend(ApplicationActions):
         if not self.is_comm_connected():
             return False, 0, "Replay rejected: P4 serial port is not connected"
         with self._ros2_output_lock:
-            if self._manual_transaction_active or self._calibration_workflow.is_import_active():
-                return False, 0, 'Replay rejected: a device transaction is active'
+            if self._manual_transaction_active or self._calibration_blocked():
+                return False, 0, 'Replay rejected: device transaction or calibration sync is incomplete'
             if expected_application_epoch is not None and expected_application_epoch != self._application_epoch:
                 return False, 0, 'Replay rejected: startup cancelled'
             if self._calibration_workflow.is_host_calibration_active():
@@ -780,18 +783,21 @@ class HandBackend(ApplicationActions):
         with self._ros2_output_lock:
             with self._replay_motion_lock:
                 if (self._calibration_workflow.is_host_calibration_active()
-                        or self._manual_transaction_active or self._calibration_workflow.is_import_active()):
+                        or self._manual_transaction_active or self._calibration_blocked()):
                     return blocked_result
                 return callback()
 
-    def _run_manual_transaction(self, callback, blocked_result=False):
+    def _run_manual_transaction(self, callback, blocked_result=False, *, passive=False):
         """Keep STOP locks free during device ACK/readback and disk waits."""
         with self._ros2_output_lock, self._replay_motion_lock:
-            if (self._calibration_workflow.is_host_calibration_active()
-                    or self._calibration_workflow.is_import_active() or self._manual_transaction_active):
+            if self._calibration_workflow.is_host_calibration_active() or self._manual_transaction_active:
                 return blocked_result
-            self.cancel_replay_motion('manual transaction')
-            self._set_ros2_output_armed_locked(False, reason='manual transaction')
+            if passive:
+                if self._replay_motion_active or self._ros2_output_armed:
+                    return blocked_result
+            else:
+                self.cancel_replay_motion('manual transaction')
+                self._set_ros2_output_armed_locked(False, reason='manual transaction')
             self._manual_cancel.clear()
             self._manual_transaction_active = True
         try:
@@ -870,7 +876,7 @@ class HandBackend(ApplicationActions):
         # 标定事务建立之间的空档，旧帧和新 Replay claim 均不能穿插。
         with self._ros2_output_lock:
             with self._replay_motion_lock:
-                if self._manual_transaction_active or self._calibration_workflow.is_import_active():
+                if self._manual_transaction_active or self._calibration_blocked():
                     return False
                 self.cancel_replay_motion("host_calibration")
                 self._set_ros2_output_armed_locked(False, reason="host_calibration")
@@ -883,13 +889,6 @@ class HandBackend(ApplicationActions):
 
     def inspect_calibration_snapshot(self, path) -> dict:
         return self._calibration_workflow.inspect_snapshot(path)
-
-    def begin_calibration_import(self, snapshot: dict, source: str = "") -> bool:
-        with self._ros2_output_lock:
-            with self._replay_motion_lock:
-                if self._manual_transaction_active:
-                    return False
-                return self._calibration_workflow.begin_import(snapshot, source)
 
     def request_run_feedback(self) -> bool:
         return self._run_user_output(lambda: self._controller.request_run_feedback(), False)

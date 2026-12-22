@@ -22,7 +22,7 @@ from typing import List, NamedTuple, Optional, Tuple
 
 from .angle_mapping import urdf_manual_scaled_mapping_metadata
 from .calibration_snapshot import (
-    CALIBRATION_SNAPSHOT_SCHEMA_VERSION,
+    parse_mask,
     CalibrationSnapshotError,
     invalidate_calibration_snapshot_scope,
     joint_mask_for_motor_mask,
@@ -43,7 +43,7 @@ from .device_state_store import (
     canonical_product_fingerprint,
 )
 from .motor_mapping import MOTOR_TO_JOINT_INDEX, motor_abs_after_tendon_action, motor_tendon_shorten_abs_sign
-from desktop.paths import CALIB_ACTIVE_SNAPSHOT_PATH
+from desktop.paths import active_calibration_path
 from .robot_model import source as robot_model_source
 from .protocol import (
     ServoOnlineCheck,
@@ -53,7 +53,6 @@ from .protocol import (
     CMD_ACTIVE_SCOPE,
     CMD_CLEAR_CALIBRATION_SCOPE,
     CMD_CALIB_LOAD_JOINT,
-    CMD_CALIB_LOAD_LIMITS,
     CMD_MANUAL_ENCODER_REFERENCE,
     CMD_MANUAL_ENCODER_SINGLE,
     CMD_STATE_SYNC_REQUEST,
@@ -227,7 +226,9 @@ class HandController:
         self._persistence_thread = None
         self._persistence_diagnostics = None
         self.last_sync_status = "Not connected"
-        self._multiturn_store = BundleMultiTurnStore(CALIB_ACTIVE_SNAPSHOT_PATH)
+        self._multiturn_store = BundleMultiTurnStore()
+        self._calibration_sync_pending = False
+        self._anchor_generation = 0
         self._multiturn_store_payload: Optional[dict] = None
         self._multiturn_store_identity = None
         self._multiturn_store_checked_at = 0.0
@@ -644,16 +645,13 @@ class HandController:
 
     @property
     def calibration_snapshot_path(self):
-        return CALIB_ACTIVE_SNAPSHOT_PATH
+        return active_calibration_path()
 
     def _multiturn_identity(self, state: HandModel) -> Optional[dict]:
         device_id = self.servo_abs_zero_device_id(state)
         urdf_path = _active_urdf_repo_path()
         if not device_id or not urdf_path:
             return None
-        if self._multiturn_store.path != self.calibration_snapshot_path:
-            self._multiturn_store = BundleMultiTurnStore(self.calibration_snapshot_path)
-            self._multiturn_store_identity = None
         return {"device_id": device_id, "urdf_repo_path": urdf_path,
                 "product_fingerprint": canonical_product_fingerprint(state.product_fingerprint)}
 
@@ -698,22 +696,6 @@ class HandController:
         payload = self._load_multiturn_store(identity) if identity else None
         values = list(payload["logical_abs"]) if payload else [0] * MOTOR_COUNT
         mask = int(str(payload["valid_motor_mask"]), 0) if payload else 0
-        # ponytail: 临时诊断，"恢复时锚点为空"定位完即删。
-        if not payload or mask == 0:
-            try:
-                path = self.calibration_snapshot_path
-                raw = read_snapshot(path)
-                disk_mask = int(str(raw.get('multiturn_anchor_valid_bitmap', '0')), 0)
-                mtime = path.stat().st_mtime
-            except Exception as exc:
-                disk_mask, mtime = f'read failed: {exc}', None
-            log_session(
-                "MULTITURN",
-                f"anchor read identity={'yes' if identity else 'no'} "
-                f"payload={'yes' if payload else 'no'} mask=0x{mask:08X} "
-                f"disk_mask=0x{disk_mask:08X} mtime={mtime} "
-                f"path={self.calibration_snapshot_path}",
-            )
         return mask, values, [value % 4096 for value in values], identity is not None
 
     def _start_persistence_worker(self):
@@ -745,7 +727,7 @@ class HandController:
         self._persistence_thread.start()
 
     def _persistence_context(self):
-        return (id(self.comm),self._servo_abs_zero_connection_generation,
+        return (id(self.comm),self._servo_abs_zero_connection_generation, self._anchor_generation,
                 self._coordinate_cancel_generation,tuple(self._servo_abs_zero_generations))
 
     def _queue_multiturn_persistence(self,state):
@@ -778,6 +760,8 @@ class HandController:
         self, state: HandModel, *, force: bool = False
     ) -> bool:
         """按 20 Hz 运动/2 Hz 静止频率保存可信反馈，离线条目保留旧锚点。"""
+        if self._calibration_sync_pending:
+            return False
         identity = self._multiturn_identity(state)
         if identity is None:
             state.host_multiturn_status = "waiting for product fingerprint"
@@ -804,12 +788,7 @@ class HandController:
                 state.host_multiturn_status = "loaded"
             return False
 
-        abs_values = list(payload.get("logical_abs", [])) if payload else []
-        abs_values = (abs_values + [0] * MOTOR_COUNT)[:MOTOR_COUNT]
-        valid_mask = (
-            int(str(payload.get("valid_motor_mask", "0")), 0)
-            if payload else 0
-        ) & ((1 << MOTOR_COUNT) - 1)
+        abs_values = [0] * MOTOR_COUNT
         online_mask = int(state.servo_online_bitmap)
         if bool(state.has_servo_route_status):
             online_mask &= int(
@@ -839,13 +818,13 @@ class HandController:
                 ):
                     abs_values[motor_idx] = int(servo_abs[motor_idx])
                     fresh_mask |= bit
-        if fresh_mask == 0 and not force:
+        # Never reinsert cached offline coordinates removed by a scope change.
+        if not fresh_mask:
             return False
-        valid_mask |= fresh_mask
         try:
             payload = self._multiturn_store.save(
                 identity=identity,
-                valid_motor_mask=valid_mask,
+                valid_motor_mask=fresh_mask,
                 logical_abs=abs_values,
             )
         except (OSError, DeviceStateStoreError, CalibrationSnapshotError) as exc:
@@ -854,7 +833,7 @@ class HandController:
             return False
         self._multiturn_store_payload = payload
         self._multiturn_last_save_at = now
-        state.host_multiturn_valid_mask = valid_mask
+        state.host_multiturn_valid_mask = parse_mask(payload.get('valid_motor_mask', fresh_mask))
 
         state.host_multiturn_status = "saved"
         return True
@@ -868,15 +847,6 @@ class HandController:
             with self._multiturn_anchor_capture_lock:
                 self._multiturn_anchor_capture_blocked_mask |= mask
                 self._multiturn_anchor_capture_pending_mask &= ~mask
-
-    def _invalidate_multiturn_anchor_mask(self, motor_mask: int, reason: str) -> None:
-        """硬件 Turn0 可能已改变时，宁可要求重标也不能保留旧恢复锚点。"""
-        mask = int(motor_mask) & ((1 << MOTOR_COUNT) - 1)
-        if mask == 0:
-            return
-        with self._multiturn_io_lock:
-            payload = self._multiturn_store.invalidate_motor_mask(mask, reason=reason)
-            self._multiturn_store_payload = payload
 
     def request_multiturn_anchor_capture(self, motor_mask: int) -> bool:
         """登记已完成标定的 Mxx，后台在拿到同帧可信反馈后再落盘。"""
@@ -1045,13 +1015,27 @@ class HandController:
                 return True, 'multi-turn frame reconciled for ' + self._format_motor_mask(usable)
             return True, 'multi-turn frames already match'
 
-    def activate_calibration_snapshot(self, snapshot: dict, store) -> None:
-        """安装快照并丢掉缓存；下一次对账重新读取新的绝对坐标。"""
+    def prepare_calibration_sync(self):
+        """Do not overwrite imported coordinates with feedback from the prior module."""
         with self._multiturn_io_lock:
-            store.activate(snapshot)
-            # 导入可能与原文件摘要相同，也可能发生在 mtime 检查间隔内。
-            self._multiturn_store_payload = None
-            self._multiturn_store_identity = None
+            self._calibration_sync_pending = True
+            self._anchor_generation += 1
+
+    def install_calibration_preview(self, store, preview, identity):
+        with self._multiturn_io_lock:
+            bundle = store.replace_fingers(preview, identity)
+            self.prepare_calibration_sync()
+            motors = motor_mask_for_joint_mask(preview['joint_mask'])
+            with self._multiturn_anchor_capture_lock:
+                self._multiturn_anchor_capture_pending_mask &= ~motors
+            self._multiturn_store_payload = self._multiturn_store_identity = None
+            return bundle
+
+    def finish_calibration_sync(self):
+        with self._multiturn_io_lock:
+            self._multiturn_store_payload = self._multiturn_store_identity = None
+            self._anchor_generation += 1
+            self._calibration_sync_pending = False
 
 
     def wait_for_multiturn_recovery(
@@ -1727,13 +1711,15 @@ class HandController:
     def _invalidate_coordinate_anchors(self, motor_mask, reason, state):
         """从固定设备快照选择同一 namespace 的运行锚点及 Auto 后备锚点。"""
         with self._multiturn_io_lock:
-            if self._multiturn_identity(state) is None:
+            identity = self._multiturn_identity(state)
+            if identity is None:
                 raise CalibrationSnapshotError("device identity unavailable during coordinate anchor invalidation")
             snapshot_path = self.calibration_snapshot_path
-            self._invalidate_multiturn_anchor_mask(motor_mask, reason)
+            self._anchor_generation += 1
+            self._multiturn_store_payload = self._multiturn_store_identity = None
             invalidate_calibration_snapshot_scope(
                 snapshot_path, motor_mask=motor_mask,
-                joint_mask=joint_mask_for_motor_mask(motor_mask), reason=reason,
+                joint_mask=joint_mask_for_motor_mask(motor_mask), reason=reason, identity=identity,
             )
             self.invalidate_runtime_calibration_scope(
                 motor_mask, joint_mask_for_motor_mask(motor_mask), reason=reason,
@@ -2138,7 +2124,7 @@ class HandController:
         try:
             connected_id = self.calibration_data_identity.get("device_id")
             path = self.calibration_snapshot_path
-            saved_id = read_snapshot(path).get("device_id") if connected_id and path.exists() else None
+            saved_id = read_snapshot(path)['identity'].get('device_id') if connected_id and path.exists() else None
         except CalibrationSnapshotError as exc:
             return empty._replace(message=str(exc))
         if saved_id and saved_id != connected_id:
@@ -2416,239 +2402,210 @@ class HandController:
         except Exception:
             return "diagnostics unavailable"
 
-    def _restore_snapshot_manual_references(
-        self, snapshot: dict
-    ) -> Tuple[bool, str]:
-        """把便携 V6 JSON 中有效的 Manual 条目逐项提交到 P4 RAM 并读回核对。"""
-        if not self.comm:
-            return False, "serial not connected"
-        try:
-            snapshot_mask = int(
-                str(snapshot.get("manual_reference_valid_bitmap", "0")), 0
-            ) & ((1 << ENCODER_COUNT) - 1)
-            snapshot_min = [
-                int(value) for value in snapshot["manual_reference_min_raw"]
-            ]
-            snapshot_max = [
-                int(value) for value in snapshot["manual_reference_max_raw"]
-            ]
-        except (KeyError, TypeError, ValueError):
-            return False, "snapshot Manual endpoints are invalid"
-        if (
-            snapshot_mask == 0
-            or len(snapshot_min) != ENCODER_COUNT
-            or len(snapshot_max) != ENCODER_COUNT
-        ):
-            return False, "snapshot contains no valid Manual endpoints"
+    @staticmethod
+    def _restore_snapshot_manual_references(manual, auto, replace_mask, send, readback):
+        """先核对 P4 实际持有的 RAM，再只写有变化的 Manual。"""
+        valid, mins, maxs = manual
+        current = readback()
+        old = current.manual_reference_valid_bitmap
+        old_auto = current.auto_calibration_valid_bitmap
+        old_limits = current.motor_abs_limit_valid_bitmap
+        calibrated = old_auto | joint_mask_for_motor_mask(old_limits)
+        changed = sum(
+            1 << j for j in range(ENCODER_COUNT) if valid & (1 << j) and (
+                not old & (1 << j) or current.manual_reference_min_raw[j] != mins[j]
+                or current.manual_reference_max_raw[j] != maxs[j])
+        )
+        # 改端点本身会令 P4 失效对应 Auto 和限位。相同端点则必须显式清掉
+        # 导入范围内未提供的 Auto；局部清除仅接受已恢复多圈的电机。
+        clear = calibrated & replace_mask & ~auto & ~changed
+        motors = motor_mask_for_joint_mask(clear) & ~current.multi_turn_unknown_bitmap
+        reset = bool(old & replace_mask & ~valid or joint_mask_for_motor_mask(motors) != clear)
+        # 固件不能逐项删除 Manual。全表清除只允许在范围外数据可从合并包恢复时执行。
+        lost = (old & ~valid | calibrated & ~auto) if reset else changed & calibrated & ~auto
+        if lost & ~replace_mask:
+            raise CalibrationSnapshotError(
+                f"cannot safely clear P4 RAM-only calibration outside import scope: 0x{lost & ~replace_mask:06X}"
+            )
+        if reset:
+            send("clear_manual_encoder_reference", CMD_MANUAL_ENCODER_REFERENCE, "clear Manual RAM")
+            changed, old_auto, old_limits = valid, 0, 0
+        elif clear:
+            send(("clear_calibration_scope", motors), CMD_CLEAR_CALIBRATION_SCOPE, "clear Auto RAM")
+        for j in range(ENCODER_COUNT):
+            if changed & (1 << j):
+                send(("manual_encoder_single", j, mins[j], maxs[j]), CMD_MANUAL_ENCODER_SINGLE,
+                     f"J{j:02d} Manual")
 
-        if not self.query_manual_encoder_references(
-            MANUAL_REFERENCE_ACK_TIMEOUT_S
-        ):
-            return False, "failed to read current Manual RAM before restore"
-        with self.state_lock:
-            current_mask = int(
-                getattr(self.current_state, "manual_reference_valid_bitmap", 0)
-                or 0
-            )
-            current_min = list(
-                getattr(self.current_state, "manual_reference_min_raw", []) or []
-            )
-            current_max = list(
-                getattr(self.current_state, "manual_reference_max_raw", []) or []
-            )
-
-        # 单路命令会在 P4 RAM 中保留其他条目，因此可恢复只有一只手指有效的
-        # 部分快照，不会用默认 0 把未标定关节错误标记为有效。
-        wrote_any = False
-        for joint_idx in range(ENCODER_COUNT):
-            if (snapshot_mask & (1 << joint_idx)) == 0:
+        actual = readback() if reset or clear or changed else current
+        expected = valid | (old & ~replace_mask)
+        if actual.manual_reference_valid_bitmap != expected:
+            raise CalibrationSnapshotError("P4 Manual RAM readback mask mismatch")
+        for j in range(ENCODER_COUNT):
+            if not expected & (1 << j):
                 continue
-            already_matches = (
-                (current_mask & (1 << joint_idx)) != 0
-                and joint_idx < len(current_min)
-                and joint_idx < len(current_max)
-                and int(current_min[joint_idx]) == snapshot_min[joint_idx]
-                and int(current_max[joint_idx]) == snapshot_max[joint_idx]
-            )
-            if already_matches:
-                continue
-            sent_at = time.monotonic()
-            self.comm.send_command((
-                "manual_encoder_single",
-                joint_idx,
-                snapshot_min[joint_idx],
-                snapshot_max[joint_idx],
-            ))
-            status = self._ack_status(CMD_MANUAL_ENCODER_SINGLE, MANUAL_REFERENCE_ACK_TIMEOUT_S, sent_at)
-            if status not in (PROTO_ACK_STATUS_OK, PROTO_ACK_STATUS_QUEUED):
-                return False, f"J{joint_idx:02d} Manual RAM restore rejected"
-            if status == PROTO_ACK_STATUS_QUEUED and not self._wait_for_manual_reference_commit_result(sent_at):
-                return False, f"J{joint_idx:02d} Manual commit timed out"
-            wrote_any = True
-
-        if wrote_any and not self.query_manual_encoder_references(
-            MANUAL_REFERENCE_ACK_TIMEOUT_S
-        ):
-            return False, "failed to read Manual RAM after restore"
-        with self.state_lock:
-            state = self.current_state
-            actual_mask = int(
-                getattr(state, "manual_reference_valid_bitmap", 0) or 0
-            )
-            actual_min = list(
-                getattr(state, "manual_reference_min_raw", []) or []
-            )
-            actual_max = list(
-                getattr(state, "manual_reference_max_raw", []) or []
-            )
-        if (actual_mask & snapshot_mask) != snapshot_mask:
-            return False, "P4 Manual RAM readback mask is incomplete"
-        for joint_idx in range(ENCODER_COUNT):
-            if (snapshot_mask & (1 << joint_idx)) == 0:
-                continue
-            if (
-                joint_idx >= len(actual_min)
-                or joint_idx >= len(actual_max)
-                or int(actual_min[joint_idx]) != snapshot_min[joint_idx]
-                or int(actual_max[joint_idx]) != snapshot_max[joint_idx]
-            ):
-                return False, f"J{joint_idx:02d} Manual RAM readback mismatch"
-        return True, f"restored {snapshot_mask.bit_count()} Manual joint(s) to P4 RAM"
+            pair = ((mins[j], maxs[j]) if valid & (1 << j) else
+                    (current.manual_reference_min_raw[j], current.manual_reference_max_raw[j]))
+            if (actual.manual_reference_min_raw[j], actual.manual_reference_max_raw[j]) != pair:
+                raise CalibrationSnapshotError(f"J{j:02d} Manual RAM readback mismatch")
+        invalidated = changed | clear
+        if (actual.auto_calibration_valid_bitmap != old_auto & ~invalidated or
+                actual.motor_abs_limit_valid_bitmap != old_limits & ~motor_mask_for_joint_mask(invalidated)):
+            raise CalibrationSnapshotError("P4 Auto/ABS scope readback mismatch after Manual restore")
+        return actual
 
     def restore_manual_references_from_snapshot(
-        self, snapshot: dict
+        self, snapshot: dict, *, cancelled=lambda: False
     ) -> Tuple[bool, str]:
-        """独立恢复便携 JSON 中的 Manual 端点，不让旧 Auto/LUT 阻断基础数据恢复。
-
-        下位机 Flash 关闭后，P4 每次重启都会丢失 Manual RAM。启动恢复必须先
-        完成本事务并读回核验，之后才能加载依赖 Manual CRC 的 Auto/LUT。
-        """
+        """仅恢复 V8 Manual；不加载 Auto/LUT，也不改写文件。"""
         try:
             validate_snapshot(snapshot)
-        except CalibrationSnapshotError as exc:
+        except (TypeError, ValueError) as exc:
             return False, str(exc)
-        return self._restore_snapshot_manual_references(snapshot)
+        return self._sync_snapshot_ram(snapshot, 0, 0, cancelled)
 
-    def load_calibration_snapshot(self, snapshot: dict) -> Tuple[bool, str]:
-        if not self.comm:
-            return False, "serial not connected"
+    def load_calibration_snapshot(
+        self, snapshot: dict, *, cancelled=lambda: False, replace_mask: int = 0
+    ) -> Tuple[bool, str]:
+        """只同步合并后的 V8 到 P4 会话 RAM；导入范围外不清除缺失条目。"""
+        from .calibration_snapshot import auto_mask
+
+        if not isinstance(replace_mask, int) or not 0 <= replace_mask < 1 << ENCODER_COUNT:
+            return False, "invalid calibration replacement mask"
         try:
             mapping_metadata = urdf_manual_scaled_mapping_metadata()
+            error = validate_snapshot_for_load(snapshot, mapping_metadata=mapping_metadata)
+            if error:
+                return False, error
+            auto = auto_mask(snapshot)
         except (OSError, TypeError, ValueError) as exc:
-            return False, f"current URDF mapping is invalid: {exc}"
-        validation_error = validate_snapshot_for_load(
-            snapshot, mapping_metadata=mapping_metadata
+            return False, f"invalid calibration snapshot or URDF mapping: {exc}"
+        return self._sync_snapshot_ram(snapshot, auto, replace_mask, cancelled)
+
+    def _sync_snapshot_ram(self, snapshot, auto, replace_mask, cancelled):
+        import struct
+        from .calibration_snapshot import auto_limits, auto_result, manual_fields
+        from .protocol import (
+            MANUAL_SAVE_STATUS_OK, STATE_SYNC_JOINT_CALIBRATION, STATE_SYNC_MOTOR_ABS_LIMIT,
+            build_calib_load_joint_cmd,
         )
-        if validation_error:
-            return False, validation_error
+
+        comm = self.comm
+        if not comm:
+            return False, "serial not connected"
+        context = self._persistence_context()
+        margins = self._applied_output_margins
+        if auto and margins is None:
+            return False, "apply P4 control parameters before loading Auto/LUT"
+
+        def check_session():
+            if (cancelled() or context != self._persistence_context()
+                    or self._applied_output_margins != margins):
+                raise InterruptedError("P4 calibration sync cancelled or session changed")
+
+        def send(command, code, label):
+            # 只把检查和入队与 STOP 串行；等待 ACK/读回时绝不持有发送锁。
+            check_session()
+            with self._coordinate_command_lock:
+                if context != self._persistence_context():
+                    raise InterruptedError("P4 calibration sync cancelled by STOP or reconnect")
+                with self.state_lock:
+                    state = self.current_state
+                    if (state.control_enabled or state.servo_target_owner or state.system_state not in (
+                            SYSTEM_STATE_UNCONTROLLABLE, SYSTEM_STATE_IDLE, SYSTEM_STATE_READY,
+                            SYSTEM_STATE_JOINT_BEYOND_WORKSPACE)):
+                        raise CalibrationSnapshotError("P4 must remain idle during calibration sync")
+                sent_at = time.monotonic()
+                if not comm.send_command(command):
+                    raise CalibrationSnapshotError(f"{label} send failed")
+            manual = code in (CMD_MANUAL_ENCODER_SINGLE, CMD_MANUAL_ENCODER_REFERENCE)
+            timeout = MANUAL_REFERENCE_ACK_TIMEOUT_S if manual else CALIB_LOAD_ACK_TIMEOUT_S
+            ack = comm.wait_for_ack(code, timeout, received_after_monotonic=sent_at)
+            check_session()
+            status = self._coordinate_ack_status(ack, code, sent_at)
+            if manual and status == PROTO_ACK_STATUS_QUEUED:
+                if not self._wait_for_manual_reference_commit_result(sent_at):
+                    raise CalibrationSnapshotError(f"{label} commit timed out")
+            elif status != PROTO_ACK_STATUS_OK:
+                raise CalibrationSnapshotError(f"{label} ACK timeout/reject (status={status})")
+            return sent_at
+
+        def readback(joints=()):
+            flags = STATE_SYNC_MANUAL_REFERENCE | STATE_SYNC_MOTOR_ABS_LIMIT
+            if joints:
+                flags |= STATE_SYNC_JOINT_CALIBRATION
+            sent_at = send(("state_sync", flags), CMD_STATE_SYNC_REQUEST, "RAM readback")
+            fields = ["manual_reference_last_rx_time", "motor_abs_limit"]
+            fields.extend(f"joint_calibration_{j}" for j in joints)
+            deadline = time.monotonic() + MANUAL_REFERENCE_ACK_TIMEOUT_S
+            while True:
+                check_session()
+                with self.state_lock:
+                    stale = [key for key in fields if self.current_state.received_at(key) < sent_at]
+                    if not stale:
+                        state = HandModel()
+                        state.copy_state_from(self.current_state)
+                        break
+                if time.monotonic() >= deadline:
+                    raise CalibrationSnapshotError("P4 RAM readback timed out: " + ", ".join(stale))
+                time.sleep(0.01)
+            # 首次上电和清空后的 P4 是空表，未 committed、CRC 为 0，不能当作提交失败。
+            valid = state.manual_reference_valid_bitmap
+            crc = manual_encoder_reference_crc(
+                state.manual_reference_min_raw, state.manual_reference_max_raw) if valid else 0
+            if (state.manual_reference_committed != bool(valid) or state.manual_reference_crc != crc
+                    or valid and state.manual_reference_commit_status != MANUAL_SAVE_STATUS_OK):
+                raise CalibrationSnapshotError("P4 Manual RAM commit/CRC readback mismatch")
+            return state
+
         try:
-            valid_bitmap = int(str(snapshot.get("motor_abs_limit_valid_bitmap", "0")), 0)
-            active_joint_mask = int(str(snapshot.get("active_joint_mask", "0")), 0)
-            mins = [int(v) for v in snapshot.get("motor_abs_limit_min", [])]
-            maxs = [int(v) for v in snapshot.get("motor_abs_limit_max", [])]
-            schema_version = int(snapshot.get("schema_version", 0) or 0)
-        except (TypeError, ValueError) as exc:
-            return False, f"invalid motor ABS limits: {exc}"
-        if schema_version != CALIBRATION_SNAPSHOT_SCHEMA_VERSION:
-            return False, f"unsupported snapshot schema v{schema_version}"
-        if len(mins) != MOTOR_COUNT or len(maxs) != MOTOR_COUNT:
-            return False, f"invalid motor ABS limit count: {len(mins)}/{len(maxs)}"
+            check_session()
+            manual = manual_fields(snapshot)
+            valid, mins, maxs = manual
+            if not valid and not replace_mask:
+                return False, "snapshot contains no valid Manual endpoints"
+            # 清 RAM 前先核实所有待写报文可编码、Manual CRC 匹配，且能重算限位。
+            results, frames, limits = {}, {}, {}
+            for j in range(ENCODER_COUNT):
+                if not auto & (1 << j):
+                    continue
+                result = auto_result(snapshot, j)
+                if (not result or not valid & (1 << j) or result["manualReferenceCrc"] !=
+                        manual_encoder_reference_entry_crc(j, mins[j], maxs[j])):
+                    return False, f"J{j:02d} snapshot Manual CRC mismatch"
+                frames[j] = build_calib_load_joint_cmd(result)
+                results[j] = result
+                limits.update(auto_limits(result, margins))
+            motors = motor_mask_for_joint_mask(auto)
+            if sum(1 << m for m in limits) != motors:
+                return False, "incomplete Auto/LUT motor limits"
 
-        joint_results = snapshot.get("joint_calib_results", [])
-        if len(joint_results) != ENCODER_COUNT:
-            return False, f"invalid joint calibration count: {len(joint_results)}"
-        active_joint_mask &= (1 << ENCODER_COUNT) - 1
-        if active_joint_mask == 0:
-            for joint_idx, result in enumerate(joint_results):
-                if isinstance(result, dict) and bool(result.get("success", False)):
-                    active_joint_mask |= (1 << joint_idx)
-
-        manual_ok, manual_message = self._restore_snapshot_manual_references(
-            snapshot
-        )
-        if not manual_ok:
-            return False, manual_message
-        with self.state_lock:
-            local_manual_mask = int(
-                getattr(self.current_state, "manual_reference_valid_bitmap", 0)
-                or 0
-            )
-            local_manual_min = list(
-                getattr(self.current_state, "manual_reference_min_raw", []) or []
-            )
-            local_manual_max = list(
-                getattr(self.current_state, "manual_reference_max_raw", []) or []
-            )
-            local_manual_committed = bool(
-                getattr(self.current_state, "manual_reference_committed", False)
-            )
-        if not local_manual_committed:
-            return False, "P4 Manual RAM image was not committed"
-        if (local_manual_mask & active_joint_mask) != active_joint_mask:
-            missing_mask = active_joint_mask & ~local_manual_mask
-            missing_text = ",".join(
-                f"J{idx:02d}"
-                for idx in range(ENCODER_COUNT)
-                if missing_mask & (1 << idx)
-            )
-            return False, f"P4 Manual references missing active joints: {missing_text}"
-        if (
-            len(local_manual_min) < ENCODER_COUNT
-            or len(local_manual_max) < ENCODER_COUNT
-        ):
-            return False, "P4 Manual endpoint readback is incomplete"
-        mismatched_manual_crc = [
-            joint_idx for joint_idx in range(ENCODER_COUNT)
-            if (active_joint_mask & (1 << joint_idx)) and
-            int(joint_results[joint_idx].get("manualReferenceCrc", 0) or 0)
-            != manual_encoder_reference_entry_crc(
-                joint_idx,
-                local_manual_min[joint_idx],
-                local_manual_max[joint_idx],
-            )
-        ]
-        if mismatched_manual_crc:
-            mismatch_text = ",".join(
-                f"J{idx:02d}" for idx in mismatched_manual_crc
-            )
-            return False, (
-                f"snapshot Manual CRC mismatch: {mismatch_text}; "
-                "re-run automatic calibration for these joints"
-            )
-        # 标定加载只覆盖快照实际包含的电机，P4 上其他已生效关节保持不变。
-        raw_active_motor_mask = snapshot.get("active_motor_mask", "0")
-        motor_update_mask = (
-            int(raw_active_motor_mask, 0)
-            if isinstance(raw_active_motor_mask, str)
-            else int(raw_active_motor_mask or 0)
-        )
-        # 固件对 mask 为 0 的 CALIB_LOAD_LIMITS 回 INVALID_DATA；
-        # Manual-only 快照没有电机范围可写，直接跳过。
-        if motor_update_mask:
-            limits_sent_at = time.monotonic()
-            self.comm.send_command(
-                ("calib_load_limits", motor_update_mask, valid_bitmap, mins, maxs)
-            )
-            if self._ack_status(CMD_CALIB_LOAD_LIMITS, CALIB_LOAD_ACK_TIMEOUT_S, limits_sent_at) != PROTO_ACK_STATUS_OK:
-                return False, "motor ABS limit load ACK timeout/reject"
-
-        loaded = 0
-        for joint_idx, result in enumerate(joint_results):
-            if (active_joint_mask & (1 << joint_idx)) == 0:
-                continue
-            if not isinstance(result, dict) or not bool(result.get("success", False)):
-                continue
-            payload = dict(result)
-            payload["joint"] = joint_idx
-            joint_sent_at = time.monotonic()
-            self.comm.send_command(("calib_load_joint", payload))
-            if self._ack_status(CMD_CALIB_LOAD_JOINT, CALIB_LOAD_ACK_TIMEOUT_S, joint_sent_at) != PROTO_ACK_STATUS_OK:
-                return False, f"J{joint_idx:02d} load ACK timeout/reject"
-            loaded += 1
-        if loaded == 0 and active_joint_mask != 0:
-            return False, "no valid joint calibration result in snapshot"
-        log_session("CALIB_LOAD", manual_message)
-        return True, f"loaded {loaded} joints" if loaded else manual_message
+            installed = self._restore_snapshot_manual_references(manual, auto, replace_mask, send, readback)
+            # P4 收到每个 LUT 时按已应用的收/放绳余量重建 ABS 边界，不能再下发旧限位。
+            for j, result in results.items():
+                send(("calib_load_joint", result), CMD_CALIB_LOAD_JOINT, f"J{j:02d} Auto")
+            if results:
+                actual = readback(results)
+                if (actual.manual_reference_valid_bitmap != installed.manual_reference_valid_bitmap
+                        or actual.manual_reference_crc != installed.manual_reference_crc
+                        or actual.auto_calibration_valid_bitmap != installed.auto_calibration_valid_bitmap | auto
+                        or actual.motor_abs_limit_valid_bitmap != installed.motor_abs_limit_valid_bitmap | motors):
+                    return False, "P4 Manual/Auto/ABS scope readback mismatch"
+                for j, expected in results.items():
+                    received = actual.joint_calib_results[j]
+                    # 固件用 float32 k * manualSpan + b 重算 angleMax；其余线字段
+                    # 重新编码可忽略未用 LUT 补位及额外装配诊断，并精确核对 k/b。
+                    if (not received or not math.isclose(received["angleMax"], expected["angleMax"],
+                                                          rel_tol=1e-6, abs_tol=1e-5)
+                            or build_calib_load_joint_cmd(dict(received, angleMax=expected["angleMax"])) != frames[j]):
+                        return False, f"J{j:02d} Auto/LUT RAM readback mismatch"
+                for motor, bounds in limits.items():
+                    if (actual.motor_abs_limit_min[motor], actual.motor_abs_limit_max[motor]) != bounds:
+                        return False, f"M{motor:02d} ABS limit readback mismatch"
+            check_session()
+            return True, f"P4 RAM verified: {valid.bit_count()} Manual, {len(results)} Auto/LUT"
+        except (OSError, ValueError, TypeError, KeyError, IndexError, OverflowError, struct.error) as exc:
+            return False, str(exc)
 
     def start(self):
         if self.comm:

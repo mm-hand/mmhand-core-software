@@ -17,6 +17,8 @@ run_data/
 # Active calibration is runtime data created by the first calibration.
 *.mmcal.json
 !tests/fixtures/calibration_bundle.mmcal.json
+desktop/resources/config/calibration_????????_????.json
+desktop/resources/config/.calibration_*.tmp
 # Atomic bundle writes leave this sibling behind if the process dies mid-save.
 desktop/resources/config/.*.mmcal.json.*.tmp
 # Live control parameters are local runtime state, seeded from .default.json.

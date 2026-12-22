@@ -9,7 +9,7 @@
 """
 from nicegui import ui
 from .common import (FINGERS, finger_cards, selection, label, show, quality, joint_label, display_joints,
-                     maintenance_allowed, maintenance_button, json_status, select_all_and_request, encoder_badge,
+                     maintenance_allowed, maintenance_button, json_status, calibration_toolbar, encoder_badge,
                      motor_badge)
 
 BADGE_TOOLTIP = ('Manual endpoint state. Release keeps the Manual endpoints; '
@@ -26,17 +26,9 @@ def detail_text(row):
 
 def build(hand, act, load_calibration, confirm):
     refreshers = []
-    with ui.row().classes('page-toolbar'):
-        load_button = maintenance_button(ui.button('Load Joint & Motor Calibration', on_click=load_calibration))
-        clear_button = maintenance_button(ui.button('Clear Manual Selected', on_click=lambda: confirm(
+    toolbar = calibration_toolbar(hand, load_calibration, confirm,
+        ('Clear Manual Selected', lambda: confirm(
             'Clear selected Manual endpoints and their Auto/LUT results?', hand.request_clear_manual)))
-        release_button = maintenance_button(ui.button('Release Selected Tendons', on_click=lambda: confirm(
-            "Release only the selected joints' tendons by another 1500 counts. Their motor calibration and multi-turn anchors will be reset. Stop motion first.",
-            hand.request_release_rope)))
-        release_all_button = maintenance_button(ui.button('Release All Tendons', on_click=lambda: confirm(
-            'Release all joints\' tendons by another 1500 counts. Their motor calibration and multi-turn anchors will be reset. Stop motion first.',
-            lambda: select_all_and_request(hand, 'selected_joints', hand.request_release_rope))))
-        counts = label()
     with finger_cards():
         for name, indices in FINGERS:
             with ui.card().classes('w-full'):
@@ -83,10 +75,7 @@ def build(hand, act, load_calibration, confirm):
                         info.set_text(detail_text(row))
                     refreshers.append(refresh)
     def refresh(snapshot):
-        allowed = maintenance_allowed(snapshot)
-        for button in (load_button, clear_button, release_button, release_all_button):
-            button.set_enabled(allowed)
-        counts.set_text(f"Manual: {sum(j['manual_valid'] for j in snapshot['joints'])}/21")
+        toolbar(snapshot, f"Manual: {sum(j['manual_valid'] for j in snapshot['joints'])}/21")
         for update in refreshers:
             update(snapshot)
     return refresh

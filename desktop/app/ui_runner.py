@@ -41,7 +41,7 @@ def run_ui(*, ros2_enabled=True, backend=None, show=True, port=8080):
     hand = backend or HandBackend()
     # 唯一外部目标入口：J00-J20 的角度（度）。
     bridges = [Ros2JointTargetBridge(hand)] if ros2_enabled else []
-    hand.open_application(replay_service=ReplayService(hand))
+    hand.open_application(replay_service=ReplayService(hand), sync_calibration=True)
     try:
         if bridges:
             failures = []

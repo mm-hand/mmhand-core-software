@@ -1,19 +1,12 @@
-"""掉电后多圈对账：只平移标定包的伺服 ABS 字段。"""
+"""掉电后多圈对账：只平移选中电机的锚点与 LUT。"""
+
+from copy import deepcopy
 
 import pytest
 
+from _bundle_helpers import add_auto
+from desktop.core.calibration_snapshot import auto_limits, auto_result, empty_snapshot, get_joint
 from desktop.core.multiturn_frame import shift_snapshot, turn_offset
-
-
-def _snapshot():
-    return {
-        'multiturn_anchor_valid_bitmap': '0x7ffffff',
-        'multiturn_anchor_logical_abs': [0] * 27,
-        'motor_abs_limit_valid_bitmap': '0x7ffffff',
-        'motor_abs_limit_min': [0] * 27,
-        'motor_abs_limit_max': [0] * 27,
-        'joint_calib_results': [None] * 21,
-    }
 
 
 @pytest.mark.parametrize('anchor,current,sign,offset', [
@@ -37,43 +30,41 @@ def test_turn_offset_rejects_unknown_direction():
         turn_offset(0, 0, 0)
 
 
-def test_shift_moves_anchors_limits_and_lut_but_not_encoder_raw():
-    snapshot = _snapshot()
-    snapshot['multiturn_anchor_logical_abs'][11] = 18109
-    snapshot['motor_abs_limit_min'][11] = 18000
-    snapshot['joint_calib_results'][9] = {
-        'tendonLutMotor': [11, 255],
-        'startServoAbs': 18000,
-        'tightServoAbs': 18109,
-        'zeroEncoder': 8115,
-        'tendonLutMotorAbs': [[18000, 18109], [0, 0]],
-    }
+def test_shift_moves_only_selected_anchors_and_lut_and_recomputes_limits():
+    bundle = empty_snapshot()
+    bundle['anchors'] = {'M12': 18109, 'M13': 5000, 'M26': 4096}
+    joint = add_auto(bundle, 9, M12=[18000, 18080, 18109])
+    joint['kinematics'] = dict(k=0.02, b=1, xyz=[1, 2, 3], rpy=[0, 0, 0])
+    original = deepcopy(bundle)
 
-    shifted = shift_snapshot(snapshot, {11: 4})
+    shifted = shift_snapshot(bundle, {12: 4, 26: 1})
 
-    assert shifted['multiturn_anchor_logical_abs'][11] == 18109 - 4 * 4096
-    assert shifted['motor_abs_limit_min'][11] == 18000 - 4 * 4096
-    result = shifted['joint_calib_results'][9]
-    assert result['startServoAbs'] == 18000 - 4 * 4096
-    assert result['tightServoAbs'] == 18109 - 4 * 4096
-    assert result['tendonLutMotorAbs'][0] == [18000 - 4 * 4096, 18109 - 4 * 4096]
-    assert result['zeroEncoder'] == 8115  # 编码器 raw 不动
-    assert snapshot['multiturn_anchor_logical_abs'][11] == 18109  # 原快照不变
+    assert bundle == original
+    assert shifted['anchors'] == {'M12': 1725, 'M13': 5000, 'M26': 0}
+    expected = deepcopy(original['fingers'])
+    expected['middle']['J09']['auto']['lut']['M12'] = [1616, 1696, 1725]
+    assert shifted['fingers'] == expected
+    result = auto_result(shifted, 9)
+    assert auto_limits(result, (0, 0, 0))[12] == (1616, 1725)
+    assert auto_limits(result, (20, 20, 0))[12] == (1596, 1745)
 
 
-def test_shift_refuses_values_outside_the_servo_command_range():
-    snapshot = _snapshot()
-    snapshot['multiturn_anchor_logical_abs'][0] = -30000
+@pytest.mark.parametrize('sign', [-1, 1])
+@pytest.mark.parametrize('field', ['anchor', 'lut'])
+def test_shift_refuses_one_count_beyond_servo_range_without_partial_changes(sign, field):
+    bundle = empty_snapshot()
+    value = sign * (30715 - 4096 + 1)
+    bundle['anchors'] = {'M00': value if field == 'anchor' else 0}
+    add_auto(bundle, 0, M00=[0, value if field == 'lut' else 100], M01=[100, 0])
+    original = deepcopy(bundle)
     with pytest.raises(ValueError, match='M00'):
-        shift_snapshot(snapshot, {0: 1})
+        shift_snapshot(bundle, {0: -sign})
+    assert bundle == original
 
 
-def test_dual_motor_columns_shift_independently_and_scalar_only_once():
-    snapshot = _snapshot()
-    snapshot['joint_calib_results'][0] = {
-        'tendonLutMotor': [0, 1], 'startServoAbs': 8192,
-        'tendonLutMotorAbs': [[8192, 8292], [-4096, -3996]],
-    }
-    result = shift_snapshot(snapshot, {0: 2, 1: -1})['joint_calib_results'][0]
-    assert result['startServoAbs'] == 0
-    assert result['tendonLutMotorAbs'] == [[0, 100], [0, 100]]
+def test_dual_motor_columns_shift_independently_without_creating_anchors():
+    bundle = empty_snapshot()
+    add_auto(bundle, 0, M00=[8192, 8292], M01=[-4096, -3996])
+    shifted = shift_snapshot(bundle, {0: 2, 1: -1})
+    assert get_joint(shifted, 0)['auto']['lut'] == {'M00': [0, 100], 'M01': [0, 100]}
+    assert not shifted['anchors']

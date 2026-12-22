@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from desktop.core import calibration_workflow
+from desktop.core.calibration_snapshot import empty_snapshot
 from desktop.core.calibration_workflow import CalibrationWorkflowService
 from desktop.core.data_models import HandModel
 from desktop.core.host_calibration import dual_motor, flow
@@ -453,7 +454,7 @@ def test_begin_calibration_auto_includes_missing_aa_dependency(tmp_path, monkeyp
     monkeypatch.setattr(calibration_workflow, 'run_host_calibration', host_run)
     service = CalibrationWorkflowService(Controller(), tmp_path / 'calib.json')
     monkeypatch.setattr(service._store, 'exists', lambda: True)
-    monkeypatch.setattr(service._store, 'load', lambda: {'joint_calib_results': [None] * 21})
+    monkeypatch.setattr(service._store, 'load', empty_snapshot)
 
     baseline = HandModel()
     baseline.manual_reference_valid_bitmap = (1 << 21) - 1

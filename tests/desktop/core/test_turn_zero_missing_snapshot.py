@@ -13,12 +13,12 @@ from unittest.mock import Mock
 
 from _clock_helpers import stamp
 
+from desktop import paths
 from desktop.core import core_logic
 from desktop.core.calibration_snapshot import invalidate_snapshot_multiturn_anchors
 from desktop.core.core_logic import HandController
 from desktop.core.protocol import (
     CMD_RESET,
-    CMD_MOTOR_ABS_ZERO,
     HOST_PROTOCOL_VERSION,
     PROTO_ACK_STATUS_QUEUED,
     SYSTEM_STATE_IDLE,
@@ -28,6 +28,7 @@ MASK = 0b111
 
 
 def make_controller(monkeypatch, tmp_path):
+    monkeypatch.setattr(paths, "DATA_DIR", tmp_path)
     controller = HandController()
     controller.comm = Mock()
     controller.comm.send_command.return_value = True
@@ -49,7 +50,6 @@ def make_controller(monkeypatch, tmp_path):
     state.servo_rebase_zero_result_token = 7
     state.has_servo_angle_data = True
     monkeypatch.setattr(core_logic, "_active_urdf_repo_path", lambda: "tests://repo/model.urdf")
-    monkeypatch.setattr(core_logic, "CALIB_ACTIVE_SNAPSHOT_PATH", tmp_path / "missing.mmcal.json")
     monkeypatch.setattr(core_logic, "SERVO_REBASE_ZERO_ACK_TIMEOUT_S", 1.0)
     monkeypatch.setattr(core_logic, "SERVO_REBASE_ZERO_RESULT_TIMEOUT_S", 1.0)
     return controller
@@ -66,11 +66,12 @@ def publish_full_success(controller, mask):
 
 
 def test_multiturn_anchor_invalidation_tolerates_missing_snapshot(tmp_path):
-    missing = tmp_path / "missing.mmcal.json"
+    missing = tmp_path / "missing.json"
     result = invalidate_snapshot_multiturn_anchors(
         missing, motor_mask=MASK, reason="manual_prepare",
     )
     assert result is None
+    assert not missing.exists()
 
 
 def test_turn_zero_succeeds_without_calibration_bundle(monkeypatch, tmp_path):

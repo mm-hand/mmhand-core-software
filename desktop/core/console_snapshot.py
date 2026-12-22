@@ -18,7 +18,6 @@ from .electrical_status import can_state, joint_states
 from .host_calibration.math import forward_encoder_delta, deg_to_encoder_count, f32
 from .host_calibration.config import joint_motors
 from .motor_mapping import MOTOR_TO_JOINT_INDEX
-from .calibration_snapshot import parse_mask
 from .angle_mapping import get_spec
 from .data_models import resolve_joint_workspace_range
 from .protocol import (
@@ -305,11 +304,8 @@ def enrich_snapshot(hand, state, snapshot, now, fresh):
     ]
     snapshot['import_preview'] = None
     for token, preview in hand._import_previews.items():
-        payload = preview['payload']
-        snapshot['import_preview'] = dict(token=token, name=preview['name'], saved_at=payload.get('saved_at_host_time', 'Unknown'),
-            profile=payload.get('hand_profile', 'Unknown'), joints=parse_mask(payload.get('active_joint_mask')),
-            manual_joints=parse_mask(payload.get('manual_reference_valid_bitmap')),
-            motors=parse_mask(payload.get('active_motor_mask')))
+        snapshot['import_preview'] = dict(token=token, name=preview['name'],
+                                          replace=preview['replace'], clear=preview['clear'])
     tactile = snapshot['tactile']
     tactile.update(level=state.tactile_data_level, modules=[])
     for f, finger in enumerate(state.tactile_data):

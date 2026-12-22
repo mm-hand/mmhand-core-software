@@ -12,11 +12,12 @@
 from __future__ import annotations
 
 import re
-import time
 from pathlib import Path
 from typing import Iterable
 
 from .protocol import MOTOR_COUNT, VALID_MOTOR_MASK
+from .calibration_snapshot import (CalibrationSnapshotStore, atomic_write_snapshot, empty_snapshot,
+                                   multiturn_anchor_fields, snapshot_write_transaction)
 
 
 class DeviceStateStoreError(ValueError):
@@ -79,76 +80,36 @@ def multiturn_identity_compatible(saved: dict, current: dict) -> bool:
 class BundleMultiTurnStore:
     """The active calibration bundle is the sole native-ABS recovery snapshot."""
 
-    def __init__(self, path: Path | str):
-        self.path = Path(path)
+    def __init__(self, path: Path | str | None = None):
+        self.store = CalibrationSnapshotStore(path)
 
-    def _bundle(self) -> dict:
-        from .calibration_snapshot import read_snapshot
-        return read_snapshot(self.path)
+    @property
+    def path(self):
+        return self.store.path
 
     def load(self, *, identity: dict | None = None) -> dict:
-        from .calibration_snapshot import format_mask, multiturn_anchor_fields
-        payload = self._bundle()
-        valid, logical_abs, _raw = multiturn_anchor_fields(payload)
-        saved_identity = {
-            "device_id": payload.get("device_id", ""),
-            "urdf_repo_path": payload.get("urdf_repo_path", ""),
-            "product_fingerprint": payload.get("product_fingerprint", {}),
-        }
-        if identity is not None and not multiturn_identity_compatible(saved_identity, identity):
-            raise DeviceStateStoreError("runtime anchors belong to another product/calibration")
-        return {
-            "identity": saved_identity,
-            "saved_at_host_time": payload.get("multiturn_anchor_saved_at_host_time", 0.0),
-            "valid_motor_mask": format_mask(valid),
-            "logical_abs": logical_abs,
-            "raw": [value % 4096 for value in logical_abs],
-        }
+        return self._coordinates(self.store.load(), identity)
+
+    @staticmethod
+    def _coordinates(bundle, identity):
+        if identity is not None and not multiturn_identity_compatible(bundle['identity'], identity):
+            raise DeviceStateStoreError('Runtime anchors belong to another product/calibration')
+        mask, values, raw = multiturn_anchor_fields(bundle)
+        return dict(identity=bundle['identity'], valid_motor_mask=f'0x{mask:08X}', logical_abs=values, raw=raw)
 
     def save(self, *, identity: dict, valid_motor_mask: int,
              logical_abs: Iterable[int]) -> dict:
-        from .calibration_snapshot import update_snapshot_multiturn_anchors
         if not multiturn_identity_compatible(identity, identity):
             raise DeviceStateStoreError("native ABS requires a valid product identity")
         valid_motor_mask = int(valid_motor_mask) & VALID_MOTOR_MASK
         if not valid_motor_mask:
             raise DeviceStateStoreError("native ABS snapshot requires trusted motors")
         absolute = _fixed_int_list(logical_abs, MOTOR_COUNT)
-        from .calibration_snapshot import (_empty_v7_snapshot, atomic_write_snapshot,
-                                           format_mask, snapshot_write_transaction)
-        # Direct control on a never-calibrated device still needs one native-ABS bundle.
         with snapshot_write_transaction():
-            if not self.path.exists():
-                payload = _empty_v7_snapshot()
-                payload.update(identity)
-                payload.update(
-                    # 许可名单登记全部电机，而不是“建包这一刻恰好可信的电机”。
-                    # 建包时某只电机可能还在归零或暂时不可信，名单一旦冻结就再
-                    # 也放不进来（2026-11-15 M26 事件）。名单只是写锚点的许可，
-                    # 真实锚点仍由 multiturn_anchor_valid_bitmap 和可信反馈决定。
-                    scoped_native_abs_motor_mask=format_mask(VALID_MOTOR_MASK),
-                    multiturn_anchor_valid_bitmap=format_mask(valid_motor_mask),
-                    multiturn_anchor_logical_abs=absolute,
-                    multiturn_anchor_saved_at_host_time=time.time(),
-                )
-                atomic_write_snapshot(self.path, payload)
-                return self.load()
-        payload = self._bundle()
-        saved_identity = {
-            "device_id": payload.get("device_id", ""),
-            "urdf_repo_path": payload.get("urdf_repo_path", ""),
-            "product_fingerprint": payload.get("product_fingerprint", {}),
-        }
-        if not multiturn_identity_compatible(saved_identity, identity):
-            raise DeviceStateStoreError("runtime anchors belong to another product/calibration")
-        update_snapshot_multiturn_anchors(
-            self.path,
-            motor_mask=int(valid_motor_mask) & VALID_MOTOR_MASK,
-            logical_abs=absolute,
-            raw=[value % 4096 for value in absolute],
-        )
-        return self.load()
-
-    def invalidate_motor_mask(self, motor_mask: int, *, reason: str) -> dict | None:
-        from .calibration_snapshot import invalidate_snapshot_multiturn_anchors
-        return invalidate_snapshot_multiturn_anchors(self.path, motor_mask=motor_mask, reason=reason)
+            bundle = self.store.load() if self.store.exists() else empty_snapshot(identity)
+            self._coordinates(bundle, identity)
+            updates = {f'M{m:02d}': value for m, value in enumerate(absolute) if valid_motor_mask & (1 << m)}
+            if not updates.items() <= bundle['anchors'].items():
+                bundle['anchors'].update(updates)
+                atomic_write_snapshot(self.path, bundle, backup=False)
+            return self._coordinates(bundle, identity)

@@ -132,9 +132,8 @@ def build_probe_csv(path, joint, start_deg, lo, hi, speed, duration):
 
 
 def read_lut_from_bundle(joint, motor):
-    from desktop.paths import CALIB_ACTIVE_SNAPSHOT_PATH
-    payload = json.loads(CALIB_ACTIVE_SNAPSHOT_PATH.read_text(encoding='utf-8'))
-    result = payload['joint_calib_results'][joint]
+    from desktop.core.calibration_snapshot import CalibrationSnapshotStore, auto_result
+    result = auto_result(CalibrationSnapshotStore().load(), joint)
     return lut_from_result(result, motor) if isinstance(result, dict) and result.get('success') else None
 
 
@@ -322,10 +321,10 @@ def main(argv=None):
 
     from desktop.core.hand_backend import HandBackend
     from desktop.replay.replay_service import ReplayService
-    from desktop.paths import CALIB_ACTIVE_SNAPSHOT_PATH
+    from desktop.core.calibration_snapshot import CalibrationSnapshotStore, auto_result
 
     hand = HandBackend()
-    hand.open_application(replay_service=ReplayService(hand))
+    hand.open_application(replay_service=ReplayService(hand), sync_calibration=not args.dry_run)
     try:
         hand.request_recording(False)
         print(f'[probe] connect {args.port}')
@@ -341,16 +340,20 @@ def main(argv=None):
         wait_until(lambda: str(hand.application_snapshot(include_curves=False)
                                .get('control_parameter_sync', '')).startswith('APPLIED'),
                    'Control parameters applied', 20.0)
+        if not args.dry_run:
+            wait_until(lambda: not hand.application_snapshot(include_curves=False)['busy'] and
+                       hand._calibration_sync.startswith(('APPLIED', 'FAILED', 'EMPTY')),
+                       'Calibration sync', 30.0)
+            if not hand._calibration_sync.startswith('APPLIED'):
+                raise RuntimeError(hand._calibration_sync)
         snapshot = hand.application_snapshot(include_curves=False)
         motor = int(snapshot['joints'][joint]['motors'][0])
-        bundle_before = json.loads(Path(CALIB_ACTIVE_SNAPSHOT_PATH).read_text(encoding='utf-8'))
-        (out_dir / 'calib_before.mmcal.json').write_text(
+        bundle_before = CalibrationSnapshotStore().load()
+        (out_dir / 'calib_before.json').write_text(
             json.dumps(bundle_before, ensure_ascii=False, indent=1), encoding='utf-8')
-        lut_before = None
-        if isinstance(bundle_before['joint_calib_results'][joint], dict) and \
-                bundle_before['joint_calib_results'][joint].get('success'):
-            lut_before = lut_from_result(bundle_before['joint_calib_results'][joint], motor)
-        print(f"[probe] bundle saved_at={bundle_before.get('saved_at_host_time')} motor=M{motor:02d} "
+        before = auto_result(bundle_before, joint)
+        lut_before = lut_from_result(before, motor) if before else None
+        print(f"[probe] motor=M{motor:02d} "
               f"before_lut={'yes' if lut_before else 'invalidated/none'}")
         print(f"[probe] J{joint:02d} angle={snapshot['joints'][joint]['angle']} "
               f"range=[{snapshot['joints'][joint]['min']}, {snapshot['joints'][joint]['max']}]")
@@ -358,15 +361,6 @@ def main(argv=None):
         if args.dry_run:
             print('[probe] dry run: no calibration, no motion')
             return 0
-
-        # P4 复位后 Manual RAM 与标定 RAM 都是空的，先把磁盘标定包重新装进去
-        #（等同界面上的 Load Joint & Motor Calibration），否则标定会报缺 Manual Min/Max。
-        restored, restore_message = hand._controller.load_calibration_snapshot(bundle_before)
-        if not restored:
-            raise RuntimeError(f'Load saved calibration failed: {restore_message}')
-        print(f'[probe] saved calibration loaded: {restore_message}')
-        wait_until(lambda: hand.get_state_snapshot().manual_reference_committed,
-                   'Manual reference committed', 10.0)
 
         if not args.skip_calibration:
             print(f'[probe] calibrating joints {joints} (each ~20 s)')

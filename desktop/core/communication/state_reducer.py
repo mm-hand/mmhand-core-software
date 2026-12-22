@@ -723,6 +723,7 @@ class StateReducer:
             for i in range(min(MOTOR_COUNT, len(mins), len(maxs))):
                 model.motor_abs_limit_min[i] = int(mins[i])
                 model.motor_abs_limit_max[i] = int(maxs[i])
+            model.monotonic_received['motor_abs_limit'] = time.monotonic()
             emitted = True
         return emitted
 
@@ -762,6 +763,11 @@ class StateReducer:
             model.has_manual_reference_status = True
             model.manual_reference_min_raw = list(parsed["min_raw"])
             model.manual_reference_max_raw = list(parsed["max_raw"])
+            # STATE_SYNC 只发送成功的 LUT；已失效的关节不会再有空包覆盖旧缓存。
+            for joint in range(ENCODER_COUNT):
+                if not model.auto_calibration_valid_bitmap & (1 << joint):
+                    model.joint_calib_results[joint] = None
+                    model.monotonic_received.pop(f'joint_calibration_{joint}', None)
             emitted = True
         return emitted
 
@@ -774,6 +780,7 @@ class StateReducer:
             if 0 <= joint_idx < ENCODER_COUNT:
                 new_result = dict(parsed)
                 model.joint_calib_results[joint_idx] = new_result
+                model.monotonic_received[f'joint_calibration_{joint_idx}'] = time.monotonic()
                 emitted = True
         return emitted
 

@@ -245,11 +245,8 @@ class TendonRawFitBuffer:
         self.append(encoder, primary_abs, secondary_abs)
 
 
-def build_calibration_result(io, joint: int, taut_encoder: int,
-                             zero_encoder: int, tight_encoder: int,
-                             taut_abs: int, zero_abs: int, tight_abs: int) -> dict | None:
-    # 与 P4 相同，zero_encoder 输入保留接口但用跨度公式重算。
-    del zero_encoder
+def encoder_trajectory(taut_encoder: int, tight_encoder: int) -> dict | None:
+    """从两个 Auto 端点重建 P4 的编码器轨迹和零位。"""
     span = forward_encoder_delta(taut_encoder, tight_encoder)
     total_deg = encoder_count_to_deg(span)
     if span <= 0 or not math.isfinite(total_deg) or total_deg >= kMaxTravelDeg:
@@ -258,13 +255,21 @@ def build_calibration_result(io, joint: int, taut_encoder: int,
     if zero_fraction <= 0.0 or zero_fraction >= 1.0:
         return None
     computed_zero = wrap_encoder_count(taut_encoder + round_to_int32(f32(f32(span) * zero_fraction)))
-    result = {"joint": joint, "success": True, "scaled": True,
-              "startEncoder": taut_encoder, "tightEncoder": tight_encoder,
-              "zeroEncoder": computed_zero, "encoderSpan": span,
-              "startServoAbs": taut_abs, "tightServoAbs": tight_abs,
-              "zeroServoAbs": zero_abs, "startDeg": kLutStartDeg,
-              "tightDeg": f32(kLutStartDeg + total_deg), "totalDeg": total_deg,
-              "angleMax": f32(kLutStartDeg + total_deg)}
+    return {"startEncoder": taut_encoder, "tightEncoder": tight_encoder,
+            "zeroEncoder": computed_zero, "encoderSpan": span, "startDeg": kLutStartDeg,
+            "tightDeg": f32(kLutStartDeg + total_deg), "totalDeg": total_deg}
+
+
+def build_calibration_result(io, joint: int, taut_encoder: int,
+                             zero_encoder: int, tight_encoder: int,
+                             taut_abs: int, zero_abs: int, tight_abs: int) -> dict | None:
+    # 与 P4 相同，zero_encoder 输入保留接口但用跨度公式重算。
+    del zero_encoder
+    result = encoder_trajectory(taut_encoder, tight_encoder)
+    if result is None:
+        return None
+    result.update(joint=joint, success=True, scaled=True, startServoAbs=taut_abs,
+                  tightServoAbs=tight_abs, zeroServoAbs=zero_abs)
     auto_min = wrap_encoder_count(taut_encoder)
     auto_max = wrap_encoder_count(tight_encoder)
     if not apply_manual_scaled_mapping(io, joint, result, auto_min, auto_max):

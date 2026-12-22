@@ -60,11 +60,8 @@ class MotorDevice:
 
 @pytest.fixture
 def renumber_device(hand, monkeypatch):
-    from desktop.core import calibration_snapshot
-
     invalidate = Mock()
-    monkeypatch.setattr(calibration_snapshot, 'invalidate_calibration_snapshot_scope', invalidate)
-    monkeypatch.setattr(hand._controller, '_invalidate_coordinate_anchors', Mock())
+    monkeypatch.setattr(hand._controller, '_invalidate_coordinate_anchors', invalidate)
     state = hand._controller.current_state
     state.has_product_fingerprint = True
     state.product_fingerprint = dict(device_id='1234567890ABCDEF', protocol_version=HOST_PROTOCOL_VERSION)
