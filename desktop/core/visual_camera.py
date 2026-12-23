@@ -1,6 +1,6 @@
 """D435 infrared tracking.
 
-职责：双目 AprilTag 位姿、左图标注和相机生命周期。
+职责：双目 AprilTag 位姿、左右红外预览标注和相机生命周期。
 禁止依赖：不操作机械手，不导入 UI。
 """
 from collections import Counter, defaultdict, deque
@@ -64,6 +64,8 @@ def _tag_detector():
 
 
 def _detect(image, detector):
+    if image is None:
+        return (), ()
     corners, markers, _ = detector.detectMarkers(image)
     ids = () if markers is None else tuple(markers.ravel().tolist())
     return corners, ids
@@ -74,14 +76,17 @@ def _unique_corners(corners, ids):
     return {tag: corner for tag, corner in zip(ids, corners) if counts[tag] == 1}
 
 
-def _left_preview(left, corners, ids, jitter):
-    height, width = left.shape
-    if width > PREVIEW_WIDTH:
-        left = cv2.resize(left, (PREVIEW_WIDTH, round(height * PREVIEW_WIDTH / width)),
-                          interpolation=cv2.INTER_AREA)
-    h, w = left.shape
-    draw = cv2.cvtColor(left, cv2.COLOR_GRAY2BGR)
+def _draw_eye(draw, image, detections, paired, jitter):
+    h, w = draw.shape[:2]
     font = cv2.FONT_HERSHEY_SIMPLEX
+    if image is None:
+        cv2.putText(draw, 'No frame', (w // 2 - 40, h // 2 + 6), font, .55, (205, 205, 205), 1, cv2.LINE_AA)
+        return
+    height, width = image.shape
+    if (height, width) != (h, w):
+        image = cv2.resize(image, (w, h), interpolation=cv2.INTER_AREA)
+    cv2.cvtColor(image, cv2.COLOR_GRAY2BGR, dst=draw)
+    corners, ids = detections
     cyan = (255, 255, 0)
 
     def write(text, origin, scale, color):
@@ -117,12 +122,24 @@ def _left_preview(left, corners, ids, jitter):
         write(r, (a, b + 25), .43, (0, 160, 255))
 
     # Keep the actual refined vertices on top, with four fractional bits.
-    for points in marks:
+    for tag, points in zip(ids, marks):
         fixed = np.rint(points * 16).astype(np.int32)
-        cv2.polylines(draw, [fixed], True, cyan, 1, cv2.LINE_AA, shift=4)
+        outline = cyan if tag in paired else (0, 128, 255)
+        cv2.polylines(draw, [fixed], True, outline, 2, cv2.LINE_AA, shift=4)
         for point in fixed:
             cv2.circle(draw, point, 4 * 16, (0, 0, 0), -1, cv2.LINE_AA, shift=4)
             cv2.circle(draw, point, 3 * 16, (0, 255, 255), -1, cv2.LINE_AA, shift=4)
+
+
+def _stereo_preview(left, right, left_tags, right_tags, paired, jitter):
+    # Both streams use the same profile. A single JPEG keeps the eyes on the
+    # same capture even when the browser skips frames or one eye is missing.
+    height, width = (left if left is not None else right).shape
+    w = min(width, PREVIEW_WIDTH)
+    h = round(height * w / width)
+    draw = np.zeros((h, 2 * w, 3), np.uint8)
+    _draw_eye(draw[:, :w], left, left_tags, paired, jitter)
+    _draw_eye(draw[:, w:], right, right_tags, paired, jitter)
     ok, jpeg = cv2.imencode('.jpg', draw, [cv2.IMWRITE_JPEG_QUALITY, 82,
                                          cv2.IMWRITE_JPEG_SAMPLING_FACTOR, cv2.IMWRITE_JPEG_SAMPLING_FACTOR_444])
     return jpeg.tobytes() if ok else b''
@@ -148,7 +165,7 @@ class VisualFrame:
 
 
 def _pair_time(left, right, key, now):
-    if not right:
+    if not left or not right:
         return None
     try:
         if not (left.supports_frame_metadata(key) and right.supports_frame_metadata(key)):
@@ -207,9 +224,11 @@ def _real_frames(stop):
         while not stop.is_set():
             pair = pipeline.wait_for_frames(1200)
             l, r = pair.get_infrared_frame(1), pair.get_infrared_frame(2)
-            if l:
+            if l or r:
                 stamp = _pair_time(l, r, backend_stamp, time.time())
-                yield np.asanyarray(l.get_data()), np.asanyarray(r.get_data()) if stamp is not None else None, rig, stamp
+                # Missing metadata disables fitting, not the available live views.
+                yield (np.asanyarray(l.get_data()) if l else None,
+                       np.asanyarray(r.get_data()) if r else None, rig, stamp)
     finally:
         pipeline.stop()
 
@@ -295,7 +314,7 @@ class VisualCamera:
                     running and bool(self._preview[1]), tuple(sorted(self._ids)))
 
     def preview_frame(self, owner):
-        """Latest JPEG and its sequence, or None for a closed/foreign stream."""
+        """Latest side-by-side JPEG and its sequence, or None for a closed/foreign stream."""
         with self._ready:
             return self._preview if self._running(owner) else None
 
@@ -352,19 +371,21 @@ class VisualCamera:
                     with self._ready:
                         recording = self._recording
                     received = time.monotonic()
-                    corners, ids = _detect(left, detector)
-                    hits = _unique_corners(corners, ids)
+                    left_tags = _detect(left, detector)
+                    right_tags = _detect(right, detector)
+                    synced = stamp is not None and left is not None and right is not None
                     pairs = {}
-                    if hits and stamp is not None and right is not None:
-                        other = _unique_corners(*_detect(right, detector))
+                    if synced:
+                        hits = _unique_corners(*left_tags)
+                        other = _unique_corners(*right_tags)
                         pairs = {tag: (hits[tag], other[tag]) for tag in hits.keys() & other.keys()}
                     with self._ready:
                         if self._stop.is_set():
                             break
                         self._sequence += 1
                         sequence = self._sequence
-                        self._synced = stamp is not None and right is not None
-                        self._ids.update(ids)
+                        self._synced = synced
+                        self._ids.update(left_tags[1])
                         last, values = self._jitter
                         # Queue only owned corner arrays, never SDK frame buffers.
                         self._pending = (recording, sequence, stamp, received, pairs, rig) if pairs else None
@@ -372,7 +393,7 @@ class VisualCamera:
                             self._ready.notify()
                     # A recent solve cannot vouch for a missing or ambiguous pair in this frame.
                     jitter = {tag: values[tag] for tag in pairs.keys() & values.keys()} if received - last < .5 else {}
-                    jpeg = _left_preview(left, corners, ids, jitter)
+                    jpeg = _stereo_preview(left, right, left_tags, right_tags, pairs, jitter)
                     with self._ready:
                         if jpeg:
                             self._preview = (sequence, jpeg)

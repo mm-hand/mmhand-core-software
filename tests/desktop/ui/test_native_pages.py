@@ -651,7 +651,7 @@ def test_visual_connect_waits_for_first_frame_and_tag_selection(page):
     refresh(snapshot)
     preview, = (e for e in client.elements.values() if isinstance(e, visual_view.VisualPreview))
     assert not preview._props['endpoint']
-    assert 'Left IR · 1 s σ · T (mm) / R (°)' in label_texts(client)
+    assert {'Cyan outline: stereo match', 'Orange outline: unpaired', '1 s σ · T (mm) / R (°)'} <= set(label_texts(client))
     camera.snapshot.return_value = (True, True, '', True, (0, 1))
     refresh(snapshot)
     assert preview._props['endpoint'].startswith('/visual-preview/')
@@ -1705,7 +1705,7 @@ def test_visual_page_selects_palm_records_one_finger_and_compares_the_same_count
     status = next(e for e in client.elements.values() if isinstance(e, ui.label) and 'Interrupted recordings' in e.text)
     notices = status.parent_slot.parent
     preview_row = scene.parent_slot.parent.parent_slot.parent
-    assert preview.parent_slot.parent.parent_slot.parent.parent_slot.parent is preview_row
+    assert preview.parent_slot.parent.parent_slot.parent is preview_row
     siblings = preview_row.parent_slot.children
     assert siblings.index(notices) < siblings.index(preview_row)
     _, summary = notices.default_slot.children

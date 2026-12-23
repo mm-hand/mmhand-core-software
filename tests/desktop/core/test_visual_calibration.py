@@ -67,16 +67,23 @@ def _images(tag=17, bit_errors=0):
 def test_preview_marks_ids_and_stereo_uses_only_unique_pairs():
     left, right, rig, detector = _images()
     corners, ids = visual_camera._detect(left, detector)
-    jpeg = visual_camera._left_preview(left, corners, ids, {})
-    preview = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
-    width = visual_camera.PREVIEW_WIDTH
-    assert preview.shape[:2] == (round(left.shape[0] * width / left.shape[1]), width)
-    assert np.any(preview[:, :, 0] != preview[:, :, 1])
+    right_tags = visual_camera._detect(right, detector)
     selected = {17, 42}
     assert set(ids) == selected
     hits = visual_camera._unique_corners(corners, ids)
-    other = visual_camera._unique_corners(*visual_camera._detect(right, detector))
+    other = visual_camera._unique_corners(*right_tags)
     pairs = {tag: (hits[tag], other[tag]) for tag in selected}
+    jpeg = visual_camera._stereo_preview(left, right, (corners, ids), right_tags, pairs, {})
+    preview = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+    width = visual_camera.PREVIEW_WIDTH
+    height = round(left.shape[0] * width / left.shape[1])
+    assert preview.shape[:2] == (height, 2 * width)
+    # The rig projects each tag at different pixels in the two eyes.
+    for eye, tags in zip(np.hsplit(preview, 2), (hits, other)):
+        for points in tags.values():
+            for x, y in np.rint(points[0] * (width / left.shape[1], height / left.shape[0])).astype(int):
+                b, g, r = eye[y, x]
+                assert b < 70 and min(g, r) > 180
     poses = visual_camera._stereo_poses(pairs, rig)
     assert set(poses) == selected
     # Preview can track a single tag, but still requires both eyes.
@@ -96,7 +103,8 @@ def test_preview_marks_refined_corners_and_moves_labels_at_edges(monkeypatch, ba
     monkeypatch.setattr(cv2, 'putText', trace)
     left = np.full((480, 848), background, np.uint8)
     edge = corners + np.float32((305, 0))
-    jpeg = visual_camera._left_preview(left, [corners, edge], (42, 7), {42: (.124, 1.789)})
+    tags = ([corners, edge], (42, 7))
+    jpeg = visual_camera._stereo_preview(left, left, tags, tags, {42, 7}, {42: (.124, 1.789)})
     image = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
     b, g, r = cv2.split(image[125:165, 220:292])
     assert np.count_nonzero((g > 150) & (b < 100) & (r < 100)) > 20
@@ -153,6 +161,7 @@ def test_camera_pairs_backend_timestamps_on_host_epoch():
     assert _pair_time(left, frame(epoch + 12), key, now) == (2 * epoch + 12) / 2000
     assert _pair_time(left, frame(epoch + 13), key, now) is None
     assert _pair_time(left, None, key, now) is None
+    assert _pair_time(None, left, key, now) is None
     assert _pair_time(left, frame(None), key, now) is None
     assert _pair_time(frame(epoch * 1000), frame(epoch * 1000), key, now) is None
     assert _pair_time(left, left, key, now + 1) is None
@@ -197,6 +206,72 @@ def test_single_camera_owner_and_preview_without_timestamp(monkeypatch):
     assert closed.is_set() and not camera.snapshot(owner)[0]
 
 
+def test_stereo_preview_shows_unpaired_tags_and_never_reuses_a_missing_eye(monkeypatch):
+    left, right, rig, detector = _images()
+    blank = np.full_like(left, 255)
+    inputs, consumed = Queue(), Queue()
+
+    def frames(stop):
+        while not stop.is_set():
+            try:
+                a, b, stamp = inputs.get(timeout=.05)
+            except Empty:
+                continue
+            yield a, b, rig, stamp
+            consumed.put(True)
+
+    monkeypatch.setattr(visual_camera, '_real_frames', frames)
+    camera = visual_camera.VisualCamera()
+
+    def preview(a, b, stamp):
+        inputs.put((a, b, stamp))
+        assert consumed.get(timeout=2)
+        _, jpeg = camera.preview_frame('stereo')
+        return np.hsplit(cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR), 2)
+
+    def check_outlines(image, source, paired):
+        # Sample the actual top edge, not the orange R text or yellow corners.
+        tags = visual_camera._unique_corners(*visual_camera._detect(source, detector))
+        assert len(tags) == 2
+        scale = np.array(image.shape[1::-1]) / source.shape[::-1]
+        for tag, corners in tags.items():
+            x, y = np.rint(corners[0, :2].mean(axis=0) * scale).astype(int)
+            color = (255, 255, 0) if tag in paired else (0, 128, 255)
+            np.testing.assert_allclose(image[y, x], color, atol=40)
+
+    try:
+        assert camera.start('stereo')
+        a, b = preview(left, right, 1.)
+        check_outlines(a, left, {17, 42})
+        check_outlines(b, right, {17, 42})
+        assert camera.begin_recording('stereo', 17, [42]) is not None
+        _, other, _, _ = _images(tag=9)
+        a, b = preview(left, other, 1.5)
+        check_outlines(a, left, {42})
+        check_outlines(b, other, {42})
+        a, b = preview(blank, right, 2.)
+        assert a.mean() > 250
+        check_outlines(b, right, set())  # right still detected without a left hit
+        a, b = preview(left, right, None)
+        check_outlines(a, left, set())  # both visible, timestamps not usable
+        check_outlines(b, right, set())
+        assert not camera.snapshot('stereo')[1]
+        a, b = preview(left, None, None)
+        check_outlines(a, left, set())
+        assert b.mean() < 5
+        a, b = preview(None, right, None)
+        assert a.mean() < 5
+        check_outlines(b, right, set())
+        camera.end_recording('stereo')
+        assert camera.frames('stereo', 0) == ()
+        a, b = preview(left, right, 3.)
+        check_outlines(a, left, {17, 42})
+        check_outlines(b, right, {17, 42})
+        assert camera.snapshot('stereo')[1]
+    finally:
+        camera.close()
+
+
 @pytest.mark.parametrize('restart', [False, True, 'preview'])
 def test_recording_uses_latest_owned_pair_without_blocking_preview(monkeypatch, restart):
     inputs, consumed = Queue(), Queue()
@@ -227,7 +302,7 @@ def test_recording_uses_latest_owned_pair_without_blocking_preview(monkeypatch, 
 
     monkeypatch.setattr(visual_camera, '_real_frames', frames)
     monkeypatch.setattr(visual_camera, '_detect', detect)
-    monkeypatch.setattr(visual_camera, '_left_preview', lambda n, *_: bytes([n]))
+    monkeypatch.setattr(visual_camera, '_stereo_preview', lambda n, right, *_: bytes([n, right[0, 0]]))
     monkeypatch.setattr(visual_camera, '_stereo_poses', fit)
     camera = visual_camera.VisualCamera()
     owner = 'preview-owner'
@@ -235,7 +310,7 @@ def test_recording_uses_latest_owned_pair_without_blocking_preview(monkeypatch, 
     def send(n):
         inputs.put(n)
         assert consumed.get(timeout=2) == n
-        assert camera.preview_frame(owner) == (n, bytes([n]))
+        assert camera.preview_frame(owner) == (n, bytes([n, n]))
 
     try:
         assert camera.start(owner)

@@ -119,17 +119,22 @@ turned a full revolution or moved against the release direction while unpowered.
   and Start Recording with P4 idle
   after Joint Calibration. Move the selected fingers slowly by hand, then Stop
   Recording and Solve. The D435 uses only the two infrared streams at
-  848×480 (30 FPS), falling back to 640×480 (30 or 15 FPS). The browser fetches
-  one left IR preview JPEG at a time, at most 512 pixels wide.
+  848×480 (30 FPS), falling back to 640×480 (30 or 15 FPS). **Left IR** and
+  **Right IR** show the two full views from the same capture. They share one
+  preview JPEG (up to 512 pixels per eye) and stack on narrow screens.
+  Keep the palm and fingertip borders inside both views throughout the motion.
   Both eyes must detect the same unique ID. The worker triangulates the four
   full-resolution corners and refines the pose against both images (2 px RMS
-  limit per eye). The left image shows the four measured yellow corners, a cyan
-  outline and the tag ID. Hold still to check each tag's last second of motion:
+  limit per eye). Each view shows its own yellow corners and green tag IDs.
+  Cyan outlines mark unique matches in a synchronized pair; orange means no
+  match. A match still needs a valid pose and encoder feedback to count as a sample.
+  Hold still to check each tag's last second of stereo motion in either view:
   T is the norm of the three translation standard deviations (mm), R the angular
   RMS about the mean orientation (degrees). `--` means warming up or no valid
   stereo pair. Recording requires the palm and at least one selected tip.
   Both streams need valid D435 `backend_timestamp` values (Unix milliseconds on
-  Windows) within 12 ms of each other. Otherwise only the left preview is available.
+  Windows) within 12 ms of each other. Otherwise the available images are
+  preview-only. A missing eye shows `No frame` instead of the previous image.
   A reload returns to Visual Calibration without reopening the camera or recording.
   Gray and light-blue hands show before/after FK with the same encoder readings.
   The five rows show synchronized sample counts, joint spans (1st–99th percentile

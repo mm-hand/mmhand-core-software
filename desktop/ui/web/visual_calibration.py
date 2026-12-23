@@ -1,4 +1,4 @@
-"""Visual Calibration page: left IR preview and two FK models.
+"""Visual Calibration page: stereo IR preview and two FK models.
 
 职责：展示相机和标定前后手姿态，组织只读采集、拟合和本地保存。
 禁止依赖：不得直接操作 P4、协议或串口。
@@ -23,7 +23,7 @@ PAGE = 'Visual Calibration (optional)'
 
 
 class VisualPreview(ui.element, component='visual_preview.js'):
-    """The browser fetches and decodes one JPEG at a time."""
+    """The browser fetches one JPEG at a time for the left and right views together."""
 
 
 def _manual(state):
@@ -93,16 +93,17 @@ def build(hand, camera, *, opening_from_url=False):
         message = text
         live.set_text(text)
 
-    preview_height = 'height:clamp(300px, 42dvh, 540px)'
     with ui.row().classes('w-full items-start gap-3'):
-        with ui.column().classes('grow basis-80 gap-1 min-w-0'):
-            ui.label('Left IR · 1 s σ · T (mm) / R (°)').classes('text-sm')
-            with ui.element('div').classes('relative w-full bg-black').style(preview_height):
-                image = VisualPreview()
-        with ui.column().classes('grow basis-80 gap-1 min-w-0'):
+        with ui.column().classes('gap-1 min-w-0').style('flex: 2.4 1 648px'):
+            image = VisualPreview().classes('w-full')
+            with ui.row().classes('w-full items-center gap-x-4 gap-y-1 text-xs text-slate-600'):
+                ui.label('Cyan outline: stereo match').classes('text-cyan-800')
+                ui.label('Orange outline: unpaired').classes('text-orange-800')
+                ui.label('1 s σ · T (mm) / R (°)')
+        with ui.column().classes('gap-1 min-w-0').style('flex: 1 1 320px'):
             ui.label('Gray: live URDF · Joint Calibration | Light blue: visual fit').classes('text-sm')
             scene = ui.scene(grid=False, camera=make_camera(), background_color='#ffffff',
-                             width=620, height=460).classes('w-full').style(preview_height)
+                             width=620, height=460).classes('w-full').style('height:clamp(260px, 20vw, 440px)')
             view = HandScene(scene)
             pose_status = ui.label().classes('text-xs')
 

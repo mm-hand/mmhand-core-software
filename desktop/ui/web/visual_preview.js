@@ -1,6 +1,17 @@
+const eyePanel = (side) => `
+  <div style="min-width:0">
+    <div class="text-sm q-mb-xs"><strong>${side} IR</strong></div>
+    <div class="relative-position bg-black" style="aspect-ratio:848/480">
+      <canvas ref="${side}" v-show="painted" class="absolute-full" role="img"
+              aria-label="D435 ${side.toLowerCase()} infrared preview"
+              style="width:100%;height:100%;object-fit:contain;display:block"></canvas>
+    </div>
+  </div>`;
+
 export default {
-  template: `<canvas ref="surface" v-show="painted" class="absolute-full" role="img" aria-label="D435 left infrared preview"
-                      style="width:100%;height:100%;object-fit:contain;display:block"></canvas>`,
+  template: `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr));gap:12px">
+               ${eyePanel('Left')}${eyePanel('Right')}
+             </div>`,
   props: { endpoint: { type: String, default: '' } },
   data() {
     return { active: false, painted: false, sequence: 0, timer: null, request: null };
@@ -63,10 +74,14 @@ export default {
         const bitmap = await createImageBitmap(await response.blob());
         try {
           if (!current()) return;
-          const canvas = this.$refs.surface;
-          if (canvas.width !== bitmap.width) canvas.width = bitmap.width;
-          if (canvas.height !== bitmap.height) canvas.height = bitmap.height;
-          canvas.getContext('2d', { alpha: false }).drawImage(bitmap, 0, 0);
+          // Paint both halves of one capture before the browser can repaint.
+          const width = bitmap.width / 2;
+          const height = bitmap.height;
+          for (const [canvas, x] of [[this.$refs.Left, 0], [this.$refs.Right, width]]) {
+            if (canvas.width !== width) canvas.width = width;
+            if (canvas.height !== height) canvas.height = height;
+            canvas.getContext('2d', { alpha: false }).drawImage(bitmap, x, 0, width, height, 0, 0, width, height);
+          }
           this.sequence = sequence;
           this.painted = true;
         } finally {
