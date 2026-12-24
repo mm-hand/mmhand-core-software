@@ -81,6 +81,27 @@ def maintenance_button(button):
         ui.tooltip(MAINTENANCE_TOOLTIP)
     return button
 
+ZERO_NOTICE = (
+    "Continuing sets every online, routable motor's current position to ABS 2048 and clears "
+    'its motor calibration from the saved calibration file. Motor Calibration zeroes the motors again when it starts.')
+
+
+def motor_zero_dialog(message, confirm, cancel=None):
+    def finish(action):
+        if not dialog.value:
+            return
+        dialog.close()
+        if action is not None:
+            action()
+
+    with ui.dialog().props('persistent') as dialog, ui.card().classes('w-[600px] max-w-full'):
+        ui.label(message).classes('text-sm whitespace-pre-wrap')
+        with ui.row():
+            ui.button('Cancel', on_click=lambda: finish(cancel)).props('flat dense')
+            ui.button('Initialize Motor Coordinates', on_click=lambda: finish(confirm)).props('dense color=primary')
+    return dialog
+
+
 def control_note():
     """Explain tab versus handover semantics on both control pages."""
     return ui.label('Tabs only change the view; ENABLE Selected requests a P4 handover to this page. '

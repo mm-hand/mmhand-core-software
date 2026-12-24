@@ -565,7 +565,7 @@ def build_page(hand, palm=None, *, view=''):
                             with ui.tab_panel(name) as panel:
                                 if name in LIVE_CALIBRATION or name == 'Hand': deferred[name] = panel
                                 elif name == 'Joint Calibration': refreshers[name] = joint_calibration.build(hand, act, open_import, confirm)
-                                elif name == 'Motor Calibration': refreshers[name] = motor_calibration.build(hand, act, open_import)
+                                elif name == 'Motor Calibration': refreshers[name] = motor_calibration.build(hand, act, open_import, confirm)
                                 elif name == 'Feedback Control': refreshers[name] = feedback_control.build(hand, act)
                                 elif name == 'Direct Control': refreshers[name] = direct_control.build(hand, act, confirm, leave_direct_control)
                                 elif name == 'Replay': refreshers[name] = replay.build(hand, act)

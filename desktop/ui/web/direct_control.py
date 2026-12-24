@@ -9,53 +9,24 @@
 """
 from nicegui import ui
 from .common import (FINGERS, finger_cards, selection, target_editor, label, show, quality,
-                     control_note, select_all_and_request, encoder_badge, motor_badge)
+                     control_note, select_all_and_request, encoder_badge, motor_badge, ZERO_NOTICE, motor_zero_dialog)
 
 ZERO_PROMPT = (
     'No motor calibration is loaded, so Direct Control has no motor coordinates. '
-    'Load a calibration file that includes motor calibration, or continue to set every '
-    "online motor's current position as ABS 2048. Continuing clears motor calibration from "
-    'the saved calibration file. Motor Calibration zeroes the motors again when it starts.')
+    'Load a calibration file that includes motor calibration, or initialize motor coordinates. ' + ZERO_NOTICE)
 
 
 def build(hand, act, confirm, leave=None):
     drafts, refreshers, initialized = {}, [], set()
-    answered = [False]
+    answered = False
 
-    def cancel_zero():
-        """未归零就不允许留在 Direct：关窗并回上一个页面。"""
-        zero_dialog.close()
-        answered[0] = False
-        if leave is not None:
-            leave()
+    def zero():
+        nonlocal answered
+        result = hand.request_direct_zero_all()
+        answered = result.accepted
+        return result
 
-    def confirm_zero():
-        zero_dialog.close()
-
-        def zero():
-            result = hand.request_direct_zero_all()
-            if not result.accepted:
-                answered[0] = False  # 归零没开始：下次进来重新拦
-            return result
-        act(zero)
-
-    # 弹窗只在建页时创建一次：渲染回调里只 open/close，沿用标定告警弹窗的写法。
-    # persistent：ESC / 点遮罩都不能绕过，只能 Cancel（离开）或 Confirm（归零）。
-    with ui.dialog().props('persistent') as zero_dialog, ui.card().classes('w-[600px] max-w-full'):
-        ui.label(ZERO_PROMPT).classes('text-sm whitespace-pre-wrap')
-        with ui.row():
-            ui.button('Cancel', on_click=cancel_zero).props('flat dense')
-            ui.button('Initialize Motor Coordinates', on_click=confirm_zero).props('dense color=primary')
-
-    def prompt_zero(snapshot):
-        """缺电机坐标时提示：载入标定文件，或初始化在线电机坐标。"""
-        if not snapshot.get('direct_zero_required'):
-            answered[0] = False
-            return
-        if answered[0] or zero_dialog.value:
-            return
-        answered[0] = True
-        zero_dialog.open()
+    zero_dialog = motor_zero_dialog(ZERO_PROMPT, lambda: act(zero), leave)
     initial = hand.application_snapshot(include_curves=False)
     zero_generations = {row['motor']: row.get('abs_zero_generation', 0) for row in initial['motors']}
     def send_selected():
@@ -118,7 +89,11 @@ def build(hand, act, confirm, leave=None):
                         limits.set_text(f"ABS Limits: {show(row['limits'])}")
                     refreshers.append(refresh)
     def refresh(snapshot):
+        nonlocal answered
         for update in refreshers:
             update(snapshot)
-        prompt_zero(snapshot)
+        if not snapshot.get('direct_zero_required'):
+            answered = False
+        elif not answered and not zero_dialog.value:
+            zero_dialog.open()
     return refresh

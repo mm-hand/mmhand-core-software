@@ -49,7 +49,7 @@ def test_every_native_page_builds_and_refreshes_unknown_feedback(page, name):
         'Joint Calibration': lambda: joint_calibration.build(hand, act, load, confirm),
         'Contact Calibration (optional)': lambda: contact_view.build(hand, act),
         visual_view.PAGE: lambda: visual_view.build(hand, VisualCamera()),
-        'Motor Calibration': lambda: motor_calibration.build(hand, act, load),
+        'Motor Calibration': lambda: motor_calibration.build(hand, act, load, confirm),
         'Feedback Control': lambda: feedback_control.build(hand, act),
         'Direct Control': lambda: direct_control.build(hand, act, confirm),
         'Replay': lambda: replay.build(hand, act), 'Curves': lambda: plots.build(),
@@ -274,7 +274,7 @@ def test_finger_joint_labels_and_order(page, name):
     hand, client = page
     builders = {
         'Joint Calibration': lambda: joint_calibration.build(hand, Mock(), Mock(), Mock()),
-        'Motor Calibration': lambda: motor_calibration.build(hand, Mock(), Mock()),
+        'Motor Calibration': lambda: motor_calibration.build(hand, Mock(), Mock(), Mock()),
         'Feedback Control': lambda: feedback_control.build(hand, Mock()),
         'Replay': lambda: replay.build(hand, Mock()),
     }
@@ -611,13 +611,14 @@ def test_joint_page_has_no_manual_save_buttons_or_progress_panels(page):
     labels = [e.text for e in client.elements.values() if isinstance(e, ui.button)]
     assert labels.count('Set Min') == labels.count('Set Max') == 21
     assert 'Load Joint & Motor Calibration' in labels
+    assert not any(text.startswith(('Hold', 'RESET', 'Locked')) for text in labels)
     assert all(word not in ' '.join(labels) for word in ('Retry', 'Write Modified', 'Validate', 'Install', 'Read back'))
 
 
-def test_joint_tightening_only_enables_with_saved_endpoints_and_fresh_loads(page):
+def test_motor_tightening_only_enables_with_saved_endpoints_and_fresh_loads(page):
     hand, client = page
     act = Mock()
-    refresh = joint_calibration.build(hand, act, Mock(), Mock())
+    refresh = motor_calibration.build(hand, act, Mock(), Mock())
     holds = [e for e in client.elements.values() if isinstance(e, ui.button) and e.text.startswith('Hold')]
     assert len(holds) == 27
     assert all(not b.enabled and {e.type for e in b._event_listeners.values()} == {'pointerdown'} for b in holds)
@@ -632,14 +633,18 @@ def test_joint_tightening_only_enables_with_saved_endpoints_and_fresh_loads(page
     assert all(b.enabled and b.text.startswith('RESET') and b.props['data-tightening'] == 'reset' for b in holds)
     snapshot['tightening_reset_pending'] = False
     refresh(snapshot)
-    by_label = {next(e.text for e in b.parent_slot.children if isinstance(e, ui.label)): b.text for b in holds}
-    expected = {f'M{m:02d} load: {m}': 'Hold to Tighten' for m in range(27)}
+    def loads():
+        return {row['motor']: row['load'] for table in client.elements.values()
+                if isinstance(table, ui.table) for row in table.rows}
+
+    assert loads() == {f'M{m:02d}': str(m) for m in range(27)}
+    by_id = {int(next(e.text for e in b.parent_slot.children if isinstance(e, ui.label))[1:]): b for b in holds}
+    expected = dict.fromkeys(range(27), 'Hold to Tighten')
     for primary in (0, 5, 10, 15, 20, 25):
-        expected[f'M{primary:02d} load: {primary}'] = 'Hold MAX'
-        expected[f'M{primary + 1:02d} load: {primary + 1}'] = 'Hold MIN'
-    assert by_label == expected
+        expected[primary] = 'Hold MAX'
+        expected[primary + 1] = 'Hold MIN'
+    assert {m: b.text for m, b in by_id.items()} == expected
     assert all(b.enabled and b.props['color'] == 'primary' and b.props['outline'] for b in holds)
-    by_id = {int(next(e.text for e in b.parent_slot.children if isinstance(e, ui.label))[1:3]): b for b in holds}
     snapshot['motors'][0]['load'] = -(0x400 | 200)
     snapshot['motors'][1]['load'] = 199
     snapshot['joints'][0]['joint_quality'] = ['OFFSET']
@@ -653,7 +658,6 @@ def test_joint_tightening_only_enables_with_saved_endpoints_and_fresh_loads(page
     assert by_id[2].enabled and by_id[2].text == 'Hold to Tighten'
     assert by_id[11].enabled and by_id[11].text == 'Hold MIN'
     assert by_id[10].enabled and by_id[10].text == 'Hold MAX'
-    assert any(isinstance(e, ui.tooltip) and 'difference 1121 counts' in e.text for e in client.elements.values())
     assert not by_id[3].enabled and by_id[3].text == 'Check Manual'
     assert not by_id[4].enabled and by_id[4].text == 'No data'
     for quality in ('PENDING', 'UNKNOWN', 'FAILED'):
@@ -675,25 +679,104 @@ def test_joint_tightening_only_enables_with_saved_endpoints_and_fresh_loads(page
     snapshot['motors'][8].update(telem_age_ms=None)
     snapshot['motors'][9].update(telem_age_ms=500)
     refresh(snapshot)
-    assert all(f'M{m:02d} load: —' in label_texts(client) for m in (5, 6, 7, 8))
-    assert 'M09 load: 9' in label_texts(client)
+    assert all(loads()[f'M{m:02d}'] == '—' for m in (5, 6, 7, 8))
+    assert loads()['M09'] == '9'
     refresh(dict(snapshot, communication='Stale data'))
-    assert all(f'M{m:02d} load: —' in label_texts(client) for m in range(27))
+    assert set(loads().values()) == {'—'}
     assert not any(b.enabled for b in holds)
     act.assert_not_called()
 
 
+def tightening_snapshot(hand, joint=4, reset_only=True):
+    snapshot = idle_snapshot(hand)
+    snapshot['tightening_reset_pending'] = reset_only
+    row = snapshot['joints'][joint]
+    row.update(manual_valid=True, joint_quality=['READY'], raw=0)
+    for motor in row['motors']:
+        snapshot['motors'][motor].update(online=True, telem_age_ms=0, load=0)
+    hand.application_snapshot = Mock(return_value=snapshot)
+    return snapshot
+
+
+@pytest.mark.parametrize('reset_only, unknown', [(True, 6), (False, 5)])
+def test_tightening_offers_zero_only_on_press_and_never_resumes(page, reset_only, unknown):
+    hand, client = page
+    snapshot = tightening_snapshot(hand, reset_only=reset_only)
+    snapshot['diagnostics']['multi_turn_unknown_bitmap'] = 1 << unknown
+    hand.request_manual_tightening = Mock(return_value=OperationResult(True, 'press', 'Accepted'))
+    hand.request_direct_zero_all = Mock(side_effect=[OperationResult(False, None, 'Busy'),
+                                                     OperationResult(True, 'zero', 'Accepted')])
+    refresh = motor_calibration.build(hand, lambda action: action(), Mock(), Mock())
+    refresh(snapshot)
+    dialog, choices = motor_zero_dialog(client)
+    assert not dialog.value
+    assert any('untrusted' in text and 'ABS 2048' in text and 'saved calibration file' in text
+               for text in label_texts(client))
+    maximum = button(client, 'RESET · MAX' if reset_only else 'Hold MAX')
+
+    def send(action, stamp):
+        element_event(maximum, 'pointerdown', dict(action=action, id=stamp, reset_only=reset_only))
+
+    send('start', 1)
+    assert dialog.value
+    click(choices['Cancel'])
+    assert not dialog.value
+    send('hold', 1)
+    send('stop', 1)
+    hand.request_direct_zero_all.assert_not_called()
+    for stamp in (2, 3):  # A rejected initialization only retries on a new press and confirmation.
+        send('start', stamp)
+        assert dialog.value
+        click(choices['Initialize Motor Coordinates'])
+        assert not dialog.value
+        click(choices['Initialize Motor Coordinates'])
+        assert hand.request_direct_zero_all.call_count == stamp - 1
+        send('hold', stamp)
+    hand.request_direct_zero_all.assert_called_with()
+    snapshot['diagnostics']['multi_turn_unknown_bitmap'] = 1 << 9  # Unrelated motor.
+    snapshot['direct_zero_required'] = True  # ABS limits remain absent after zeroing.
+    refresh(snapshot)
+    send('hold', 3)
+    send('stop', 3)
+    hand.request_manual_tightening.assert_not_called()
+    send('start', 4)
+    assert not dialog.value
+    hand.request_manual_tightening.assert_called_once()
+    assert hand.request_manual_tightening.call_args.args == (5,)
+    assert hand.request_manual_tightening.call_args.kwargs['reset_only'] is reset_only
+
+
+@pytest.mark.parametrize('change', [dict(stop_latched=True), dict(fault_active=True), dict(busy=True),
+                                    dict(communication='Stale data'), dict(motor_firmware_device='another P4'),
+                                    dict(diagnostics={'multi_turn_unknown_bitmap': 0}), 'disconnect'])
+def test_tightening_zero_rechecks_device_and_trust_before_confirmation(page, change):
+    hand, client = page
+    snapshot = tightening_snapshot(hand, joint=1)
+    act = Mock()
+    refresh = motor_calibration.build(hand, act, Mock(), Mock())
+    refresh(snapshot)
+    dialog, choices = motor_zero_dialog(client)
+    snapshot['diagnostics']['multi_turn_unknown_bitmap'] = 1 << 2  # Changed since last page refresh.
+    element_event(button(client, 'RESET P4'), 'pointerdown', dict(action='start', id=1, reset_only=True))
+    assert dialog.value
+    if change == 'disconnect':
+        client.disconnect_handlers[-1]()
+        assert not dialog.value
+    else:
+        snapshot.update(change)
+    click(choices['Initialize Motor Coordinates'])
+    assert not dialog.value
+    act.assert_not_called()
+
+
 @pytest.mark.parametrize('confirmed', [False, True])
-def test_joint_tightening_startup_reset_requires_a_new_press(page, monkeypatch, confirmed):
+def test_motor_tightening_startup_reset_requires_a_new_press(page, monkeypatch, confirmed):
     hand, client = page
     request = Mock(return_value=OperationResult(True, 'reset', 'Accepted'))
     monkeypatch.setattr(hand, 'request_manual_tightening', request)
-    monkeypatch.setattr(joint_calibration, 'monotonic', lambda: 0.)
-    refresh = joint_calibration.build(hand, lambda action: action(), Mock(), Mock())
-    snapshot = idle_snapshot(hand)
-    snapshot['joints'][4].update(manual_valid=True, joint_quality=['READY'], raw=0)
-    for m in (5, 6):
-        snapshot['motors'][m].update(online=True, telem_age_ms=0, load=0)
+    monkeypatch.setattr(motor_calibration, 'monotonic', lambda: 0.)
+    refresh = motor_calibration.build(hand, lambda action: action(), Mock(), Mock())
+    snapshot = tightening_snapshot(hand)
     refresh(snapshot)
     maximum, minimum = button(client, 'RESET · MAX'), button(client, 'RESET · MIN')
     assert any('RESET P4 only' in text for text in label_texts(client))
@@ -719,19 +802,15 @@ def test_joint_tightening_startup_reset_requires_a_new_press(page, monkeypatch, 
     assert minimum.text == ('Tightening MIN' if confirmed else 'Resetting P4')
 
 
-def test_joint_tightening_lease_expires_and_cannot_restart_or_affect_a_new_press(page, monkeypatch):
+def test_motor_tightening_lease_expires_and_cannot_restart_or_affect_a_new_press(page, monkeypatch):
     hand, client = page
     request = Mock(return_value=OperationResult(True, 'wind', 'Accepted'))
     confirm = Mock()
     now = [0.0]
     monkeypatch.setattr(hand, 'request_manual_tightening', request)
-    monkeypatch.setattr(joint_calibration, 'monotonic', lambda: now[0])
-    refresh = joint_calibration.build(hand, lambda action: action(), Mock(), confirm)
-    snapshot = idle_snapshot(hand)
-    snapshot['tightening_reset_pending'] = False
-    snapshot['joints'][4].update(manual_valid=True, joint_quality=['READY'], raw=0)
-    for m in (5, 6):
-        snapshot['motors'][m].update(online=True, telem_age_ms=0, load=0)
+    monkeypatch.setattr(motor_calibration, 'monotonic', lambda: now[0])
+    refresh = motor_calibration.build(hand, lambda action: action(), Mock(), confirm)
+    snapshot = tightening_snapshot(hand, reset_only=False)
     refresh(snapshot)
     def enabled(text):
         return next(b for b in client.elements.values() if isinstance(b, ui.button) and b.text == text and b.enabled)
@@ -782,16 +861,13 @@ def test_joint_tightening_lease_expires_and_cannot_restart_or_affect_a_new_press
 
 
 @pytest.mark.parametrize('terminal', ['SUCCESS', 'FAILED'])
-def test_joint_tightening_rejection_and_completion_do_not_leave_a_live_indicator(page, monkeypatch, terminal):
+def test_motor_tightening_rejection_and_completion_do_not_leave_a_live_indicator(page, monkeypatch, terminal):
     hand, client = page
-    monkeypatch.setattr(joint_calibration, 'monotonic', lambda: 0.)
+    monkeypatch.setattr(motor_calibration, 'monotonic', lambda: 0.)
     request = Mock(side_effect=[OperationResult(False, None, 'Busy'), OperationResult(True, 'wind', 'Accepted')])
     monkeypatch.setattr(hand, 'request_manual_tightening', request)
-    refresh = joint_calibration.build(hand, lambda action: action(), Mock(), Mock())
-    snapshot = idle_snapshot(hand)
-    snapshot['tightening_reset_pending'] = False
-    snapshot['joints'][1].update(manual_valid=True, joint_quality=['READY'], raw=0)
-    snapshot['motors'][2].update(online=True, telem_age_ms=0, load=0)
+    refresh = motor_calibration.build(hand, lambda action: action(), Mock(), Mock())
+    snapshot = tightening_snapshot(hand, joint=1, reset_only=False)
     refresh(snapshot)
     tighten = button(client, 'Hold to Tighten')
 
@@ -1019,8 +1095,9 @@ def idle_snapshot(hand):
     return snapshot
 
 
-def direct_zero_dialog(client):
-    dialog = next(element for element in client.elements.values() if isinstance(element, ui.dialog))
+def motor_zero_dialog(client):
+    dialog = next(element for element in client.elements.values()
+                  if isinstance(element, ui.dialog) and element.props.get('persistent'))
     card = next(child for child in dialog.default_slot.children if isinstance(child, ui.card))
     row = next(child for child in card.default_slot.children if isinstance(child, ui.row))
     return dialog, {child.text: child for child in row.default_slot.children
@@ -1038,7 +1115,7 @@ def test_direct_control_prompt_blocks_the_page_until_zeroing(page):
     leave = Mock()
     act = Mock(side_effect=lambda callback: callback())
     refresh = direct_control.build(hand, act, Mock(), leave)
-    dialog, buttons = direct_zero_dialog(client)
+    dialog, buttons = motor_zero_dialog(client)
     assert dialog._props.get('persistent')  # ESC / 遮罩都不能绕过
     assert not dialog.value
     snapshot = idle_snapshot(hand)
@@ -1101,7 +1178,7 @@ def test_cancelling_the_zero_prompt_returns_to_joint_calibration(page):
 def test_direct_control_does_not_prompt_without_fresh_motor_state(page):
     hand, client = page
     refresh = direct_control.build(hand, Mock(), Mock())
-    dialog, _buttons = direct_zero_dialog(client)
+    dialog, _buttons = motor_zero_dialog(client)
     for _ in range(3):
         refresh(hand.application_snapshot())
     assert not dialog.value
@@ -1114,7 +1191,9 @@ def test_joint_page_detail_is_manual_urdf_json_only_in_order(page):
     for row in snapshot['joints']:
         row.update(manual_min=-100, manual_max=200, span=300,
                    min=-5.5, max=10.5, json_status='Saved', raw=123)
+    snapshot['joints'][8].update(joint_quality=['OFFSET'], span=2975, urdf_span=4096, difference=1121)
     refresh(snapshot)
+    assert any(isinstance(e, ui.tooltip) and 'difference 1121 counts' in e.text for e in client.elements.values())
     details = [text for text in label_texts(client) if text.startswith('Manual Span:')]
     assert len(details) == 21
     lines = details[0].splitlines()  # J20 (thumb CMC) is displayed first.
@@ -1172,7 +1251,7 @@ def test_pending_quality_badges_read_need_calibration(page):
 
 def test_motor_page_has_compact_motor_columns_and_auto_fields(page):
     hand, client = page
-    refresh = motor_calibration.build(hand, Mock(), Mock())
+    refresh = motor_calibration.build(hand, Mock(), Mock(), Mock())
     snapshot = idle_snapshot(hand)
     for row in snapshot['joints']:
         row.update(auto_min=111, auto_max=222, auto_span=105, angle=1.5)
@@ -1196,7 +1275,7 @@ def test_motor_page_has_compact_motor_columns_and_auto_fields(page):
 
 def test_motor_page_points_at_a_suspect_manual_endpoint(page):
     hand, client = page
-    refresh = motor_calibration.build(hand, Mock(), Mock())
+    refresh = motor_calibration.build(hand, Mock(), Mock(), Mock())
     snapshot = idle_snapshot(hand)
     for row in snapshot['joints']:
         row.update(motor_quality=['READY'],
@@ -1235,7 +1314,7 @@ def test_motor_calibrate_requires_confirmation_each_time(page, label, joints):
     hand.request_calibration = Mock()
     hand.select_joints = Mock(return_value=Mock(accepted=True))
     act = Mock(side_effect=lambda callback: callback())
-    refresh = motor_calibration.build(hand, act, Mock())
+    refresh = motor_calibration.build(hand, act, Mock(), Mock())
     refresh(snapshot)
     calibrate = button(client, label)
     dialog = next(e for e in client.elements.values() if isinstance(e, ui.dialog))
@@ -1293,7 +1372,7 @@ def test_auto_start_rechecks_scope_before_next_refresh(page, change):
     snapshot = dict(idle_snapshot(hand), selected_joints=[4])
     hand.application_snapshot = Mock(return_value=snapshot)
     act = Mock()
-    motor_calibration.build(hand, act, Mock())(snapshot)
+    motor_calibration.build(hand, act, Mock(), Mock())(snapshot)
     click(button(client, 'Calibrate Selected'))
     snapshot.update(change)
     click(button(client, 'Start'))
@@ -1330,7 +1409,7 @@ def test_control_pages_show_joint_workspace_and_motor_limit_only_when_present(pa
 def test_joint_and_direct_rows_show_offline_motor_badges(page):
     hand, client = page
     joint_refresh = joint_calibration.build(hand, Mock(), Mock(), Mock())
-    motor_refresh = motor_calibration.build(hand, Mock(), Mock())
+    motor_refresh = motor_calibration.build(hand, Mock(), Mock(), Mock())
     feedback_refresh = feedback_control.build(hand, Mock())
     direct_refresh = direct_control.build(hand, Mock(), Mock())
     snapshot = idle_snapshot(hand)
@@ -1365,7 +1444,7 @@ def test_joint_and_direct_rows_show_offline_motor_badges(page):
 def test_joint_and_direct_rows_show_servo_fault_badges(page):
     hand, client = page
     joint_refresh = joint_calibration.build(hand, Mock(), Mock(), Mock())
-    motor_refresh = motor_calibration.build(hand, Mock(), Mock())
+    motor_refresh = motor_calibration.build(hand, Mock(), Mock(), Mock())
     feedback_refresh = feedback_control.build(hand, Mock())
     direct_refresh = direct_control.build(hand, Mock(), Mock())
     snapshot = idle_snapshot(hand)

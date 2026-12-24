@@ -60,26 +60,7 @@ ROS2 and replay stay independent of UI.
 
 - Joint Calibration captures Manual Min/Max, loads a calibration bundle and
   releases tendons. It shows Manual, URDF and JSON status; automatic calibration
-  results stay on Motor Calibration. Each tightening button shows its motor's
-  load magnitude (`—` for missing or stale feedback). Dual tendons use Manual MIN (secondary)
-  and MAX (primary), regardless of the model angle direction. After each desktop
-  app launch, the first eligible press on any tendon sends only `RESET` to P4.
-  It cannot override an explicit STOP or an active fault. Wait for confirmation,
-  release, then press and hold to tighten. An unconfirmed reset leaves the next
-  press reset-only. This step is shared across motors, tabs and reconnects.
-  A blue `Hold` button accepts a new press. Orange `Tightening` means the press has an active request,
-  not that motor movement has been confirmed. A gray button shows why a new
-  press is blocked (for example `No data`, `Taut`, or `Locked`). If a request
-  ends while still held, lift your finger before trying again. Only the selected
-  motor winds; releasing the button switches off torque on that motor only.
-  A valid, saved Manual pair matching P4, fresh feedback and an idle, fault-free
-  controller are required. A span difference greater than 360 counts from URDF
-  still shows an installation warning but does not block manual tightening.
-  A mechanical endpoint alone does not block slack take-up. P4 also switches off
-  torque at load magnitude 200 or after 200 ms
-  without a tightening command. The host stops on loss of the button heartbeat
-  or after 12 s. Sustained unilateral tension with a stationary
-  mid-travel joint locks both buttons until inspection. Nothing restarts automatically.
+  results stay on Motor Calibration.
 - Contact Calibration records synchronized pressure from two tactile pads on
   different fingers. Connect P4 and S3 over USB, complete Joint Calibration,
   and keep P4 idle. Zero the unloaded sensors, start recording, then slide one
@@ -153,6 +134,32 @@ ROS2 and replay stay independent of UI.
   its measured ABS the first time load magnitude reaches 200. The usual MAX sweep
   starts once both have reached 200, even if the earlier load has since fallen.
   Either motor reaching 500 or a 12 s timeout aborts this preload.
+  Use the buttons on **Motor Calibration** to tighten individual tendons. The
+  table shows each motor's load magnitude (`—` for missing or stale feedback).
+  Dual tendons use Manual MIN (secondary) and MAX (primary), regardless of the
+  model angle direction. If either motor on the joint has an untrusted multi-turn
+  position, pressing the button offers the same coordinate initialization as
+  Direct Control. Cancel stays on this page. `Initialize Motor Coordinates` sets
+  every online, routable motor's current position to ABS 2048 and clears its saved
+  motor calibration. It does not tighten. Wait for completion and press again.
+  After each desktop app launch, the first eligible press with trusted positions
+  sends only `RESET` to P4.
+  It cannot override an explicit STOP or an active fault. Wait for confirmation,
+  release, then press and hold to tighten. An unconfirmed reset leaves the next
+  press reset-only. This step is shared across motors, tabs and reconnects.
+  A blue `Hold` button accepts a new press. Orange `Tightening` means the press has an active request,
+  not that motor movement has been confirmed. A gray button shows why a new
+  press is blocked (for example `No data`, `Taut`, or `Locked`). If a request
+  ends while still held, lift your finger before trying again. Only the selected
+  motor winds; releasing the button switches off torque on that motor only.
+  A valid, saved Manual pair matching P4, fresh feedback and an idle, fault-free
+  controller are required. A span difference greater than 360 counts from URDF
+  still shows an installation warning but does not block manual tightening.
+  A mechanical endpoint alone does not block slack take-up. P4 also switches off
+  torque at load magnitude 200 or after 200 ms
+  without a tightening command. The host stops on loss of the button heartbeat
+  or after 12 s. Sustained unilateral tension with a stationary
+  mid-travel joint locks both buttons until inspection. Nothing restarts automatically.
 - Feedback Control and Direct Control own one control mode each. Pressing
   `ENABLE Selected` on the target page performs the P4 ownership handover; tabs
   only change the view. The top-right button is `■ STOP` while running and
