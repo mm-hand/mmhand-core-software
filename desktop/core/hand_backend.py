@@ -973,11 +973,11 @@ class HandBackend(ApplicationActions):
             self._set_ros2_output_armed_locked(False, reason="E_STOP")
             self._controller.stop()
 
-    def reset(self) -> None:
+    def reset(self) -> bool:
         self.cancel_replay_motion("reset")
         with self._ros2_output_lock:
             self._set_ros2_output_armed_locked(False, reason="reset")
-            self._controller.reset()
+            return self._controller.reset()
 
     def is_started(self) -> bool:
         with self._ros2_output_lock:

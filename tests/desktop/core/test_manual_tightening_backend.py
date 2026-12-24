@@ -19,8 +19,10 @@ def live(state):
         state.monotonic_received[field] = time.monotonic()
 
 
-def device(hand, monkeypatch, motor=5):
+def device(hand, monkeypatch, motor=5, *, startup=False):
     """Real transaction gates and scope setup; loop back only the P4 protocol."""
+    if not startup:  # Existing wind and cut tests begin after the reset-only press.
+        hand._tightening_reset_pending = False
     s = hand.current_state
     j = MOTOR_TO_JOINT_INDEX[motor]
     s.can_link_online = s.has_p4_time = s.has_active_scope_status = True
@@ -67,7 +69,10 @@ def device(hand, monkeypatch, motor=5):
         live(s)
         if command == 'stop' and hand._application_closed:
             return True  # Fixture teardown closes the controller.
-        if command == 'start':
+        if command == 'reset':
+            s.system_state = p.SYSTEM_STATE_UNCONTROLLABLE
+            s.system_status_p4_time_ms += 1
+        elif command == 'start':
             s.system_state = p.SYSTEM_STATE_READY
         elif command[0] == 'active_scope':
             _, s.active_motor_mask, s.active_joint_mask, s.require_can_feedback = command
@@ -102,6 +107,115 @@ def device(hand, monkeypatch, motor=5):
     sim.start = lambda: hand.request_manual_tightening(motor, held=lambda: sim.held)
     sim.finish = lambda: wait_operation(hand, sim.start())
     return s, sim
+
+
+@pytest.mark.parametrize('initial, ack', [(p.SYSTEM_STATE_READY, p.PROTO_ACK_STATUS_OK),
+                                          (p.SYSTEM_STATE_UNCONTROLLABLE, p.PROTO_ACK_STATUS_QUEUED)])
+def test_first_press_resets_only_once_across_joints_and_reconnect(hand, monkeypatch, initial, ack):
+    s, first = device(hand, monkeypatch, startup=True)
+    s.system_state = initial
+    hand.comm.wait_for_ack.return_value = (p.CMD_RESET, 0, ack)
+    assert hand.application_snapshot()['tightening_reset_pending']
+    assert not hand.request_manual_tightening(5, held=lambda: True, reset_only=False).accepted
+    result = first.finish()
+    assert result['status'] == 'SUCCESS' and 'Release' in result['message']
+    assert first.held and first.commands == ['reset'] and not first.targets
+    assert hand.comm.wait_for_ack.call_args.args == (p.CMD_RESET,)
+    assert not hand.application_snapshot()['tightening_reset_pending']
+    assert not hand.request_manual_tightening(5, held=lambda: True, reset_only=True).accepted
+    assert first.commands == ['reset']  # A second tab with a stale RESET button cannot move.
+
+    first.held = False
+    hand._controller._servo_abs_zero_connection_generation += 1
+    _, second = device(hand, monkeypatch, motor=7, startup=True)
+    second.on_scope = second.idle  # Only the new press may ask P4 to reevaluate state 0.
+    second.on_target = lambda n: setattr(second, 'held', False)
+    assert second.finish()['status'] == 'SUCCESS'
+    assert second.commands[:2] == [('active_scope', 1 << 7, 1 << MOTOR_TO_JOINT_INDEX[7], False), 'start']
+    assert second.targets == [1000] and second.commands[-1][0] == 'manual_torque_off'
+    hand.stop.assert_not_called()
+
+
+@pytest.mark.parametrize('new_status', [False, True])
+def test_startup_reset_needs_a_new_status_even_on_one_windows_tick(hand, monkeypatch, new_status):
+    from desktop.core import application_actions
+    s, sim = device(hand, monkeypatch, startup=True)
+    clock = Mock(wraps=time)
+    clock.monotonic.return_value = s.received_at('system_status_last_rx_ts')
+    monkeypatch.setattr(application_actions, 'time', clock)
+    monkeypatch.setattr(hand, '_wait_application', lambda predicate, epoch: predicate(hand.get_state_snapshot()))
+
+    def reset(command):
+        sim.commands.append(command)
+        s.system_state = p.SYSTEM_STATE_UNCONTROLLABLE  # Even the ACK alone sets this.
+        if new_status:
+            s.system_status_p4_time_ms += 1
+        return True
+
+    hand.comm.send_command.side_effect = reset
+    assert sim.finish()['status'] == ('SUCCESS' if new_status else 'FAILED')
+    assert sim.commands == ['reset'] and hand._tightening_reset_pending is not new_status
+
+
+@pytest.mark.parametrize('change', ['release', 'stop', 'owner', 'fault', 'reconnect'])
+def test_startup_reset_rechecks_press_and_device_at_send(hand, monkeypatch, change):
+    s, sim = device(hand, monkeypatch, startup=True)
+
+    def interrupt():
+        if change == 'release': sim.held = False
+        if change == 'stop': hand.stop_motion()
+        if change == 'owner': s.servo_target_owner = 1
+        if change == 'fault': s.system_fault_bitmap = 1
+        if change == 'reconnect': hand._controller._servo_abs_zero_connection_generation += 1
+
+    hand.comm.invalidate_pending_direct_commands.side_effect = interrupt
+    assert sim.finish()['status'] == 'FAILED'
+    assert sim.commands == [] and hand.application_snapshot()['tightening_reset_pending']
+    hand.comm.wait_for_ack.assert_not_called()
+
+
+@pytest.mark.parametrize('failure', ['not_queued', 'no_ack', 'rejected', 'stale', 'owner', 'fault',
+                                     'stop', 'reconnect', 'changed_device'])
+def test_failed_startup_reset_never_starts_or_consumes_the_next_press(hand, monkeypatch, failure):
+    s, sim = device(hand, monkeypatch, startup=True)
+    comm = hand.comm
+    send = comm.send_command.side_effect
+    if failure == 'not_queued':
+        comm.send_command.side_effect = lambda cmd: False
+
+    def ack(command, **kwargs):
+        assert command == p.CMD_RESET
+        if failure == 'no_ack': return None
+        if failure == 'stale': s.monotonic_received['system_status_last_rx_ts'] -= 1
+        if failure == 'owner': s.servo_target_owner = 1
+        if failure == 'fault': s.system_fault_bitmap = 1
+        if failure == 'stop': hand.stop_motion()
+        if failure == 'reconnect': hand._controller._servo_abs_zero_connection_generation += 1
+        if failure == 'changed_device': s.product_fingerprint['device_id'] = 'FEDCBA9876543210'
+        return (command, 0, 1 if failure == 'rejected' else p.PROTO_ACK_STATUS_OK)
+
+    comm.wait_for_ack.side_effect = ack
+    monkeypatch.setattr(hand, '_wait_application',
+                        lambda predicate, epoch: epoch == hand._application_epoch and predicate(hand.get_state_snapshot()))
+    assert sim.finish()['status'] == 'FAILED'
+    if failure == 'not_queued':
+        comm.wait_for_ack.assert_not_called()
+    assert sim.commands == ([] if failure == 'not_queued' else ['reset'])
+    assert hand.application_snapshot()['tightening_reset_pending'] and not sim.targets
+    if failure == 'stop':
+        assert hand._estop_requested_at
+        assert sim.finish()['status'] == 'FAILED' and sim.commands == ['reset']
+        return
+
+    sim.held = False
+    comm.send_command.side_effect = send
+    comm.wait_for_ack.side_effect = None
+    sim.idle()
+    s.system_fault_bitmap = 0
+    sim.commands.clear()
+    sim.held = True
+    assert sim.finish()['status'] == 'SUCCESS'
+    assert sim.commands == ['reset'] and not hand.application_snapshot()['tightening_reset_pending']
 
 
 @pytest.mark.parametrize('response', ['ready', 'still_stopped', 'wrong_scope', 'released'])
@@ -177,8 +291,9 @@ def test_j08_span_warning_allows_manual_tightening_and_release(hand, monkeypatch
 @pytest.mark.parametrize('block', ['owner', 'stop', 'fault', 'busy', 'ros', 'replay', 'identity', 'draft',
                                    'uncommitted', 'wrong_pair', 'invalid_pair', 'encoder', 'can', 'telem', 'unknown',
                                    'offline', 'stale_abs', 'no_range', 'own_load', 'released'])
-def test_preflight_never_takes_over_or_resets(hand, monkeypatch, block):
-    s, sim = device(hand, monkeypatch)
+@pytest.mark.parametrize('startup', [True, False])
+def test_preflight_never_takes_over_or_resets(hand, monkeypatch, block, startup):
+    s, sim = device(hand, monkeypatch, startup=startup)
     if block == 'owner': s.servo_target_owner = 1
     if block == 'stop': hand._estop_requested_at = time.time()
     if block == 'fault': s.system_fault_bitmap = 1

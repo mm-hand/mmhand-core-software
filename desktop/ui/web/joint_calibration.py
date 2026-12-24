@@ -42,7 +42,7 @@ HOLD_TIGHTEN = """event => {
     window.addEventListener('blur', stop, options);
     window.addEventListener('pagehide', stop, options);
     document.addEventListener('visibilitychange', stop, options);
-    emit({action: 'start', id});
+    emit({action: 'start', id, reset_only: button.dataset.tightening !== 'wind'});
 }"""
 
 BADGE_TOOLTIP = ('Manual endpoint state. Release keeps the Manual endpoints; '
@@ -73,17 +73,21 @@ def _tightening_block(snapshot, row, values, motor):
     return None
 
 
-def _show_tightening(button, end, held, reason):
+def _show_tightening(button, end, held, reason, reset_only):
     # NiceGUI drops events on disabled buttons. Keep receiving stop until this press ends.
     button.set_enabled(held or not reason)
+    button.props('data-tightening=reset' if reset_only else 'data-tightening=wind')
     if reason:
         button.set_text(f'{end} · {reason}' if end else reason)
         button.props('color=grey-9 outline')
     elif held:
-        button.set_text(f'Tightening {end}' if end else 'Tightening')
+        button.set_text('Resetting P4' if reset_only else f'Tightening {end}'.strip())
         button.props('color=deep-orange-10', remove='outline')
     else:
-        button.set_text(f'Hold {end}' if end else 'Hold to Tighten')
+        if reset_only:
+            button.set_text(f'RESET · {end}' if end else 'RESET P4')
+        else:
+            button.set_text(f'Hold {end}' if end else 'Hold to Tighten')
         button.props('color=primary outline')
 
 
@@ -100,11 +104,13 @@ def build(hand, act, load_calibration, confirm):
             'Release all joints\' tendons by another 1500 counts. Their motor calibration and multi-turn anchors will be reset. Stop motion first.',
             lambda: select_all_and_request(hand, 'selected_joints', hand.request_release_rope))))
         counts = label()
-    ui.label(f'Hold to wind one tendon. Release or load {kTautLoadCounts} switches off torque on that motor only. '
+    ui.label('First press after app startup: RESET P4 only. Release and hold again to tighten. '
+             f'Release or load {kTautLoadCounts} switches off torque on that motor only. '
              'Requires valid, saved Manual endpoints. Span warnings do not block tightening.').classes('text-sm text-amber-800')
     loads, buttons, ends = {}, {}, {}
     blocks = {}
     idle = False
+    reset_pending = True
     lease = operation_id = None
     last_press = -1
 
@@ -120,7 +126,7 @@ def build(hand, act, load_calibration, confirm):
                 reason = reason or 'Release'
             elif not held and (not idle or active is not None):
                 reason = reason or 'Busy'
-            _show_tightening(buttons[m], ends[m], held, reason)
+            _show_tightening(buttons[m], ends[m], held, reason, lease[2] if held else reset_pending)
 
     def release():
         nonlocal lease, operation_id
@@ -138,12 +144,13 @@ def build(hand, act, load_calibration, confirm):
             if (not buttons[motor].enabled or not idle or blocks[motor]
                     or lease and holding(lease[0])):
                 return
-            lease = key, monotonic() + .4
+            reset_only = event.args.get('reset_only', True)
+            lease = key, monotonic() + .4, reset_only
             operation_id = None
 
             def request():
                 nonlocal operation_id
-                result = hand.request_manual_tightening(motor, held=lambda: holding(key))
+                result = hand.request_manual_tightening(motor, held=lambda: holding(key), reset_only=reset_only)
                 if result.accepted:
                     operation_id = result.operation_id
                 return result
@@ -154,7 +161,7 @@ def build(hand, act, load_calibration, confirm):
             else:
                 render_buttons()
         elif action == 'hold' and holding(key):
-            lease = key, monotonic() + .4
+            lease = key, monotonic() + .4, lease[2]
         elif action == 'stop' and lease and lease[0] == key:
             release()
 
@@ -223,8 +230,9 @@ def build(hand, act, load_calibration, confirm):
                         info.set_text(detail_text(row))
                     refreshers.append(refresh)
     def refresh(snapshot):
-        nonlocal idle, operation_id
+        nonlocal idle, operation_id, reset_pending
         idle = maintenance_allowed(snapshot)
+        reset_pending = snapshot['tightening_reset_pending']
         for button in (load_button, clear_button, release_button, release_all_button):
             button.set_enabled(idle)
         counts.set_text(f"Manual: {sum(j['manual_valid'] for j in snapshot['joints'])}/21")

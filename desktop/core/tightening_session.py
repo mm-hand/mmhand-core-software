@@ -192,6 +192,23 @@ class TighteningSession:
             await_load = False
             self.policy.feedback(sample)
 
+    def _startup_reset(self):
+        def still_ready(state):
+            return (self._same_device(state) and _idle(state, before_scope=True)
+                    and not state.system_fault_bitmap and self.held())
+
+        ok, message = self.hand._reset_for_operation(self.epoch, guard=still_ready)
+        if not ok:
+            return False, message
+        with self.hand._application_lock:
+            state = self.hand.get_state_snapshot()
+            if state.system_fault_bitmap:
+                return False, f'RESET acknowledged but faults remain (0x{state.system_fault_bitmap:08X}).'
+            if not self._same_device(state) or not _idle(state, before_scope=True):
+                return False, 'RESET cancelled or P4 changed. Check the device before tightening.'
+            self.hand._tightening_reset_pending = False
+        return True, 'P4 RESET acknowledged. Release and hold again to tighten.'
+
     def _execute(self, cancelled):
         self.cancelled = cancelled
         try:
@@ -200,8 +217,10 @@ class TighteningSession:
             _, before = self._read(before_scope=True)
             if before.taut(self.motor) or self.policy.is_locked(self.joint):
                 return False, 'Motor is taut or joint is locked for inspection'
-            scope = (self.mask, self.joint_mask, False)
             self.controller.invalidate_direct_commands()
+            if self.hand._tightening_reset_pending:
+                return self._startup_reset()
+            scope = (self.mask, self.joint_mask, False)
             sent = time.monotonic()
             if not self.controller.set_active_scope(*scope):
                 return False, 'Tightening scope setup failed'

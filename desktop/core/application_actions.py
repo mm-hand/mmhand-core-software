@@ -184,6 +184,7 @@ class ApplicationActions(IdResetActions):
         self._manual_capture_status = {}
         self._manual_saved_pairs = {}
         self._manual_tightening = ManualTightening()
+        self._tightening_reset_pending = True
         self._selected_joints = ()
         self._devices = ()
         self._discovery_error = ''
@@ -1024,25 +1025,37 @@ class ApplicationActions(IdResetActions):
     def request_clear_faults(self):
         return self.submit_operation('Clear Faults', self._reset_for_operation)
 
-    def _reset_for_operation(self, epoch):
-        sent_at = time.monotonic()
-        log_session('RESET_DIAG', f'start epoch={epoch} monotonic={sent_at:.6f}')
+    def _reset_for_operation(self, epoch, *, guard=None):
         with self._application_lock:
             if epoch != self._application_epoch:
                 log_session('RESET_DIAG', f'cancelled before send epoch={epoch} current_epoch={self._application_epoch}')
                 return False, 'Fault clear cancelled'
-            self.reset()
+            before = self.get_state_snapshot() if guard is not None else None
+            if guard is not None and not guard(before):
+                return False, 'RESET cancelled before send'
+            sent_at = time.monotonic()
+            if not self.reset():
+                return False, 'Could not queue P4 RESET. Check the connection.'
+        log_session('RESET_DIAG', f'start epoch={epoch} monotonic={sent_at:.6f}')
         ack = self.comm.wait_for_ack(CMD_RESET, timeout_s=1, received_after_monotonic=sent_at)
         log_session('RESET_DIAG', f'ack={ack!r} elapsed_ms={(time.monotonic() - sent_at) * 1000:.0f} epoch={epoch} current_epoch={self._application_epoch}')
         if not ack or ack[2] not in (PROTO_ACK_STATUS_OK, PROTO_ACK_STATUS_QUEUED):
-            return False, 'P4 did not acknowledge RESET. STOP remains pending; check the connection and Diagnostics.'
+            pending = ' STOP remains pending.' if self._estop_requested_at else ''
+            return False, f'P4 did not acknowledge RESET.{pending} Check the connection and Diagnostics.'
         # Live offline/unknown-position faults can immediately recur after
         # RESET. They do not mean the explicit STOP request is still latched.
-        ok = self._wait_application(lambda s: self.is_comm_connected()
-                                    and s.has_system_status_data
-                                    and s.received_at('system_status_last_rx_ts') >= sent_at
-                                    and 0 <= time.monotonic() - s.received_at('system_status_last_rx_ts') <= 0.6
-                                    and not s.control_enabled and not s.servo_target_owner, epoch)
+        def stationary(state):
+            received = state.received_at('system_status_last_rx_ts')
+            # RESET ACK can change the cached state without a new status frame.
+            # On Windows the pre-press frame and the send can share a clock tick.
+            if (before is not None and received == before.received_at('system_status_last_rx_ts')
+                    and state.system_status_p4_time_ms == before.system_status_p4_time_ms):
+                return False
+            return (self.is_comm_connected() and state.has_system_status_data and received >= sent_at
+                    and 0 <= time.monotonic() - received <= 0.6
+                    and not state.control_enabled and not state.servo_target_owner)
+
+        ok = self._wait_application(stationary, epoch)
         state = self.get_state_snapshot()
         received = state.received_at('system_status_last_rx_ts')
         now = time.monotonic()
@@ -1096,14 +1109,19 @@ class ApplicationActions(IdResetActions):
         ok, message = self.set_ros2_output_enabled(bool(enabled))
         return OperationResult(ok, None, message or ('ROS input authorized' if enabled else 'ROS input revoked'))
 
-    def request_manual_tightening(self, motor, *, held):
+    def request_manual_tightening(self, motor, *, held, reset_only=None):
         from .tightening_session import TighteningSession
         if motor not in range(MOTOR_COUNT) or not held():
             return OperationResult(False, None, 'Invalid motor or button already released')
         session = TighteningSession(self, motor, held)
-        if self._manual_tightening.is_locked(session.joint):
-            return OperationResult(False, None, 'Inspect both tendons before unlocking this joint')
-        return self.submit_operation('Manual tightening', session.run, scope=f'J{session.joint:02d} M{motor:02d}')
+        with self._application_lock:
+            # A delayed press on a RESET button must never become a motion request.
+            if reset_only is not None and reset_only != self._tightening_reset_pending:
+                return OperationResult(False, None, 'Button state changed. Release and press again.')
+            if self._manual_tightening.is_locked(session.joint):
+                return OperationResult(False, None, 'Inspect both tendons before unlocking this joint')
+            name = 'Manual tightening RESET' if self._tightening_reset_pending else 'Manual tightening'
+            return self.submit_operation(name, session.run, scope=f'J{session.joint:02d} M{motor:02d}')
 
     def confirm_tendon_inspection(self, joint):
         with self._application_lock:
@@ -1989,6 +2007,7 @@ class ApplicationActions(IdResetActions):
                 'message': self._last_operation_message, 'busy': busy, 'selected_joints': list(self._selected_joints),
                 'devices': [asdict(d) for d in self._devices], 'discovery_error': self._discovery_error,
                 'operations': deepcopy(list(self._application_operations)), 'joints': joints,
+                'tightening_reset_pending': self._tightening_reset_pending,
                 'motors': [{'motor': m, 'abs_zero_generation': self._displayed_motor_abs_zero_generations[m],
                             'abs': state.servo_angles[m] if fresh and state.has_servo_angle_data and state.servo_online[m] and 0 <= now - state.servo_abs_last_rx_ts <= 0.6 else None,
                             'online': state.servo_online[m] if fresh else None,

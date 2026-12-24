@@ -629,6 +629,9 @@ def test_joint_tightening_only_enables_with_saved_endpoints_and_fresh_loads(page
     for m, row in enumerate(snapshot['motors']):
         row.update(online=True, telem_age_ms=0, load=-(0x400 | m))
     refresh(snapshot)
+    assert all(b.enabled and b.text.startswith('RESET') and b.props['data-tightening'] == 'reset' for b in holds)
+    snapshot['tightening_reset_pending'] = False
+    refresh(snapshot)
     by_label = {next(e.text for e in b.parent_slot.children if isinstance(e, ui.label)): b.text for b in holds}
     expected = {f'M{m:02d} load: {m}': 'Hold to Tighten' for m in range(27)}
     for primary in (0, 5, 10, 15, 20, 25):
@@ -680,6 +683,42 @@ def test_joint_tightening_only_enables_with_saved_endpoints_and_fresh_loads(page
     act.assert_not_called()
 
 
+@pytest.mark.parametrize('confirmed', [False, True])
+def test_joint_tightening_startup_reset_requires_a_new_press(page, monkeypatch, confirmed):
+    hand, client = page
+    request = Mock(return_value=OperationResult(True, 'reset', 'Accepted'))
+    monkeypatch.setattr(hand, 'request_manual_tightening', request)
+    monkeypatch.setattr(joint_calibration, 'monotonic', lambda: 0.)
+    refresh = joint_calibration.build(hand, lambda action: action(), Mock(), Mock())
+    snapshot = idle_snapshot(hand)
+    snapshot['joints'][4].update(manual_valid=True, joint_quality=['READY'], raw=0)
+    for m in (5, 6):
+        snapshot['motors'][m].update(online=True, telem_age_ms=0, load=0)
+    refresh(snapshot)
+    maximum, minimum = button(client, 'RESET · MAX'), button(client, 'RESET · MIN')
+    assert any('RESET P4 only' in text for text in label_texts(client))
+    element_event(maximum, 'pointerdown', dict(action='start', id=1, reset_only=True))
+    held = request.call_args.kwargs['held']
+    assert request.call_args.kwargs['reset_only'] and held()
+    running = dict(operation_id='reset', status='RUNNING')
+    refresh(dict(snapshot, busy=True, operations=[running], tightening_reset_pending=not confirmed))
+    assert maximum.text == 'Resetting P4' and maximum.enabled and not minimum.enabled
+    snapshot.update(tightening_reset_pending=not confirmed,
+                    operations=[dict(running, status='SUCCESS' if confirmed else 'FAILED')])
+    refresh(snapshot)
+    assert maximum.text == 'MAX · Release' and maximum.enabled
+    element_event(maximum, 'pointerdown', dict(action='hold', id=1))
+    element_event(maximum, 'pointerdown', dict(action='start', id=2, reset_only=False))
+    assert held() and request.call_count == 1
+    element_event(maximum, 'pointerdown', dict(action='stop', id=1))
+    assert not held() and minimum.enabled
+    assert minimum.text == ('Hold MIN' if confirmed else 'RESET · MIN')
+    assert minimum.props['data-tightening'] == ('wind' if confirmed else 'reset')
+    element_event(minimum, 'pointerdown', dict(action='start', id=3, reset_only=not confirmed))
+    assert request.call_count == 2 and request.call_args.kwargs['reset_only'] is not confirmed
+    assert minimum.text == ('Tightening MIN' if confirmed else 'Resetting P4')
+
+
 def test_joint_tightening_lease_expires_and_cannot_restart_or_affect_a_new_press(page, monkeypatch):
     hand, client = page
     request = Mock(return_value=OperationResult(True, 'wind', 'Accepted'))
@@ -689,6 +728,7 @@ def test_joint_tightening_lease_expires_and_cannot_restart_or_affect_a_new_press
     monkeypatch.setattr(joint_calibration, 'monotonic', lambda: now[0])
     refresh = joint_calibration.build(hand, lambda action: action(), Mock(), confirm)
     snapshot = idle_snapshot(hand)
+    snapshot['tightening_reset_pending'] = False
     snapshot['joints'][4].update(manual_valid=True, joint_quality=['READY'], raw=0)
     for m in (5, 6):
         snapshot['motors'][m].update(online=True, telem_age_ms=0, load=0)
@@ -697,7 +737,7 @@ def test_joint_tightening_lease_expires_and_cannot_restart_or_affect_a_new_press
         return next(b for b in client.elements.values() if isinstance(b, ui.button) and b.text == text and b.enabled)
     maximum, minimum = enabled('Hold MAX'), enabled('Hold MIN')
     def send(target, action, stamp):
-        element_event(target, 'pointerdown', dict(action=action, id=stamp))
+        element_event(target, 'pointerdown', dict(action=action, id=stamp, reset_only=False))
     send(maximum, 'start', 12)
     request.assert_called_once()
     assert request.call_args.args == (5,)
@@ -749,16 +789,17 @@ def test_joint_tightening_rejection_and_completion_do_not_leave_a_live_indicator
     monkeypatch.setattr(hand, 'request_manual_tightening', request)
     refresh = joint_calibration.build(hand, lambda action: action(), Mock(), Mock())
     snapshot = idle_snapshot(hand)
+    snapshot['tightening_reset_pending'] = False
     snapshot['joints'][1].update(manual_valid=True, joint_quality=['READY'], raw=0)
     snapshot['motors'][2].update(online=True, telem_age_ms=0, load=0)
     refresh(snapshot)
     tighten = button(client, 'Hold to Tighten')
 
-    element_event(tighten, 'pointerdown', dict(action='start', id=1))
+    element_event(tighten, 'pointerdown', dict(action='start', id=1, reset_only=False))
     rejected = request.call_args.kwargs['held']
     element_event(tighten, 'pointerdown', dict(action='hold', id=1))
     assert not rejected() and tighten.text == 'Hold to Tighten'
-    element_event(tighten, 'pointerdown', dict(action='start', id=2))
+    element_event(tighten, 'pointerdown', dict(action='start', id=2, reset_only=False))
     held = request.call_args.kwargs['held']
     assert held() and tighten.text == 'Tightening'
 

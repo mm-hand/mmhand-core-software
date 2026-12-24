@@ -62,8 +62,12 @@ ROS2 and replay stay independent of UI.
   releases tendons. It shows Manual, URDF and JSON status; automatic calibration
   results stay on Motor Calibration. Each tightening button shows its motor's
   load magnitude (`—` for missing or stale feedback). Dual tendons use Manual MIN (secondary)
-  and MAX (primary), regardless of the model angle direction. A blue `Hold` button
-  accepts a new press. Orange `Tightening` means the press has an active request,
+  and MAX (primary), regardless of the model angle direction. After each desktop
+  app launch, the first eligible press on any tendon sends only `RESET` to P4.
+  It cannot override an explicit STOP or an active fault. Wait for confirmation,
+  release, then press and hold to tighten. An unconfirmed reset leaves the next
+  press reset-only. This step is shared across motors, tabs and reconnects.
+  A blue `Hold` button accepts a new press. Orange `Tightening` means the press has an active request,
   not that motor movement has been confirmed. A gray button shows why a new
   press is blocked (for example `No data`, `Taut`, or `Locked`). If a request
   ends while still held, lift your finger before trying again. Only the selected
