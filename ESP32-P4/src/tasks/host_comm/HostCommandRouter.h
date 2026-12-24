@@ -28,7 +28,9 @@ bool upperApplyMotorTargets(SystemRuntimeContext* sharedData,
                             uint32_t token,
                             uint32_t requestedMotorMask,
                             uint16_t speed,
-                            uint8_t acc);
+                            uint8_t acc,
+                            uint32_t manualSession = 0);
+bool upperRequestManualTorqueOff(SystemRuntimeContext* sharedData, uint32_t session, uint8_t motor);
 /** 释放当前普通直控输出权；token=0 按当前 generation，非零须匹配成功回执。 */
 bool upperReleaseMotorDirect(SystemRuntimeContext* sharedData, uint32_t token);
 // 在静止态原子更新 active motor/joint scope；requireCanFeedback 决定是否依赖磁编反馈。

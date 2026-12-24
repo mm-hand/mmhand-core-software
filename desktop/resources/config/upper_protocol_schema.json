@@ -186,6 +186,12 @@
       "value": 33,
       "timestamp": false,
       "description": "触觉力标零结果：事务号、写入目标位图及回读通过位图"
+    },
+    {
+      "name": "PACKET_TYPE_MANUAL_CUT_RESULT",
+      "value": 34,
+      "timestamp": true,
+      "description": "手动收绳卸力结果：会话、Mxx、状态（1主动 2负载 3异常 4卸力失败）"
     }
   ],
   "commands": [
@@ -228,6 +234,19 @@
       "value": 211,
       "payload_bytes": 119,
       "description": "通用logical ABS直控：token、实际电机位图、27路int32 counts、速度和加速度；token=0不跟踪，位图=0用当前scope"
+    },
+    {
+      "name": "CMD_MANUAL_TIGHTEN",
+      "requires_handshake": true,
+      "value": 212,
+      "payload_bytes": 16,
+      "description": "单电机手动收绳：会话、token（首帧等于会话）、Mxx、ABS、速度、加速度；P4本地负载保护"
+    },
+    {
+      "name": "CMD_MANUAL_TORQUE_OFF",
+      "value": 213,
+      "payload_bytes": 5,
+      "description": "切断指定手动收绳会话及Mxx的扭矩；最终结果见0x22"
     },
     {
       "name": "CMD_ACTIVE_SCOPE",

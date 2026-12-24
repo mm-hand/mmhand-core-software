@@ -198,6 +198,23 @@ void dispatchHostCommand(SystemRuntimeContext* sharedData, const uint8_t* frame,
         }
         return;
     }
+    if (cmd == CMD_MANUAL_TORQUE_OFF) {
+        const bool accepted = frameLen == 1 + kManualTorqueOffPayloadBytes &&
+            upperRequestManualTorqueOff(sharedData, readU32BigEndian(frame + 1), frame[5]);
+        sendProtoAckPacket(cmd, sharedData->system_state, accepted ?
+            PROTO_ACK_STATUS_QUEUED : PROTO_ACK_STATUS_UNSUPPORTED_MODE);
+        return;
+    }
+    bool manualActive;
+    {
+        SharedSafetyGuard guard;
+        manualActive = sharedData->manualTightening.active;
+    }
+    if (manualActive && cmd != CMD_MANUAL_TIGHTEN && cmd != CMD_STOP && cmd != CMD_RESET &&
+        cmd != CMD_HOST_HEARTBEAT && cmd != CMD_STATE_SYNC_REQUEST && cmd != CMD_DIAGNOSTICS_SUBSCRIBE) {
+        sendProtoAckPacket(cmd, sharedData->system_state, PROTO_ACK_STATUS_UNSUPPORTED_MODE);
+        return;
+    }
     if (cmd == CMD_CONTROL_PARAMETERS_SET) {
         const bool idle = !sharedAtomicLoad(&sharedData->control_enabled) &&
             sharedAtomicLoad(&sharedData->servo_target_owner) == SERVO_TARGET_OWNER_NONE &&
@@ -228,7 +245,7 @@ void dispatchHostCommand(SystemRuntimeContext* sharedData, const uint8_t* frame,
         return;
     }
     if ((cmd == CMD_RUN_FEEDBACK || cmd == CMD_START || cmd == CMD_MOTOR_POS_ABS ||
-         cmd == CMD_ANGLE_CTRL) &&
+         cmd == CMD_MANUAL_TIGHTEN || cmd == CMD_ANGLE_CTRL) &&
         !mmhand::control::parametersConfigured()) {
         FW_LOG_WARN_PRINTF("[UPPER] motion rejected cmd=0x%02X parameters not configured\r\n", (unsigned)cmd);
         sendProtoAckPacket(cmd, sharedData->system_state, PROTO_ACK_STATUS_INVALID_DATA);
@@ -438,6 +455,23 @@ void dispatchHostCommand(SystemRuntimeContext* sharedData, const uint8_t* frame,
                                          ENCODER_TOTAL_NUM,
                                          jointMask);
         }
+        return;
+    }
+
+    if (cmd == CMD_MANUAL_TIGHTEN) {
+        uint8_t status = PROTO_ACK_STATUS_INVALID_DATA;
+        if (frameLen == 1 + kManualTightenPayloadBytes && frame[9] < SERVO_TOTAL_NUM) {
+            const uint32_t session = readU32BigEndian(frame + 1);
+            const uint8_t motor = frame[9];
+            int32_t targets[SERVO_TOTAL_NUM] = {};
+            targets[motor] = readI32BigEndian(frame + 10);
+            if (session != 0) {
+                status = upperApplyMotorTargets(sharedData, targets, SERVO_TOTAL_NUM,
+                    readU32BigEndian(frame + 5), 1UL << motor, readU16BigEndian(frame + 14),
+                    frame[16], session) ? PROTO_ACK_STATUS_QUEUED : PROTO_ACK_STATUS_UNSUPPORTED_MODE;
+            }
+        }
+        sendProtoAckPacket(cmd, sharedData->system_state, status);
         return;
     }
 

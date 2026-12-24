@@ -58,13 +58,19 @@ class ReplayService:
         with self._lock:
             return self._trace
 
-    def send(self, *, expected_application_epoch=None) -> tuple[bool, str]:
+    def start_error(self, repeat_count, interval_s) -> str:
+        if self.is_running():
+            return "Replay is already running"
+        if self.trace() is None:
+            return "Import a motion or joint-state CSV first"
+        return self.controller.options_error(repeat_count, interval_s)
+
+    def send(self, *, expected_application_epoch=None, repeat_count=1, interval_s=0.0) -> tuple[bool, str]:
         trace = self.trace()
         if trace is None:
             return False, "Import a motion or joint-state CSV first"
-        if expected_application_epoch is None:
-            return self.controller.start(trace)
-        return self.controller.start(trace, expected_application_epoch=expected_application_epoch)
+        return self.controller.start(trace, expected_application_epoch=expected_application_epoch,
+                                     repeat_count=repeat_count, interval_s=interval_s)
 
     def stop(self, reason: str = "User stopped replay") -> bool:
         return self.controller.stop(reason)

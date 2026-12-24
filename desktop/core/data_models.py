@@ -407,6 +407,11 @@ class HandModel:
     direct_target_status: int = 0
     direct_target_result_rx_ts: float = 0.0
     has_direct_target_result: bool = False
+    # 0x22 针对一次手动收绳会话；状态 0 表示尚无卸力回执。
+    manual_cut_session: int = 0
+    manual_cut_motor: int = -1
+    manual_cut_status: int = 0
+    manual_cut_result_rx_ts: float = 0.0
     # 上位机 JSON 中的可信多圈锚点。该状态不来自 P4 协议，只用于 UI 展示和掉电恢复。
     host_multiturn_valid_mask: int = 0
     host_multiturn_status: str = "not loaded"

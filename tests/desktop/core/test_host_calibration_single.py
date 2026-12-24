@@ -91,6 +91,9 @@ class FakeIO:
     def urdf_limits(self, joint):
         return 0.0, 90.0
 
+    def sweep_endpoints(self, joint):
+        return self.urdf_limits(joint)
+
     def urdf_config_crc(self):
         return 7
 

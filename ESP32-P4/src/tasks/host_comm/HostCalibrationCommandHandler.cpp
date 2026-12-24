@@ -48,6 +48,7 @@ uint32_t autoCalibrationValidMask(SystemRuntimeContext* sharedData)
 bool commandRequiresManualReference(uint8_t command)
 {
     switch (command) {
+        case CMD_MANUAL_TIGHTEN:
         case CMD_RUN_FEEDBACK:
         case CMD_ANGLE_CTRL:
             return true;

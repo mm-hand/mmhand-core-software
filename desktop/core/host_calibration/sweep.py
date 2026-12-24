@@ -75,7 +75,7 @@ def sweep_to_end(io, joint, end, *, motors, pull, release,
     p = params or config.default_auto_calibration_params()
     at_max = int(end) == END_MAX
     phase = protocol.CALIB_DIAG_PHASE_FIND_MAX if at_max else protocol.CALIB_DIAG_PHASE_FIND_MIN
-    target = float(io.urdf_limits(joint)[1 if at_max else 0])
+    target = float(io.sweep_endpoints(joint)[1 if at_max else 0])
     primary = int(motors[0])
     secondary = int(motors[1]) if len(motors) > 1 else None
     bitmap = sum(1 << m for m in (pull, release) if m is not None)

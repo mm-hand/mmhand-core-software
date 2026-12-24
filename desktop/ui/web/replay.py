@@ -17,10 +17,30 @@ def build(hand, act):
     with ui.dialog() as importer, ui.card():
         ui.upload(label='Import CSV', on_upload=upload, auto_upload=True, max_file_size=50_000_000).props('accept=.csv').classes('w-80')
         ui.button('Close', on_click=importer.close).props('flat')
+    def play():
+        act(lambda: hand.request_replay_start(
+            repeat_count=count.value if loop.value else 1,
+            interval_s=interval.value if loop.value else 0.0))
+
+    def loop_fields():
+        count.set_enabled(loop.enabled and loop.value)
+        interval.set_enabled(loop.enabled and loop.value)
+
     with ui.row().classes('page-toolbar'):
-        ui.button('Import CSV', on_click=importer.open)
-        ui.button('Play', on_click=lambda: act(hand.request_replay_start))
-        metadata = label()
+        load = ui.button('Import CSV', on_click=importer.open)
+        loop = ui.checkbox('Loop', on_change=loop_fields)
+        # Don't clamp invalid negative input to 0 (infinite) on blur.
+        count = ui.number('Repeat Count', value=2, step=1).classes('w-32').props('dense outlined')
+        interval = ui.number('Interval (s)', value=1.0, step=0.1).classes('w-28').props('dense outlined')
+        loop_fields()
+        start = ui.button('Play', on_click=play)
+        stop = ui.button('Stop Replay', on_click=lambda: act(hand.request_replay_stop)).props('outline color=negative')
+    ui.label('Loop: total plays (0 = infinite). Interval holds the last target before a smooth return. '
+             'Stop Replay does not turn off torque. Use the global STOP for torque-off.').classes('text-sm')
+    with ui.row().classes('w-full items-center'):
+        status = label()
+        progress = ui.linear_progress(value=0).classes('flex-1')
+    metadata = label()
     warnings = label()
     selectors = []
     with ui.row().classes('w-full gap-4'):
@@ -30,12 +50,17 @@ def build(hand, act):
                 for joint in display_joints(joints):
                     selectors.append(selection(hand, 'selected_joints', [joint], joint_label(joint)))
     preview = table([('joint', 'Joint'), ('angle', 'Current deg'), ('valid', 'Valid'), ('target', 'Replay Target'), ('error', 'Error')])
-    with ui.row().classes('w-full items-center'):
-        status = label()
-        progress = ui.linear_progress(value=0).classes('flex-1')
     def refresh(snapshot):
-        for update in selectors: update(snapshot)
         replay, file = snapshot['replay'], snapshot['replay'].get('file', {})
+        active = replay.get('state') == 'running' or bool(replay.get('starting'))
+        locked = active or snapshot.get('busy', False)
+        load.set_enabled(not locked)
+        start.set_enabled(not locked and bool(file))
+        stop.set_enabled(active)
+        loop.set_enabled(not locked)
+        loop_fields()
+        selection_snapshot = dict(snapshot, busy=locked)
+        for update in selectors: update(selection_snapshot)
         metadata.set_text(f"File: {file.get('name', '—')}   Frames: {file.get('frames', '—')}   Duration: {show(file.get('duration_s'), 's')}   Rate: {show(file.get('rate_hz'), 'Hz')}")
         warnings.set_text('Warnings: ' + ('; '.join(file.get('warnings', []) + list(replay.get('warnings', []))) or '—'))
         targets, mask = replay.get('current_targets', []), replay.get('current_joint_mask', 0)
@@ -48,5 +73,8 @@ def build(hand, act):
         total, frame = replay.get('total_frames', 0), replay.get('frame_index', 0)
         value = min(1, frame / total) if total else 0
         progress.set_value(value)
-        status.set_text(f"Status: {replay.get('state', 'idle')}   Frame: {frame}/{total}   {value:.0%}   {replay.get('message', '')}")
+        rounds = replay.get('repeat_count', 1) or '∞'
+        state = 'starting' if replay.get('starting') else replay.get('state', 'idle')
+        status.set_text(f"Status: {state}   Round: {replay.get('round_index', 0)}/{rounds}   "
+                        f"Frame: {frame}/{total}   {value:.0%}   {replay.get('message', '')}")
     return refresh

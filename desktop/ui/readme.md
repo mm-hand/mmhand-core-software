@@ -59,8 +59,23 @@ ROS2 and replay stay independent of UI.
 ## Page roles and control handover
 
 - Joint Calibration captures Manual Min/Max, loads a calibration bundle and
-  releases tendons. It shows Manual/URDF/JSON status only; automatic and motor
-  calibration status belongs to Motor Calibration.
+  releases tendons. It shows Manual, URDF and JSON status; automatic calibration
+  results stay on Motor Calibration. Each tightening button shows its motor's
+  load magnitude (`—` for missing or stale feedback). Dual tendons use Manual MIN (secondary)
+  and MAX (primary), regardless of the model angle direction. A blue `Hold` button
+  accepts a new press. Orange `Tightening` means the press has an active request,
+  not that motor movement has been confirmed. A gray button shows why a new
+  press is blocked (for example `No data`, `Taut`, or `Locked`). If a request
+  ends while still held, lift your finger before trying again. Only the selected
+  motor winds; releasing the button switches off torque on that motor only.
+  A valid, saved Manual pair matching P4, fresh feedback and an idle, fault-free
+  controller are required. A span difference greater than 360 counts from URDF
+  still shows an installation warning but does not block manual tightening.
+  A mechanical endpoint alone does not block slack take-up. P4 also switches off
+  torque at load magnitude 200 or after 200 ms
+  without a tightening command. The host stops on loss of the button heartbeat
+  or after 12 s. Sustained unilateral tension with a stationary
+  mid-travel joint locks both buttons until inspection. Nothing restarts automatically.
 - Contact Calibration records synchronized pressure from two tactile pads on
   different fingers. Connect P4 and S3 over USB, complete Joint Calibration,
   and keep P4 idle. Zero the unloaded sensors, start recording, then slide one
@@ -126,13 +141,21 @@ ROS2 and replay stay independent of UI.
   mapping checks. Clear Optional Calibration on the Contact page clears both
   methods' saved results without commanding motors.
 - Motor Calibration runs the host automatic calibration and shows Auto
-  Min/Max/Span plus return-offset/travel-shortfall diagnostics.
+  Min/Max/Span plus return-offset/travel-shortfall diagnostics. Both `Calibrate
+  Selected` and `Calibrate All` ask whether all tendons are tightened on every
+  run. Only `Start` proceeds. Cancelling or dismissing the dialog preserves
+  the current selection, even for `Calibrate All`. For J00/04/08/12, after the
+  workspace helpers move aside, both tendons wind at calibration speed. Each holds
+  its measured ABS the first time load magnitude reaches 200. The usual MAX sweep
+  starts once both have reached 200, even if the earlier load has since fallen.
+  Either motor reaching 500 or a 12 s timeout aborts this preload.
 - Feedback Control and Direct Control own one control mode each. Pressing
   `ENABLE Selected` on the target page performs the P4 ownership handover; tabs
   only change the view. The top-right button is `■ STOP` while running and
   becomes `Clear Faults` after a latched STOP.
-- Starting a calibration or maintenance action automatically releases an active
-  control owner. A latched STOP is never cleared automatically.
+- Starting a calibration or maintenance action normally releases an active
+  control owner. Manual tightening is an exception: it requires idle control
+  and never takes over. A latched STOP is never cleared automatically.
 - Calibration failure dialogs are scoped to the page that started the operation
   and are acknowledged once; they do not replay on page reloads or other tabs.
 
@@ -148,6 +171,14 @@ finger has three fixed sensor frames: tip (52 taxels), distal and proximal
 Only the interpolated heatmap is raised along each sensor's local +Z to clear
 its housing (0.75 mm at the tip, 0.60 mm on the pads). This does not move
 the measured points, force arrows or calibration surfaces.
+
+Joint Calibration shows the URDF_L_1 limits and compares the measured Manual
+span with the model's travel in encoder counts. With fresh P4 status and a valid,
+saved pair, a difference of at most 360 counts gives `READY`; a larger difference
+triggers an installation warning. This badge does not authorize motion.
+AUTO uses the same URDF_L_1 model for encoder angles, endpoint searches and
+neighbor clearance. MIN/MAX refer to the Manual raw endpoints, not necessarily
+the lower/higher model angle. The saved mapping and LUT use P4 control angles.
 
 P4 still uses the original control limits in `robot_model.json` and its existing
 calibration CRC. The desktop maps each control range linearly to the model
@@ -218,6 +249,23 @@ For each touching pair add 8 (sqrt(1 + (D / 2 mm)²) - 1), where D is
 the distance between the two transformed pressure centers. This robust
 loss limits the influence of large center errors. Both P90 metrics are
 computed on touching rows only. They measure pairs, not individual pose errors.
+
+## Control > Replay (live motion)
+
+Import a motion or joint-feedback CSV, select joints explicitly, then press
+**Play**. This enables the selection and sends real targets, taking over from
+ROS2. Loop is off by default. With **Loop** on, **Repeat Count** is the total
+number of plays (1 = once, 0 = continuous). **Interval (s)** holds the last
+target between rounds, before a smooth return to each participating joint's
+first recorded target. The return uses a nominal peak of 30°/s in target
+space; it does not limit or smooth the original recording or the first move.
+The last finite round ends at the final target. Progress is per round.
+
+**Stop Replay** cancels scheduling, including the wait and return, without
+requesting torque-off. The hand may still move toward its last received
+target. Use the global **STOP** to request torque-off. Loss of control,
+stale P4 status/feedback, a fault or a rejected target ends playback without
+automatic restart. Check calibration and clear the workspace before playing.
 
 ## Replaying Contact Calibration offline
 

@@ -31,6 +31,18 @@ bool stepHostMultiTurnPublisher(SystemRuntimeContext* sharedData,
         return false;
     }
 
+    ManualTightening cut;
+    {
+        SharedSafetyGuard guard;
+        cut = sharedData->manualTightening;
+    }
+    if (cut.result && (cut.reportPending || syncRequested) &&
+        sendManualCutResultPacket(cut.session, cut.motor, cut.result)) {
+        SharedSafetyGuard guard;
+        if (sharedData->manualTightening.session == cut.session)
+            sharedData->manualTightening.reportPending = false;
+    }
+
     const uint32_t rebaseTokenHint = sharedAtomicLoad(
         &sharedData->servo_rebase_zero_result_token);
     const bool needRebase =

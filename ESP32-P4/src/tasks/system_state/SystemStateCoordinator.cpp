@@ -27,6 +27,32 @@
 #include "../../system/TaskRuntimeMetrics.h"
 
 #include "SystemEventDispatcher.h"
+#include "../../system/ActuatorCommandGateway.h"
+
+// 手动会话不走失联 ABS Hold。总线先闭锁并断力；状态任务随后撤销尚未准入和重复下发的目标。
+static bool serviceManualTightening(SystemRuntimeContext* data)
+{
+    {
+        SharedSafetyGuard guard;
+        const auto& manual = data->manualTightening;
+        if (!manual.active) return false;
+        if (!manual.result) return true;
+    }
+    using namespace mmhand::system;
+    clearPendingDirectCommand(data, DIRECT_REJECT_STALE);
+    if (data->pending_direct_valid) return true;
+    const bool running = data->system_state == SYSTEM_STATE_RUN_DIRECT;
+    if (running && !retireDirectCommand(data, data->applied_direct_generation)) return true;
+    p4::actuator::clearPending(data);
+    if (running) setSystemState(data, idleOrReadyState(data));
+    {
+        SharedSafetyGuard guard;
+        sharedAtomicStore(&data->applied_direct_generation, (uint32_t)0);
+        sharedAtomicStore(&data->applied_direct_motor_mask, (uint32_t)0);
+        data->manualTightening.active = false;
+    }
+    return true;
+}
 
 
 bool initSystemStateCoordinator(SystemStateCoordinatorContext* context,
@@ -87,7 +113,9 @@ bool stepSystemStateCoordinator(SystemStateCoordinatorContext* context,
             idleOrReadyState,
             setSystemState,
         };
-        p4::state::updateHostControlLease(sharedData, hostLeasePort);
+        if (!serviceManualTightening(sharedData)) {
+            p4::state::updateHostControlLease(sharedData, hostLeasePort);
+        }
 
         const uint32_t faults = p4::safety::collectSystemFaults(sharedData);
         sharedAtomicStore(&sharedData->system_fault_bitmap, faults);

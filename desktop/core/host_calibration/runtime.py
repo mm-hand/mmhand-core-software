@@ -348,7 +348,13 @@ class HostCalibrationIO:
                 'minRaw': int(state.manual_reference_min_raw[joint]),
                 'maxRaw': int(state.manual_reference_max_raw[joint])}
 
+    def sweep_endpoints(self, joint):
+        """桌面 URDF 角度按 Manual Min/Max 排列，四指 AA 的角度递减。"""
+        from ..kinematics import model_endpoints
+        return model_endpoints(joint)
+
     def urdf_limits(self, joint):
+        """P4 V5 写回、LUT 和已标定工作区仍使用固件控制角。"""
         return get_spec(joint).urdf_range_deg
 
     def contact_kb(self, joint):

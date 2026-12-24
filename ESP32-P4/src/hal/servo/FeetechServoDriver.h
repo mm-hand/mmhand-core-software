@@ -528,6 +528,21 @@ public:
         return ok;
     }
 
+    // 保护卸力必须回读确认；写 ACK 丢失时也以实际寄存器为准。
+    bool cutTorqueVerified(uint8_t id)
+    {
+        if (!_serial || id > MAX_SERVO_ID) return false;
+        clearQueuedTargets();
+        for (uint8_t attempt = 0; attempt < 3; ++attempt) {
+            setTorqueEnabled(id, false);
+            if (_sms.readByte(id, SMS_STS_TORQUE_ENABLE) == 0) {
+                _torqueDisabled[id] = true;
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** 只发送一次位置校正；结果由下一轮正常原生反馈验收。 */
     bool beginAbsoluteRestore(uint8_t id)
     {

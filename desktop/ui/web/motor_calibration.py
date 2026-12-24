@@ -32,13 +32,52 @@ def build(hand, act, load_calibration):
     def request():
         return hand.request_calibration(origin='Motor Calibration')
 
+    def request_all():
+        return select_all_and_request(hand, 'selected_joints', request)
+
+    def scope(snapshot):
+        if maintenance_allowed(snapshot):
+            return (snapshot['motor_firmware_device'], snapshot['stop_latched'], tuple(snapshot['selected_joints']))
+
+    pending = None
+
+    def confirm(action):
+        nonlocal pending
+        if dialog.value:
+            return
+        current = scope(hand.application_snapshot(include_curves=False))
+        if current is not None:
+            pending = current, action
+            dialog.open()
+
+    def discard_on_close(event):
+        nonlocal pending
+        if not event.value:
+            pending = None
+
+    def start():
+        if not dialog.value or pending is None:
+            return
+        expected, action = pending
+        dialog.close()
+        if scope(hand.application_snapshot(include_curves=False)) == expected:
+            act(action)
+
+    with ui.dialog() as dialog, ui.card().classes('max-w-lg'):
+        ui.label('Confirm Automatic Calibration').classes('text-lg font-semibold')
+        ui.label('Have all tendons been tightened?')
+        with ui.row().classes('w-full justify-end'):
+            ui.button('Cancel', color='red', on_click=dialog.close)
+            ui.button('Start', color='white', on_click=start).props('text-color=black')
+    dialog.on_value_change(discard_on_close)
+    ui.context.client.on_disconnect(dialog.close)
+
     with ui.row().classes('page-toolbar'):
         ui.button('Load Joint & Motor Calibration', on_click=load_calibration)
         calibrate = maintenance_button(ui.button(
-            'Calibrate Selected', on_click=lambda: act(request)))
+            'Calibrate Selected', on_click=lambda: confirm(request)))
         calibrate_all = maintenance_button(ui.button(
-            'Calibrate All', on_click=lambda: act(lambda: select_all_and_request(
-                hand, 'selected_joints', request))))
+            'Calibrate All', on_click=lambda: confirm(request_all)))
         selected = label()
     with finger_cards():
         for name, indices in FINGERS:
@@ -78,6 +117,8 @@ def build(hand, act, load_calibration):
                         info.set_text(detail_text(row, limits))
                     refreshers.append(refresh)
     def refresh(snapshot):
+        if dialog.value and pending and scope(snapshot) != pending[0]:
+            dialog.close()
         calibrate.set_enabled(maintenance_allowed(snapshot))
         calibrate_all.set_enabled(maintenance_allowed(snapshot))
         chosen = set(snapshot['selected_joints'])

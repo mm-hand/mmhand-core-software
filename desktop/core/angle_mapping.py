@@ -26,6 +26,16 @@ from .protocol import ENCODER_COUNT
 
 
 URDF_JOINT_MAPPING_PATH = Path(DEFAULT_ROBOT_MODEL_PATH)
+MANUAL_SPAN_TOLERANCE_COUNTS = 360
+
+
+def validate_manual_pair(minimum: int, maximum: int) -> int:
+    if not all(0 <= v < 16384 for v in (minimum, maximum)):
+        raise ValueError('Invalid Manual raw value')
+    span = (maximum - minimum) % 16384
+    if not 0 < span < 8192:
+        raise ValueError('Manual endpoints are equal or reversed. Capture again; endpoints are never swapped automatically.')
+    return span
 
 
 def _urdf_mapping_metadata(

@@ -35,6 +35,7 @@
 
 
 #include "../../hal/servo/FeetechServoDriver.h"
+#include "../../hal/servo/ServoValue.h"
 #include "../../hal/servo/ServoBusRegistry.h"
 #include "../../safety/policies/ActuatorSafetyPolicy.h"
 #include "../../safety/SafetyEventReporter.h"
@@ -97,6 +98,55 @@ static uint32_t batchMotorMask(const ServoTargetBatch_t& batch)
         }
     }
     return mask;
+}
+
+/** 先锁住旧批次再写扭矩；不等待上位机、下一轮控制或其他 BUS 的反馈。 */
+static void serviceManualCut(SystemRuntimeContext* data, ParallelServoFeedbackCycle& cycle)
+{
+    uint8_t motor;
+    {
+        SharedSafetyGuard guard;
+        const auto& manual = data->manualTightening;
+        if (!manual.active || manual.result) return;
+        motor = manual.motor;
+    }
+    ServoRoute route{};
+    auto* driver = resolveMotorDriver(motor, &route, false);
+    const auto* fb = driver ? &driver->getFeedback(route.servoId) : nullptr;
+    const bool valid = fb && fb->online && fb->absoluteReliable && !driver->isFaulted(route.servoId);
+    uint8_t reason;
+    {
+        SharedSafetyGuard guard;
+        auto& manual = data->manualTightening;
+        // 续帧与本次采样可能跨核交错，取得保护锁后再计算无符号时间差。
+        const uint32_t now = p4::platform::time::monotonicMillis();
+        const bool rejected = data->direct_target_result_generation == data->direct_target_request_generation &&
+            data->direct_target_result_token == manual.token && data->direct_target_status == DIRECT_TARGET_APPLY_REJECTED;
+        manual.check(now, valid && now - fb->lastUpdate < kFeedbackStaleTimeoutMs &&
+            !rejected && !data->emergency_stop_latched && !data->direct_reject_reason &&
+            !(data->multi_turn_unknown_bitmap & (1UL << motor)),
+            fb ? mmhand::servo::loadMagnitude(fb->load) : 0);
+        reason = manual.reason;
+    }
+    if (!reason) return;
+    if (cycle.active()) cycle.abort();
+    p4::actuator::clearPending(data);
+    const bool verified = driver && driver->cutTorqueVerified(route.servoId);
+    if (!verified) requestEmergencyStop(data);
+    {
+        SharedSafetyGuard guard;
+        data->manualTightening.result = verified ? reason : ManualTightening::Failed;
+        data->manualTightening.reportPending = true;
+    }
+    data->systemStateWake.notify(p4::runtime::wake::kStateEvent);
+}
+
+static bool manualBatchAllowed(SystemRuntimeContext* data, const ServoTargetBatch_t& batch, uint32_t mask)
+{
+    SharedSafetyGuard guard;
+    const auto& manual = data->manualTightening;
+    return !manual.active || (batch.directGeneration != 0 && batch.count == 1 &&
+        manual.permits(batch.directToken, mask));
 }
 
 /**
@@ -205,6 +255,10 @@ static ServoBatchApplyResult applyServoTargetBatch(
         commandDrivers[i] = bus;
     }
 
+    if (!manualBatchAllowed(sharedData, batch, result.requestedMask)) {
+        result.rejectedMask = result.requestedMask;
+        return result;
+    }
     // 第二遍把完整批次写入各 BUS 缓存；意外失败时清空所有缓存，仍不发送半批。
     for (uint8_t i = 0; i < batch.count; ++i) {
         const ServoTargetCommand_t& cmd = batch.commands[i];
@@ -240,6 +294,12 @@ static ServoBatchApplyResult applyServoTargetBatch(
         busWritePending[commandRoutes[i].busIndex] = true;
     }
 
+    // setTarget 可能因重新使能扭矩而重试；期间收到松手时丢弃尚未发出的目标。
+    if (batch.directGeneration && !manualBatchAllowed(sharedData, batch, result.requestedMask)) {
+        for (uint8_t i = 0; i < batch.count; ++i) commandDrivers[i]->clearQueuedTargets();
+        result.rejectedMask = result.requestedMask;
+        return result;
+    }
     for (uint8_t busIndex = 0; busIndex < NUM_BUSES; busIndex++) {
         if (busWritePending[busIndex]) {
             FeetechServoDriver* bus = servoBusRegistry().driver(busIndex);
@@ -664,6 +724,7 @@ bool stepServoBusService(SystemRuntimeContext* sharedData,
                 &runtime.completedFeedback);
         }
 
+        serviceManualCut(sharedData, runtime.feedbackCycle);
         ServoTargetBatch_t batch;
         while (!runtime.feedbackCycle.active() &&
                (request.periodicDue || runtime.deferredTargetWake) &&
@@ -681,6 +742,7 @@ bool stepServoBusService(SystemRuntimeContext* sharedData,
                     sharedData, batch.directGeneration, batch.directToken,
                     applyResult.requestedMask, applyResult.appliedMask,
                     applyResult.rejectedMask);
+                if (applyResult.rejectedMask) serviceManualCut(sharedData, runtime.feedbackCycle);
             }
             const uint32_t applyElapsedMs =
                 p4::platform::time::monotonicMillis() - applyBeginMs;

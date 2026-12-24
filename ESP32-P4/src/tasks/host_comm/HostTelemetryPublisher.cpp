@@ -782,6 +782,19 @@ bool sendDirectTargetResultPacket(uint32_t token,
     return FW_SERIAL_WRITE(buffer, idx) == idx;
 }
 
+bool sendManualCutResultPacket(uint32_t session, uint8_t motor, uint8_t status)
+{
+    uint8_t buffer[4 + 6 + kP4TimestampBytes] = {
+        PROTOCOL_HEADER, sizeof(buffer) - 2, PACKET_TYPE_MANUAL_CUT_RESULT};
+    size_t idx = 3;
+    appendU32BigEndian(buffer, &idx, session);
+    buffer[idx++] = motor;
+    buffer[idx++] = status;
+    appendU32BigEndian(buffer, &idx, p4::platform::time::monotonicMillis());
+    buffer[idx++] = PROTOCOL_TAIL;
+    return FW_SERIAL_WRITE(buffer, idx) == idx;
+}
+
 bool sendServoRebaseZeroResultPacket(uint32_t resultToken,
                                      uint32_t successMask,
                                      uint32_t failedMask)

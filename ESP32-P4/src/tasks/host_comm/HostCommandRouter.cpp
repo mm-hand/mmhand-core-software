@@ -109,6 +109,52 @@ bool upperApplyTargetAngles(SystemRuntimeContext* sharedData,
     return upperApplyTargetAnglesMasked(sharedData, angles, count, activeMask);
 }
 
+bool upperRequestManualTorqueOff(SystemRuntimeContext* sharedData, uint32_t session, uint8_t motor)
+{
+    if (!sharedData) return false;
+    {
+        SharedSafetyGuard guard;
+        if (!sharedData->manualTightening.requestOff(session, motor)) return false;
+    }
+    sharedData->servoBusWake.notify(p4::runtime::wake::kServoTarget);
+    return true;
+}
+
+// commandStateMutex 已持有；只允许刚设置的单电机 scope 初次进入，续帧必须已收到上一代总线结果。
+static bool acceptManualTarget(SystemRuntimeContext* data, uint32_t session, uint32_t token,
+                               uint32_t mask, uint16_t speed, uint8_t acc)
+{
+    const uint32_t now = p4::platform::time::monotonicMillis();
+    SharedSafetyGuard guard;
+    auto& manual = data->manualTightening;
+    if (!session) {
+        manual.armed = false;
+        return !manual.active;
+    }
+    const auto motor = static_cast<uint8_t>(__builtin_ctz(mask));
+    const uint32_t joints = data->active_joint_mask;
+    if (!joints || (joints & (joints - 1U)) != 0) return false;
+    const auto joint = static_cast<uint8_t>(__builtin_ctz(joints));
+    JointActuatorItem item{};
+    if (!(getJointActuator(joint, 0, &item) && item.motorChannel == motor) &&
+        !(getJointActuator(joint, 1, &item) && item.motorChannel == motor)) return false;
+    if (data->emergency_stop_latched || data->pending_direct_valid ||
+        data->active_motor_mask != mask || (mask & (mask - 1U)) != 0 ||
+        data->require_can_feedback || speed == 0 || speed > 400 || acc == 0 || acc > 20 ||
+        data->direct_target_request_generation != data->direct_target_result_generation) return false;
+    if (manual.active) {
+        if (data->system_state != SYSTEM_STATE_RUN_DIRECT || !data->control_enabled ||
+            data->servo_target_owner != SERVO_TARGET_OWNER_CONTROL ||
+            data->direct_target_status != DIRECT_TARGET_APPLY_APPLIED ||
+            data->applied_direct_token != manual.token) return false;
+    } else if (data->servo_target_owner != SERVO_TARGET_OWNER_NONE || data->control_enabled ||
+               (data->system_state != SYSTEM_STATE_IDLE && data->system_state != SYSTEM_STATE_READY &&
+                data->system_state != SYSTEM_STATE_JOINT_BEYOND_WORKSPACE)) return false;
+    if (!manual.accept(session, token, motor, now)) return false;
+    data->direct_reject_reason = DIRECT_REJECT_NONE;
+    return true;
+}
+
 // 所有直控使用同一暂存、准入和执行路径；token 只关联可选的总线回执。
 bool upperApplyMotorTargets(SystemRuntimeContext* sharedData,
                             const int32_t* targets,
@@ -116,7 +162,8 @@ bool upperApplyMotorTargets(SystemRuntimeContext* sharedData,
                             uint32_t token,
                             uint32_t requestedMotorMask,
                             uint16_t speed,
-                            uint8_t acc)
+                            uint8_t acc,
+                            uint32_t manualSession)
 {
     if (!sharedData || !targets || count == 0 || count > SERVO_TOTAL_NUM) return false;
     SemaphoreHandle_t lock = sharedData->commandStateMutex;
@@ -130,7 +177,7 @@ bool upperApplyMotorTargets(SystemRuntimeContext* sharedData,
         (token != 0 && token == sharedData->direct_target_request_token) ||
         sharedData->servo_rebase_zero_request_token !=
             sharedData->servo_rebase_zero_result_token;
-    if (rejected) {
+    if (rejected || !acceptManualTarget(sharedData, manualSession, token, mask, speed, acc)) {
         if (lock) xSemaphoreGive(lock);
         return false;
     }
@@ -281,6 +328,8 @@ bool upperApplyActiveScope(SystemRuntimeContext* sharedData,
     }
     {
         SharedSafetyGuard guard;
+        sharedData->manualTightening.armed = !requireCanFeedback && appliedMotorMask != 0 &&
+            (appliedMotorMask & (appliedMotorMask - 1U)) == 0;
         sharedAtomicStore(&sharedData->active_motor_mask, appliedMotorMask);
         sharedAtomicStore(&sharedData->active_joint_mask, appliedJointMask);
         sharedAtomicStore(&sharedData->require_can_feedback,

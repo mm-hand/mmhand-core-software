@@ -15,11 +15,12 @@ import math
 import time
 
 from .electrical_status import can_state, joint_states
-from .host_calibration.math import forward_encoder_delta, deg_to_encoder_count, f32
+from .host_calibration.math import forward_encoder_delta, deg_to_encoder_count
 from .host_calibration.config import joint_motors
+from .kinematics import joint_limits
 from .motor_mapping import MOTOR_TO_JOINT_INDEX
 from .calibration_snapshot import parse_mask
-from .angle_mapping import get_spec
+from .angle_mapping import MANUAL_SPAN_TOLERANCE_COUNTS, get_spec
 from .data_models import resolve_joint_workspace_range
 from .protocol import (
     ENCODER_COUNT,
@@ -97,7 +98,7 @@ def joint_quality(valid, span, urdf_span, draft_status='', fresh=True):
         return ['PENDING']
     if span is None or urdf_span is None:
         return ['UNKNOWN']
-    return ['OFFSET' if abs(span - urdf_span) > 360 else 'READY']
+    return ['OFFSET' if abs(span - urdf_span) > MANUAL_SPAN_TOLERANCE_COUNTS else 'READY']
 
 
 def motor_quality(valid, result, fresh=True, *, joint=None):
@@ -187,8 +188,9 @@ def enrich_snapshot(hand, state, snapshot, now, fresh):
             row['min'], row['max'] = workspace.urdf_min_deg, workspace.urdf_max_deg
         minimum, maximum = draft.get('min', row['manual_min']), draft.get('max', row['manual_max'])
         span = forward_encoder_delta(minimum, maximum) if row['manual_valid'] or {'min', 'max'} <= draft.keys() else None
-        # 装配诊断仍比较 Manual span 与标称 URDF span，不随 contact 的 k/b 变化。
-        urdf_span = deg_to_encoder_count(f32(spec.urdf_range_deg[1] - spec.urdf_range_deg[0]))
+        # 手动标定用桌面 URDF 的标称行程，不用 P4 控制范围或拟合后的工作区。
+        urdf_min, urdf_max = joint_limits()[j]
+        urdf_span = deg_to_encoder_count(urdf_max - urdf_min)
         quality = joint_quality(row['manual_valid'] or draft.get('status') == 'SAVED', span, urdf_span, hand._joint_transactions.get(j, draft.get('status', '')), fresh)
         saved_pair = hand._manual_saved_pairs.get(j)
         persisted = (draft.get('status') == 'SAVED' or state.manual_reference_committed and
@@ -207,6 +209,7 @@ def enrich_snapshot(hand, state, snapshot, now, fresh):
         row.update(manual_min=minimum if 'min' in draft or row['manual_valid'] else None,
                    capture_status=hand._manual_capture_status.get(j, ''),
                    manual_max=maximum if 'max' in draft or row['manual_valid'] else None,
+                   urdf_min=urdf_min, urdf_max=urdf_max,
                    span=span, urdf_span=urdf_span, difference=abs(span - urdf_span) if span is not None else None,
                    joint_quality=quality, motor_quality=motor_status, motors=list(joint_motors(j)),
                    auto_min=result.get('autoMinRaw'), auto_max=result.get('autoMaxRaw'),

@@ -44,8 +44,8 @@ def _get(snapshot, name, default=None):
 
 
 def _dual_motors(joint):
-    # Dual joints: motors[0] (primary) tightens toward URDF Max;
-    # motors[1] (secondary) tightens toward URDF Min.
+    # Primary tightens toward Manual Max, secondary toward Manual Min.
+    # The model angle decreases toward Manual Max on the four finger AA axes.
     motors = config.joint_motors(joint)
     return tuple(motors) if len(motors) == 2 else None
 
@@ -130,7 +130,7 @@ def build_dual_workspace_plan(io, target):
 
 
 def _pose_end(pose):
-    """POSE_A = antagonist tight = URDF Min; POSE_B = primary tight = URDF Max."""
+    """POSE_A = antagonist tight = Manual Min; POSE_B = primary tight = Manual Max."""
     return END_MAX if int(pose) == POSE_B else END_MIN
 
 
@@ -166,6 +166,61 @@ class _DualMachine:
                      else protocol.CALIB_DIAG_PHASE_FIND_MIN)
             self._diag(outcome.reason, phase, motor=pull)
         return outcome.point
+
+    def _preload_initial(self, motors):
+        """四指侧摆首轮预紧：各腱到载一次即锁住当时的实测 ABS。"""
+        io, p = self.io, self.params
+        bitmap = sum(1 << motor for motor in motors)
+
+        def fail(reason, motor=255, a=0, b=0, c=0):
+            self._diag(reason, protocol.CALIB_DIAG_PHASE_DUAL_PRELOAD,
+                       motor=motor, a=a, b=b, c=c, bitmap=bitmap)
+            return False
+
+        speed = max(1, int(p.tightenSpeedCountsPerSec))
+        start = last = next_step = io.now_ms()
+        remainder = 0
+        held = {}
+        io.trace("DUAL_INITIAL_PRELOAD_BEGIN", self.joint)
+        while io.owns_control():
+            now = io.now_ms()
+            if now - start >= config.kPreloadTimeoutMs:
+                return fail(protocol.CALIB_DIAG_REASON_END_TIMEOUT, a=now - start)
+            if io.angle(self.joint) is None:
+                return fail(protocol.CALIB_DIAG_REASON_FEEDBACK_LOST)
+            actual, loads = {}, {}
+            for motor in motors:
+                raw = io.servo_load(motor)
+                actual[motor] = io.servo_abs(motor)
+                if raw is None or actual[motor] is None:
+                    return fail(protocol.CALIB_DIAG_REASON_FEEDBACK_LOST, motor)
+                loads[motor] = config.load_magnitude(raw)
+                if loads[motor] >= config.kOverloadLoadCounts:
+                    return fail(protocol.CALIB_DIAG_REASON_OVERLOAD, motor, loads[motor],
+                                config.kOverloadLoadCounts, raw)
+            # 最后一条双侧保持指令返回后也要检查控制权、超时及反馈。
+            if len(held) == len(motors):
+                io.trace("DUAL_INITIAL_PRELOAD_DONE", self.joint)
+                return True
+            # 收到执行结果就检查负载；新达标侧立即保持，不等下一步。
+            previous = len(held)
+            for motor in motors:
+                if motor not in held and loads[motor] >= config.kTautLoadCounts:
+                    held[motor] = actual[motor]
+                    io.trace("DUAL_INITIAL_PRELOAD_HOLD", self.joint, motor,
+                             load=loads[motor], hold_abs=held[motor])
+            if len(held) == previous and now < next_step:
+                io.sleep_ms(min(next_step, start + config.kPreloadTimeoutMs) - now)
+                continue
+            # 以实测位置为起点，不让堵转或反馈滞后时的指令行程累积。
+            counts, remainder = divmod(min(now - last, 100) * speed + remainder, 1000)
+            last = now
+            targets = {m: held[m] if m in held else config.motor_apply_tendon_delta(m, actual[m], counts)
+                       for m in motors}
+            if not io.publish(targets, p.servoSpeed, p.servoAcc):
+                return fail(protocol.CALIB_DIAG_REASON_TARGET_PUBLISH_FAILED)
+            next_step = io.now_ms() + p.loopMs
+        return fail(protocol.CALIB_DIAG_REASON_CONTROL_LOST)
 
     def _preload_secondary(self, tight):
         """主腱保持不动，副腱收到绷紧，两根绳都带张力后再开始交换。"""
@@ -212,7 +267,7 @@ class _DualMachine:
     def _pose_helper(self, helper, pose):
         motors = _dual_motors(helper)
         end = _pose_end(pose)
-        target = float(self.io.urdf_limits(helper)[1 if end == END_MAX else 0])
+        target = float(self.io.sweep_endpoints(helper)[end])
         angle = self.io.angle(helper)
         if angle is None:
             # 让位现在按绝对角度走：辅助关节必须先有可用的 Manual 端点与编码器。
@@ -264,6 +319,8 @@ class _DualMachine:
                        a=self.joint, b=-1, c=-1)
             return None
         self.io.clear_limits(self.joint)
+        if self.joint in WORKSPACE_DUAL_JOINTS and not self._preload_initial(motors):
+            return None
         tight = self._sweep(END_MAX, endpoint_load=config.kTautLoadCounts,
                             timeout_ms=config.kMaxSweepTimeoutMs)
         if tight is None or tight.primary_abs is None or tight.secondary_abs is None:

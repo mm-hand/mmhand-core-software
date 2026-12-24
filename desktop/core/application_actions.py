@@ -21,7 +21,7 @@ import time
 from uuid import uuid4
 
 from desktop.paths import RUN_DATA_DIR, CALIB_ACTIVE_SNAPSHOT_PATH, CONFIG_DIR, relative_display
-from .angle_mapping import get_spec
+from .angle_mapping import get_spec, validate_manual_pair
 from .calibration_diagnostics import (
     format_calibration_diagnostic, format_calibration_warning, format_calibration_batch_summary,
 )
@@ -34,6 +34,7 @@ from .comm_layer import find_unique_usb_port
 from .communication.connection_diagnostics import describe_connection_failure
 from .console_snapshot import enrich_snapshot, motor_quality
 from .id_actions import IdResetActions
+from .manual_tightening import ManualTightening
 from .user_issues import operation_issue, issue_text, host_issue, IssueMessage
 from .tactile_geometry import FINGER_NAMES, SEGMENT_NAMES, SENSOR_ORDER
 from .control_parameters import ControlParameterStore
@@ -82,14 +83,6 @@ class DeviceChoice:
     port: str
     description: str
 
-
-def validate_manual_pair(minimum: int, maximum: int) -> int:
-    if not all(0 <= v < 16384 for v in (minimum, maximum)):
-        raise ValueError('Invalid Manual raw value')
-    span = (maximum - minimum) % 16384
-    if not 0 < span < 8192:
-        raise ValueError('Manual endpoints are equal or reversed. Capture again; endpoints are never swapped automatically.')
-    return span
 
 # 电机不能动的分类：同一套口径用于点击前的拒绝和报错历史，避免两处各写一套文案。
 _READINESS_RULES = (
@@ -190,6 +183,7 @@ class ApplicationActions(IdResetActions):
         self._manual_drafts = {}
         self._manual_capture_status = {}
         self._manual_saved_pairs = {}
+        self._manual_tightening = ManualTightening()
         self._selected_joints = ()
         self._devices = ()
         self._discovery_error = ''
@@ -199,6 +193,7 @@ class ApplicationActions(IdResetActions):
         self._ros_available = False
         self._ros_reason = 'ROS2 is not running'
         self._replay_service = None
+        self._replay_start_id = None
         self._curve_history = deque(maxlen=1800)
         self._curve_stamp = None
         self._component_history = deque(maxlen=1800)
@@ -1101,6 +1096,24 @@ class ApplicationActions(IdResetActions):
         ok, message = self.set_ros2_output_enabled(bool(enabled))
         return OperationResult(ok, None, message or ('ROS input authorized' if enabled else 'ROS input revoked'))
 
+    def request_manual_tightening(self, motor, *, held):
+        from .tightening_session import TighteningSession
+        if motor not in range(MOTOR_COUNT) or not held():
+            return OperationResult(False, None, 'Invalid motor or button already released')
+        session = TighteningSession(self, motor, held)
+        if self._manual_tightening.is_locked(session.joint):
+            return OperationResult(False, None, 'Inspect both tendons before unlocking this joint')
+        return self.submit_operation('Manual tightening', session.run, scope=f'J{session.joint:02d} M{motor:02d}')
+
+    def confirm_tendon_inspection(self, joint):
+        with self._application_lock:
+            if self._application_busy or not self._manual_tightening.is_locked(joint):
+                return OperationResult(False, None, 'Wait for tightening to finish and check the joint lock')
+            self._manual_tightening.reset_after_inspection(joint)
+            message = f'J{joint:02d} tendon inspection confirmed; press again to tighten'
+            log_session('MANUAL', message)
+            return OperationResult(True, None, message)
+
     def request_manual_capture(self, joint, endpoint):
         joint = int(joint)
         if joint not in range(ENCODER_COUNT) or endpoint not in ('min', 'max'):
@@ -1738,25 +1751,67 @@ class ApplicationActions(IdResetActions):
 
 
 
-    def request_replay_start(self):
+    def replay_feedback_issue(self, state, mask):
+        # Play has already confirmed the closed-loop hold. Do not restart it
+        # if P4 drops back to READY or stops reporting fresh feedback.
+        if not self.is_comm_connected() or not state.protocol_compatible:
+            return 'Replay lost the P4 connection or protocol handshake'
+        if (not state.has_system_status_data
+                or not 0 <= time.monotonic() - state.received_at('system_status_last_rx_ts') <= 0.6
+                or not self._mapped_feedback_fresh(state)):
+            return 'Replay stopped: P4 status or joint feedback is stale'
+        if state.system_fault_bitmap or state.encoder_fault_bitmap & mask:
+            return 'Replay stopped: P4 or encoder fault'
+        if (state.system_state != SYSTEM_STATE_RUN_FEEDBACK or not state.control_enabled
+                or state.servo_target_owner != SERVO_TARGET_OWNER_CONTROL):
+            return 'Replay lost P4 feedback control'
+        for joint, encoder in enumerate(state.encoders):
+            if mask & (1 << joint) and (encoder.angle_error or not math.isfinite(encoder.current_angle_deg)):
+                return f'Replay stopped: J{joint:02d} feedback is invalid'
+        return ''
+
+    def request_replay_start(self, *, repeat_count=1, interval_s=0.0):
         joints = self._selected_joints
         if not joints:
             return OperationResult(False, None, 'Select joints explicitly before playing a motion')
+        service = self._replay_service
+        if not service:
+            return OperationResult(False, None, 'Replay is not running')
+
         def start(epoch):
-            with self._application_lock:
-                if epoch != self._application_epoch:
-                    return False, 'Playback cancelled'
-                if not self._replay_service:
-                    return False, 'Replay is not running'
-            enabled, message = self._enable_selected_joints(joints, epoch)
-            if not enabled: return False, message
-            result = self._replay_service.send(expected_application_epoch=epoch)
             if epoch != self._application_epoch:
-                self._replay_service.stop('Playback startup cancelled')
-                self.stop()
+                return False, 'Playback cancelled'
+            enabled, message = self._enable_selected_joints(joints, epoch)
+            if not enabled:
+                return False, message
+            if epoch != self._application_epoch:
+                return False, 'Playback startup cancelled'
+            result = service.send(expected_application_epoch=epoch, repeat_count=repeat_count, interval_s=interval_s)
+            if epoch != self._application_epoch:
+                service.stop('Playback startup cancelled')
                 return False, 'Playback startup cancelled'
             return result
-        return self.submit_operation('Play Motion', start)
+
+        with self._application_lock:
+            error = service.start_error(repeat_count, interval_s)
+            if error:
+                return OperationResult(False, None, error)
+            result = self.submit_operation('Play Motion', start)
+            if result.accepted:
+                self._replay_start_id = result.operation_id
+            return result
+
+    def request_replay_stop(self):
+        # Bypass the operation queue, including a pending Play's enable phase.
+        # Do not cancel unrelated work or latch the global torque-off STOP.
+        with self._application_lock:
+            starting = bool(self._application_busy and self._application_busy == self._replay_start_id)
+            if starting:
+                self._application_epoch += 1
+            stopped = self._replay_service and self._replay_service.stop('Replay UI Stop')
+        if not starting and not stopped:
+            return OperationResult(False, None, 'No replay is active')
+        return OperationResult(True, None, 'Replay stopped; torque-off was not requested')
 
     def request_recording(self, enabled, topics=None):
         if enabled and topics is not None:
@@ -1908,6 +1963,7 @@ class ApplicationActions(IdResetActions):
                                'target': encoder.target_angle_deg, 'min': spec.urdf_range_deg[0], 'max': spec.urdf_range_deg[1],
                                'manual_min': state.manual_reference_min_raw[j],
                                'manual_max': state.manual_reference_max_raw[j], 'manual_valid': bool(state.manual_reference_valid_bitmap & (1 << j)),
+                               'tightening_locked': self._manual_tightening.is_locked(j),
                                'auto_valid': bool(state.auto_calibration_valid_bitmap & (1 << j)), 'draft': draft})
             # 被取消的标定 worker 先收尾，然后释放应用操作门。
             # 准备线程存活期间 host worker 还没激活，这是合法空档，不是 worker 消失。
@@ -1945,7 +2001,8 @@ class ApplicationActions(IdResetActions):
                 'recording': {'running': self._recorder.is_running(), 'path': self._recorder.path or self._recording_path},
                 'curves': deepcopy(list(self._curve_history)) if include_curves else [],
                 'control_components': deepcopy(list(self._component_history)) if include_curves else [],
-                'replay': asdict(self._replay_service.status()) if self._replay_service else {},
+                'replay': dict(asdict(self._replay_service.status()), starting=bool(
+                    self._application_busy and self._application_busy == self._replay_start_id)) if self._replay_service else {},
                 # ponytail: 'results' 目前无界面读取；确认没有外部使用者后再整键删除。
                 'calibration': {'status': state.calib_status, 'results': deepcopy(state.joint_calib_results),
                                 'warning': warning,

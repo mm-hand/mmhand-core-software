@@ -129,13 +129,10 @@ def apply_contact_refinement(io, joint: int, result: dict) -> bool:
 
 
 def manual_angle_deg(io, joint: int, raw: int | None = None) -> float | None:
-    """Absolute URDF joint angle from the encoder and the Manual endpoints.
+    """Map Manual raw endpoints to desktop URDF angles in hardware order.
 
-    Uses the same k0/b0 baseline as ``apply_manual_scaled_mapping`` (manual span
-    maps onto the URDF range), so it needs no stored calibration result: Manual
-    Min/Max are already a calibration precondition. Values outside the range are
-    extrapolated on purpose - the endpoint search must see "where the joint
-    stopped", not a clamped value.
+    Unlike the P4 mapping, the model angle can decrease with raw travel.
+    Extrapolate beyond the endpoints so the sweep sees where the joint stopped.
     """
     if not 0 <= joint < ENCODER_COUNT:
         return None
@@ -149,17 +146,17 @@ def manual_angle_deg(io, joint: int, raw: int | None = None) -> float | None:
     if not all(0 <= value < kCalibrationEncoderModulo for value in (lo, hi, raw)):
         return None
     span = forward_encoder_delta(lo, hi)
-    urdf_min, urdf_max = (float(value) for value in io.urdf_limits(joint))
+    start, end = io.sweep_endpoints(joint)
     if not 0 < span < kCalibrationEncoderModulo:
         return None
-    if not math.isfinite(urdf_min) or not math.isfinite(urdf_max):
+    if not math.isfinite(start) or not math.isfinite(end):
         return None
     forward = forward_encoder_delta(lo, raw)
     coordinate = forward
     if forward > span:
         above, below = forward - span, kCalibrationEncoderModulo - forward
         coordinate = -below if below < above else forward
-    angle = urdf_min + (urdf_max - urdf_min) * coordinate / span
+    angle = start + (end - start) * coordinate / span
     return angle if math.isfinite(angle) else None
 
 

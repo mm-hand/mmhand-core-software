@@ -10,6 +10,7 @@ import pytest
 from desktop.core import protocol
 from desktop.core.host_calibration import config, dual_motor as dual, sweep
 from desktop.core.host_calibration.math import manual_angle_deg
+from desktop.core.kinematics import model_endpoints
 
 
 class FakeIO:
@@ -114,6 +115,9 @@ class FakeIO:
 
     def urdf_limits(self, joint):
         return 0.0, 90.0
+
+    def sweep_endpoints(self, joint):
+        return self.urdf_limits(joint)
 
     def urdf_config_crc(self):
         return 7
@@ -266,6 +270,18 @@ def test_side_sway_joints_keep_other_fingers_in_safe_order(target):
         for motor in config.joint_motors(joint))
 
 
+def test_j04_helper_uses_reversed_model_angles_without_swapping_tendons():
+    io = FakeIO(start_raw=5000)
+    io.sweep_endpoints = model_endpoints
+    helper = machine(io, 8)
+    assert helper._pose_helper(4, dual.POSE_B)  # Already at Manual Max (-45°).
+    assert not io.commands
+    io.on_publish = link(io, 4, 5, 6)
+    assert helper._pose_helper(4, dual.POSE_A)
+    assert io.encoder_raw(4) == io.low_raw
+    assert io.angle(4) == pytest.approx(45)
+
+
 @pytest.mark.parametrize("end,target_deg", [(sweep.END_MAX, 90.0), (sweep.END_MIN, 0.0)])
 def test_sweep_reaches_end_by_absolute_angle(end, target_deg):
     io = FakeIO(start_raw=3500 if end == sweep.END_MAX else 5000)
@@ -342,6 +358,150 @@ def test_min_endpoint_needs_the_limit_load(load, reached):
                                  pull=secondary, release=primary,
                                  endpoint_load=config.kDualLimitLoadCounts, timeout_ms=4000)
     assert (outcome.point is not None) is reached
+
+
+@pytest.mark.parametrize('joint', [0, 4, 8, 12])
+def test_aa_initial_preload_runs_after_yield_and_before_both_sweeps(joint):
+    io = FakeIO()
+    io.sweep_endpoints = model_endpoints
+    primary, secondary = config.joint_motors(joint)
+    helper = 0 if joint else 4
+    helper_motors = config.joint_motors(helper)
+    io.online = sum(1 << m for m in (primary, secondary, *helper_motors))
+    io.encoder_values[helper] = io.high_raw if helper < joint else io.low_raw
+    io.limits[primary] = (0, 0)
+    yield_finger = link(io, helper, *helper_motors)
+    move_target = link(io, joint, primary, secondary)
+
+    def move(state, targets, previous):
+        if primary not in targets:
+            assert primary in state.limits
+            yield_finger(state, targets, previous)
+            return
+        assert state.workspace_helpers == [helper] and primary not in state.limits
+        if targets[primary] or targets[secondary]:
+            move_target(state, targets, previous)
+
+    io.on_publish = move
+    outcome = dual.run_dual(io, joint, 0, 1, 1 << joint, config.AutoCalibrationParams())
+    assert outcome['success'] and outcome['result']['tendonLutValid']
+    commands = [targets for _, targets, _, _ in io.commands if primary in targets]
+    assert commands[:2] == [{primary: 0, secondary: 0}, {primary: 8, secondary: 8}]
+    phases = [(args[0], args[1], detail.get('end')) for args, detail in io.traces
+              if args[0] in ('DUAL_INITIAL_PRELOAD_BEGIN', 'DUAL_INITIAL_PRELOAD_DONE',
+                             'DUAL_PRELOAD_BEGIN', 'END_BEGIN')]
+    assert phases == [('END_BEGIN', helper, 'MIN' if helper < joint else 'MAX'),
+                      ('DUAL_INITIAL_PRELOAD_BEGIN', joint, None),
+                      ('DUAL_INITIAL_PRELOAD_DONE', joint, None),
+                      ('END_BEGIN', joint, 'MAX'), ('DUAL_PRELOAD_BEGIN', joint, None),
+                      ('END_BEGIN', joint, 'MIN')]
+
+
+@pytest.mark.parametrize('early,late', [(5, 6), (6, 5)])
+def test_initial_preload_latches_measured_abs_even_after_load_drops(early, late):
+    io = FakeIO()
+    io.values.update({early: 1000, late: 2000})
+    params = config.AutoCalibrationParams(tightenSpeedCountsPerSec=250, loopMs=25,
+                                          servoSpeed=275, servoAcc=9)
+
+    def feedback(state):
+        if state.t == 50:
+            state.values[early] = 1004  # Actual position lags the 1006 target.
+            state.loads[early] = -200
+        if state.t == 75:
+            state.values[early] = 1006
+            state.loads[early] = 0
+        if state.t == 100:
+            state.loads[late] = 200
+
+    io.on_sleep = feedback
+    assert machine(io, 4, params)._preload_initial((5, 6))
+    assert io.commands == [
+        (0, {early: 1000, late: 2000}, 275, 9),
+        (25, {early: 1006, late: 2006}, 275, 9),
+        (50, {early: 1004, late: 2012}, 275, 9),
+        (75, {early: 1004, late: 2018}, 275, 9),
+        (100, {early: 1004, late: 2018}, 275, 9),
+    ]
+
+
+def test_initial_preload_catches_one_ack_pulse_and_forgets_it_on_retry():
+    io = FakeIO()
+    worker = machine(io, 0)
+
+    def pulse(state, _targets, _previous):
+        if len(state.commands) == 2:
+            state.loads[0] = 200
+
+    def drop(state):
+        state.loads[0] = 0
+        if state.t == 40:
+            state.loads[1] = 200
+
+    io.on_publish, io.on_sleep = pulse, drop
+    assert worker._preload_initial((0, 1))
+    assert io.t == 40 and io.commands[-1][1] == {0: 8, 1: 8}
+    io.on_publish = io.on_sleep = None
+    io.loads.update({0: 0, 1: 0})
+    io.stop_at = 80
+    assert not worker._preload_initial((0, 1))
+    assert io.commands[-1][1] == {0: 16, 1: 16}
+
+
+def test_initial_preload_timeout_never_accumulates_motion_ahead_of_feedback():
+    io = FakeIO(start_raw=5000)
+    io.loads[0] = 200
+    io.on_sleep = lambda state: state.values.update({1: 2000})
+    io.values[1] = 2000
+    outcome = dual.run_dual(io, 0, 0, 1, 1, config.AutoCalibrationParams())
+    assert not outcome['success'] and outcome['reason'] == protocol.CALIB_DIAG_REASON_END_TIMEOUT
+    assert io.t == config.kPreloadTimeoutMs == 12000
+    assert all(cmd == {0: 0, 1: 2008} for _, cmd, _, _ in io.commands[1:])
+    assert not any(args[0] == 'END_BEGIN' for args, _ in io.traces)
+
+
+@pytest.mark.parametrize('fault,reason', [
+    (lambda io: io.loads.update({0: -500}), protocol.CALIB_DIAG_REASON_OVERLOAD),
+    (lambda io: io.loads.update({1: 500}), protocol.CALIB_DIAG_REASON_OVERLOAD),
+    (lambda io: io.loads.pop(0), protocol.CALIB_DIAG_REASON_FEEDBACK_LOST),
+    (lambda io: io.values.pop(1), protocol.CALIB_DIAG_REASON_FEEDBACK_LOST),
+    (lambda io: io.encoder_values.update({0: None}), protocol.CALIB_DIAG_REASON_FEEDBACK_LOST),
+    (lambda io: setattr(io, 'stop_at', io.t), protocol.CALIB_DIAG_REASON_CONTROL_LOST),
+    (lambda io: setattr(io, 'reject_publish', True), protocol.CALIB_DIAG_REASON_TARGET_PUBLISH_FAILED),
+])
+def test_initial_preload_fault_preempts_both_latches_and_max(fault, reason):
+    io = FakeIO(start_raw=5000)
+    io.loads[0] = 200
+
+    def feedback(state):
+        state.loads[1] = 200
+        fault(state)
+
+    io.on_sleep = feedback
+    outcome = dual.run_dual(io, 0, 0, 1, 1, config.AutoCalibrationParams())
+    assert not outcome['success'] and outcome['reason'] == reason
+    assert outcome['aborted'] == (reason == protocol.CALIB_DIAG_REASON_CONTROL_LOST)
+    assert io.diags[0][:3] == (reason, protocol.CALIB_DIAG_PHASE_DUAL_PRELOAD, 0)
+    assert len(io.commands) == 1
+    assert not any(args[0] == 'END_BEGIN' for args, _ in io.traces)
+
+
+def test_initial_preload_checks_overload_after_final_hold_even_if_already_taut():
+    io = FakeIO(start_raw=5000)
+    io.loads.update({0: 200, 1: -200})
+    io.on_publish = lambda state, *_: state.loads.update({1: -500})
+    outcome = dual.run_dual(io, 0, 0, 1, 1, config.AutoCalibrationParams())
+    assert not outcome['success'] and outcome['reason'] == protocol.CALIB_DIAG_REASON_OVERLOAD
+    assert io.diags[0][3:6] == (1, 500, 500)
+    assert io.commands == [(0, {0: 0, 1: 0}, 400, 20)]
+
+
+@pytest.mark.parametrize('joint', [16, 20])
+def test_non_aa_dual_starts_directly_with_max(joint):
+    io = FakeIO()
+    io.reject_publish = True
+    dual.run_dual(io, joint, 0, 1, 1 << joint, config.AutoCalibrationParams())
+    assert io.traces[1][0][0] == 'END_BEGIN' and io.traces[1][1]['end'] == 'MAX'
 
 
 def test_preload_winds_the_secondary_and_holds_the_primary():

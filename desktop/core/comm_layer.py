@@ -59,6 +59,7 @@ from .protocol import (
     PACKET_TYPE_MOTOR_ABS_LIMIT,
     PACKET_TYPE_SERVO_REBASE_ZERO_RESULT,
     PACKET_TYPE_DIRECT_TARGET_RESULT,
+    PACKET_TYPE_MANUAL_CUT_RESULT,
     PACKET_TYPE_PRODUCT_FINGERPRINT,
     PACKET_TYPE_SERVO_ROUTE_STATUS,
     PACKET_TYPE_SAFETY_EVENT,
@@ -194,6 +195,7 @@ P4_PACKET_KINDS = {
     PACKET_TYPE_SAFETY_EVENT: "safety_event",
     PACKET_TYPE_SERVO_REBASE_ZERO_RESULT: "servo_rebase_zero_result",
     PACKET_TYPE_DIRECT_TARGET_RESULT: "direct_target_result",
+    PACKET_TYPE_MANUAL_CUT_RESULT: "manual_cut_result",
     PACKET_TYPE_MOTOR_ABS_LIMIT: "motor_abs_limit",
     PACKET_TYPE_SERVO_LOGICAL_RANGE: "servo_logical_range",
     PACKET_TYPE_MANUAL_ENCODER_REFERENCE: "manual_reference",
@@ -1076,7 +1078,9 @@ class LowerComputerComm(_SerialSessionBase):
             tx_thread.join(timeout=1.0)
         self._rx_thread = None
         self._tx_thread = None
-        self.feedback_history.reset()
+        self._protocol_compatible = False
+        self._clear_queue(self.tx_queue)
+        self._push_rx_model(self._build_offline_model())
         log_session("COMM", "serial disconnected")
 
     @property
@@ -1106,6 +1110,11 @@ class LowerComputerComm(_SerialSessionBase):
         model.servo_telem_last_rx_ts = 0.0
         model.has_direct_target_result = False
         model.direct_target_result_rx_ts = 0.0
+        model.manual_cut_session = 0
+        model.manual_cut_motor = -1
+        model.manual_cut_status = 0
+        model.manual_cut_result_rx_ts = 0.0
+        model.monotonic_received.pop('manual_cut_result_rx_ts', None)
         model.servo_logical_range_last_rx_ts = 0.0
         model.servo_logical_range_p4_time_ms = 0
         model.has_fault_status_data = False
@@ -1170,6 +1179,7 @@ class LowerComputerComm(_SerialSessionBase):
             print(f"Serial offline: {detail}")
             self.running = False
             self._heartbeat_enabled = False
+            self._clear_queue(self.tx_queue)
             self._ack_tracker.reset(notify_waiters=True)
             try:
                 self._transport.close()
@@ -1549,6 +1559,8 @@ class LowerComputerComm(_SerialSessionBase):
         if cmd == "stop":
             self._enqueue_stop_immediately()
             return True
+        if isinstance(cmd, tuple) and cmd[0] == "manual_torque_off":
+            return self._enqueue_manual_torque_off(cmd)
         if self._is_high_rate_command(cmd):
             return self._enqueue_latest_high_rate(cmd)
         try:
@@ -1566,10 +1578,30 @@ class LowerComputerComm(_SerialSessionBase):
             self.tx_queue.unfinished_tasks += 1
             self.tx_queue.not_empty.notify()
 
+    def _enqueue_manual_torque_off(self, cmd: tuple) -> bool:
+        # 卸力不能越过仍在排队的同会话目标后又让目标发出，尤其是会开启会话的首帧。
+        _, session, motor = cmd
+        with self.tx_queue.mutex:
+            pending = self.tx_queue.queue
+            for item in tuple(pending):
+                if (isinstance(item, tuple) and item[0] == "manual_tighten"
+                        and item[1] == session and item[3] == motor):
+                    pending.remove(item)
+                    self.tx_queue.unfinished_tasks -= 1
+            if cmd in pending:
+                return True
+            # 常规队列满时仍允许一条安全卸力；重复请求合并，STOP 永远在最前。
+            if self.tx_queue.maxsize > 0 and len(pending) > self.tx_queue.maxsize:
+                return False
+            pending.insert(1 if pending and pending[0] == "stop" else 0, cmd)
+            self.tx_queue.unfinished_tasks += 1
+            self.tx_queue.not_empty.notify()
+            return True
 
     @staticmethod
     def _is_high_rate_command(cmd: SendCmd) -> bool:
         return isinstance(cmd, tuple) and cmd[0] in (
+            "manual_tighten",
             "motor_pos_abs",
             "motor_pos_abs_one",
             "angle_live",
@@ -1597,7 +1629,7 @@ class LowerComputerComm(_SerialSessionBase):
             pending = self.tx_queue.queue
             kept = [item for item in pending if item != "start" and not (
                 isinstance(item, tuple) and item[0] in (
-                    "motor_pos_abs", "motor_pos_abs_one",
+                    "motor_pos_abs", "motor_pos_abs_one", "manual_tighten",
                     "motor_direct_release",
                 )
             )]
@@ -1641,6 +1673,9 @@ class LowerComputerComm(_SerialSessionBase):
         # finish a one-shot run against the stale target.
         with self.tx_queue.mutex:
             pending = self.tx_queue.queue
+            if (isinstance(cmd, tuple) and cmd[0] == "manual_tighten"
+                    and ("stop" in pending or ("manual_torque_off", cmd[1], cmd[3]) in pending)):
+                return False
             paired_joint_command = (
                 isinstance(cmd, tuple) and cmd[0] in (
                     "joint_target_run",
@@ -1767,6 +1802,10 @@ class LowerComputerComm(_SerialSessionBase):
         if isinstance(cmd, tuple) and len(cmd) == 6 and cmd[0] == "motor_pos_abs":
             return build_motor_pos_abs_cmd(
                 cmd[3], token=cmd[1], motor_mask=cmd[2], speed=cmd[4], acc=cmd[5])
+        if isinstance(cmd, tuple) and len(cmd) == 7 and cmd[0] == "manual_tighten":
+            return protocol_codec.build_manual_tighten_cmd(*cmd[1:])
+        if isinstance(cmd, tuple) and len(cmd) == 3 and cmd[0] == "manual_torque_off":
+            return protocol_codec.build_manual_torque_off_cmd(*cmd[1:])
         if isinstance(cmd, tuple) and len(cmd) == 2 and cmd[0] == "motor_direct_release":
             return build_motor_direct_release_cmd(cmd[1])
         if isinstance(cmd, tuple) and len(cmd) == 3 and cmd[0] == "manual_encoder_reference":

@@ -697,6 +697,123 @@ def test_ros_invalid_frame_is_rejected_before_any_output(hand, monkeypatch):
     sender.assert_not_called()
 
 
+@pytest.fixture
+def replay_hand(hand, monkeypatch, tmp_path):
+    from desktop.replay.replay_models import ReplayFrame, ReplayTrace
+    from desktop.replay.replay_service import ReplayService
+    from desktop.core.protocol import SYSTEM_STATE_RUN_FEEDBACK, SERVO_TARGET_OWNER_CONTROL
+
+    hand._selected_joints = (0,)
+    hand._replay_service = ReplayService(hand)
+    hand._replay_service._trace = ReplayTrace(
+        path=tmp_path / 'pose.csv', active_joint_mask=1,
+        frames=[ReplayFrame(0, [12.] * 21, frame_kind='discrete')])
+    state = hand._controller.current_state
+    state.system_state = SYSTEM_STATE_RUN_FEEDBACK
+    state.active_joint_mask = 1
+    state.control_enabled = state.has_sensor_data = True
+    state.servo_target_owner = SERVO_TARGET_OWNER_CONTROL
+    state.encoder_mapped_last_rx_ts = time.time()
+    stamp(state, 'encoder_mapped_last_rx_ts')
+    state.encoder_mapped_p4_time_ms = state.p4_time_ms
+    state.encoders[0].angle_error = False
+    monkeypatch.setattr(hand, '_enable_selected_joints', Mock(return_value=(True, 'enabled')))
+    monkeypatch.setattr(hand, 'is_started', lambda: True)
+    monkeypatch.setattr(hand._controller, 'send_target_angles_and_run_feedback', Mock(return_value=True))
+    monkeypatch.setattr(hand._controller, 'invalidate_joint_commands', Mock())
+    return hand
+
+
+@pytest.mark.parametrize('count, interval', [(-1, 0), (None, 0), (.5, 0), (False, 0), (1, -1), (0, float('nan'))])
+def test_replay_bad_options_do_not_enable(replay_hand, count, interval):
+    hand = replay_hand
+    assert not hand.request_replay_start(repeat_count=count, interval_s=interval).accepted
+    hand._replay_service._trace = None
+    assert not hand.request_replay_start().accepted
+    hand._enable_selected_joints.assert_not_called()
+
+
+def test_replay_stop_interrupts_startup_without_global_stop(replay_hand):
+    hand = replay_hand
+    entered, release = threading.Event(), threading.Event()
+    def enable(joints, epoch):
+        entered.set()
+        release.wait(2)
+        return True, 'enabled'
+    hand._enable_selected_joints.side_effect = enable
+    request = hand.request_replay_start(repeat_count=0)
+    try:
+        assert entered.wait(1)
+        assert hand.application_snapshot()['replay']['starting']
+        assert hand.request_replay_stop().accepted
+    finally:
+        release.set()
+    assert wait_operation(hand, request)['status'] == 'FAILED'
+    hand.stop.assert_not_called()
+    hand._controller.send_target_angles_and_run_feedback.assert_not_called()
+    assert not hand._replay_motion_active
+
+
+def test_replay_stop_during_frame_expansion_cannot_claim_token(replay_hand, monkeypatch):
+    hand = replay_hand
+    controller = hand._replay_service.controller
+    entered, release = threading.Event(), threading.Event()
+    expand = controller._build_output_samples
+    def blocked_expand(*args):
+        entered.set()
+        release.wait(2)
+        return expand(*args)
+    monkeypatch.setattr(controller, '_build_output_samples', blocked_expand)
+    claim = Mock(wraps=hand.begin_replay_motion)
+    monkeypatch.setattr(hand, 'begin_replay_motion', claim)
+    request = hand.request_replay_start(repeat_count=0)
+    try:
+        assert entered.wait(1)
+        assert hand.request_replay_stop().accepted
+        assert controller.is_running()
+    finally:
+        release.set()
+    assert wait_operation(hand, request)['status'] == 'FAILED'
+    assert not controller.is_running()
+    claim.assert_not_called()
+    hand.stop.assert_not_called()
+
+
+@pytest.mark.parametrize('loss', ['stale', 'disconnected', 'owner', 'fault', 'encoder', 'stop', 'rejected'])
+def test_replay_stops_without_reenable(replay_hand, monkeypatch, loss):
+    hand = replay_hand
+    service, state = hand._replay_service, hand._controller.current_state
+    sender = hand._controller.send_target_angles_and_run_feedback
+    if loss == 'rejected':
+        sender.return_value = False
+    request = hand.request_replay_start(repeat_count=0, interval_s=60)
+    assert wait_operation(hand, request)['status'] == 'SUCCESS'
+    deadline = time.monotonic() + 1
+    while service.is_running() and not service.status().frame_index and time.monotonic() < deadline:
+        time.sleep(.002)
+    if loss != 'rejected':
+        assert service.status().frame_index == 1, service.status().message
+        assert not hand.request_replay_start().accepted
+    if loss == 'stale':
+        state.monotonic_received['system_status_last_rx_ts'] = 0
+    elif loss == 'disconnected':
+        monkeypatch.setattr(hand, 'is_comm_connected', lambda: False)
+    elif loss == 'owner':
+        state.servo_target_owner = 0
+    elif loss == 'fault':
+        state.system_fault_bitmap = 1
+    elif loss == 'encoder':
+        state.encoders[0].angle_error = True
+    elif loss == 'stop':
+        assert hand.request_replay_stop().accepted
+    service.controller._thread.join(1)
+    assert service.status().state == 'aborted' and not hand._replay_motion_active
+    hand._enable_selected_joints.assert_called_once()
+    sender.assert_called_once()
+    hand._controller.invalidate_joint_commands.assert_called_once()
+    hand.stop.assert_not_called()
+
+
 def test_cancelled_replay_preflight_cannot_claim_motion_after_stop(hand, monkeypatch):
     epoch = hand._application_epoch
     monkeypatch.setattr(hand, 'is_started', lambda: True)

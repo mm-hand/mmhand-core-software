@@ -280,6 +280,49 @@ def test_calibrate_selected_auto_releases_active_owner(hand, monkeypatch):
     assert operation['origin'] == 'Motor Calibration'
     hand._finish_application_operation(result.operation_id, False, 'test cleanup')
 
+def test_manual_quality_uses_desktop_urdf_without_changing_feedback_limits(hand):
+    from desktop.core.angle_mapping import get_spec
+
+    limits = [(-45, 45), (-14, 90), (-12, 90), (-20, 110)] * 4 + [
+        (-60, 30), (-14, 90), (-12, 90), (-20, 90), (-55, 20)]
+    state = hand._controller.current_state
+    state.manual_reference_valid_bitmap = (1 << 21) - 1
+    state.manual_reference_committed = True
+    for j, (low, high) in enumerate(limits):
+        span = round((high - low) * 16384 / 360)
+        pair = (16000, (16000 + span) % 16384)
+        state.manual_reference_min_raw[j], state.manual_reference_max_raw[j] = pair
+        hand._manual_saved_pairs[j] = pair
+
+    rows = hand.application_snapshot()['joints']
+    for j, expected in enumerate(limits):
+        row = rows[j]
+        assert row['joint_quality'] == ['READY']
+        assert row['span'] == row['urdf_span'] and row['difference'] == 0
+        assert (row['urdf_min'], row['urdf_max']) == pytest.approx(expected)
+        assert (row['min'], row['max']) == pytest.approx(get_spec(j).urdf_range_deg)
+
+
+@pytest.mark.parametrize('span,quality', [(2458, 'OFFSET'), (3413 - 361, 'OFFSET'),
+                                         (3413 - 360, 'READY'), (3413 + 360, 'READY'),
+                                         (3413 + 361, 'OFFSET')])
+def test_thumb_cmc_manual_warning_uses_75_degree_span(hand, span, quality):
+    state = hand._controller.current_state
+    state.manual_reference_valid_bitmap = 1 << 20
+    state.manual_reference_committed = True
+    state.manual_reference_min_raw[20], state.manual_reference_max_raw[20] = 0, span
+    hand._manual_saved_pairs[20] = (0, span)
+    snapshot = hand.application_snapshot()
+    row = snapshot['joints'][20]
+    assert (row['min'], row['max']) == (0, 54)
+    assert row['urdf_span'] == 3413
+    assert row['joint_quality'] == [quality]
+    if quality == 'OFFSET':
+        issue = next(i for i in snapshot['issues'] if i['id'] == '20-OFFSET')
+        assert issue['details']['urdf_span'] == 3413
+        assert issue['details']['difference'] == abs(span - 3413)
+
+
 def test_joint_ready_requires_matching_persisted_pair(hand):
     state = hand._controller.current_state
     state.manual_reference_valid_bitmap = 1

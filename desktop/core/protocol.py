@@ -805,6 +805,16 @@ def parse_direct_target_result_packet(
     return token, requested, applied, rejected, status
 
 
+def parse_manual_cut_result_packet(payload: bytes) -> Optional[Tuple[int, int, int]]:
+    """手动收绳的卸力终态；不替代每帧直控写入结果。"""
+    if len(payload) != 6:
+        return None
+    session, motor, status = struct.unpack(">IBB", payload)
+    if not session or motor >= MOTOR_COUNT or status not in (1, 2, 3, 4):
+        return None
+    return session, motor, status
+
+
 def parse_adaptive_kp_packet(payload: bytes) -> Optional[dict]:
     """Read Kp telemetry, including the Kp prefix of legacy extended packets."""
     if len(payload) not in (1 + 4 * ENCODER_COUNT, 1 + 8 * ENCODER_COUNT):
@@ -1238,6 +1248,34 @@ def manual_encoder_reference_entry_crc(
 # 上报和校验。
 MOTOR_ABS_CMD_MIN = -(2**31)
 MOTOR_ABS_CMD_MAX = 2**31 - 1
+
+
+def _validate_manual_motor(session: int, motor: int) -> None:
+    if not 0 < session <= 0xFFFFFFFF:
+        raise ValueError("manual session must be a non-zero uint32")
+    if not 0 <= motor < MOTOR_COUNT:
+        raise ValueError(f"motor index out of range: {motor}")
+
+
+def build_manual_tighten_cmd(
+    session: int, token: int, motor: int, position: int, speed: int, acc: int,
+) -> bytes:
+    """手动收绳单电机 ABS 目标；首帧的 token 与 session 相同。"""
+    _validate_manual_motor(session, motor)
+    if not 0 < token <= 0xFFFFFFFF:
+        raise ValueError("manual target token must be a non-zero uint32")
+    if not MOTOR_ABS_CMD_MIN <= position <= MOTOR_ABS_CMD_MAX:
+        raise ValueError("manual target must be int32")
+    if not 0 <= speed <= 0xFFFF or not 0 <= acc <= 0xFF:
+        raise ValueError("manual speed/acc must be uint16/uint8")
+    payload = struct.pack(">IIBiHB", session, token, motor, position, speed, acc)
+    return _build_command_frame(CMD_MANUAL_TIGHTEN, payload)
+
+
+def build_manual_torque_off_cmd(session: int, motor: int) -> bytes:
+    """仅请求指定会话的单电机卸力，最终结果由 0x22 回报。"""
+    _validate_manual_motor(session, motor)
+    return _build_command_frame(CMD_MANUAL_TORQUE_OFF, struct.pack(">IB", session, motor))
 
 
 def build_motor_pos_abs_cmd(

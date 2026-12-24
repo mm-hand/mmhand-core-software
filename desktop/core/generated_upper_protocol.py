@@ -51,6 +51,7 @@ PACKET_TYPE_CONTROL_COMPONENTS = 0x1D  # 同周期PI、换向和慢反馈分量�
 PACKET_TYPE_ADAPTIVE_KP = 0x1F  # 21 路自适应 Kp 倍率与实际值
 PACKET_TYPE_SERVO_ONLINE_STATUS = 0x20  # 27路上线会话、固件主次版本和配置检查结果
 PACKET_TYPE_TACTILE_ZERO_RESULT = 0x21  # 触觉力标零结果：事务号、写入目标位图及回读通过位图
+PACKET_TYPE_MANUAL_CUT_RESULT = 0x22  # 手动收绳卸力结果：会话、Mxx、状态（1主动 2负载 3异常 4卸力失败）
 
 # Desktop -> P4 命令。
 CMD_SERVO_MAINTENANCE = 0xF4  # 舵机维护会话、探测及单步改号
@@ -59,6 +60,8 @@ CMD_START = 0xCC  # 申请当前活动范围的就绪状态，供上位机标定
 CMD_STOP = 0xCD  # 停止当前运行并撤销待执行目标
 CMD_RESET = 0xCE  # 清除允许恢复的系统故障锁存
 CMD_MOTOR_POS_ABS = 0xD3  # 通用logical ABS直控：token、实际电机位图、27路int32 counts、速度和加速度；token=0不跟踪，位图=0用当前scope
+CMD_MANUAL_TIGHTEN = 0xD4  # 单电机手动收绳：会话、token（首帧等于会话）、Mxx、ABS、速度、加速度；P4本地负载保护
+CMD_MANUAL_TORQUE_OFF = 0xD5  # 切断指定手动收绳会话及Mxx的扭矩；最终结果见0x22
 CMD_ACTIVE_SCOPE = 0xD7  # 同步 active joint/motor mask 与 control enable
 CMD_RUN_FEEDBACK = 0xD8  # 申请状态机进入负反馈运行
 CMD_HOST_HEARTBEAT = 0xDC  # 刷新上位机在线计时器，不携带业务数据
@@ -127,6 +130,7 @@ P4_TRAILING_TIMESTAMP_PACKET_TYPES = frozenset({
     PACKET_TYPE_DIRECT_TARGET_RESULT,
     PACKET_TYPE_CONTROL_COMPONENTS,
     PACKET_TYPE_SERVO_ONLINE_STATUS,
+    PACKET_TYPE_MANUAL_CUT_RESULT,
 })
 
 # 固定下行 payload 长度，不包含命令字。
@@ -137,6 +141,8 @@ COMMAND_PAYLOAD_LENGTHS = {
     CMD_STOP: 0,
     CMD_RESET: 0,
     CMD_MOTOR_POS_ABS: 119,
+    CMD_MANUAL_TIGHTEN: 16,
+    CMD_MANUAL_TORQUE_OFF: 5,
     CMD_ACTIVE_SCOPE: 9,
     CMD_RUN_FEEDBACK: 0,
     CMD_HOST_HEARTBEAT: 0,
@@ -165,6 +171,7 @@ COMMANDS_REQUIRING_HANDSHAKE = frozenset({
     CMD_ANGLE_CTRL,
     CMD_START,
     CMD_MOTOR_POS_ABS,
+    CMD_MANUAL_TIGHTEN,
     CMD_RUN_FEEDBACK,
     CMD_CALIB_LOAD_JOINT,
     CMD_CALIB_LOAD_LIMITS,

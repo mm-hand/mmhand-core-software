@@ -2,6 +2,8 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from desktop.core.angle_mapping import get_spec, urdf_manual_scaled_mapping_metadata
 from desktop.core.data_models import HandModel
 from desktop.core.protocol import manual_encoder_reference_entry_crc
@@ -97,8 +99,13 @@ class _Backend:
         self.valid = False
         return True
 
-    def end_replay_motion(self, _token):
-        self.valid = False
+    def replay_feedback_issue(self, state, mask):
+        return "P4 fault" if state.system_fault_bitmap else ""
+
+    def end_replay_motion(self, token, *, discard_pending=False):
+        if self.replay_motion_token_valid(token):
+            self.valid = False
+            self.discarded = discard_pending
 
     def send_joint_targets(self, targets, **kwargs):
         self.sent.append((list(targets), kwargs))
@@ -315,3 +322,100 @@ def test_mismatched_joint_order_is_rejected():
     assert not ok
     assert "joint order" in message
     assert backend.sent == []
+
+
+def _wait_for(predicate, timeout=2):
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < deadline, "Replay did not reach the expected state"
+        time.sleep(.002)
+
+
+def _pose():
+    return _trace(frames=[ReplayFrame(0, [12.] * ENCODER_COUNT, frame_kind="discrete")])
+
+
+def test_finite_loop_returns_only_recorded_joints_and_keeps_one_token():
+    backend = _Backend(active_mask=7)
+    controller = ReplayController(backend)
+    trace = _trace(7, frames=[
+        ReplayFrame(0, [10.] * ENCODER_COUNT, command_joint_mask=1),
+        ReplayFrame(.01, [20.] * ENCODER_COUNT, command_joint_mask=2),
+        ReplayFrame(.02, [15.] * ENCODER_COUNT, command_joint_mask=3),
+    ])
+    try:
+        assert controller.start(trace, repeat_count=2, interval_s=.02)[0]
+        _wait_for(lambda: not controller.is_running(), timeout=4)
+        status = controller.status()
+        assert (status.state, status.round_index, status.repeat_count) == ("completed", 2, 2)
+        assert (status.frame_index, status.total_frames) == (3, 3)
+        assert backend.token == 8 and not backend.valid and not backend.discarded
+        assert {kw["motion_token"] for _, kw in backend.sent} == {8}
+        masks = [kw["command_joint_mask"] for _, kw in backend.sent]
+        assert masks[:3] == masks[-3:] == [1, 2, 3]
+        assert set(masks[3:-3]) == {3}
+        values = [v[:2] for v, _ in backend.sent]
+        assert values[-1] == [15., 15.]
+        assert values[-4] == [10., 20.]
+        for a, b in zip(values[2:-4], values[3:-3]):
+            assert 0 < a[0] - b[0] <= .301
+            assert 0 < b[1] - a[1] <= .301
+    finally:
+        controller.shutdown()
+
+
+def test_infinite_single_pose_yields_and_stops_without_an_extra_hold():
+    backend = _Backend()
+    controller = ReplayController(backend)
+    started = time.monotonic()
+    try:
+        assert controller.start(_pose(), repeat_count=0)[0]
+        _wait_for(lambda: controller.status().round_index >= 3)
+        assert time.monotonic() - started >= .018
+        assert not controller.start(_pose())[0]
+        assert controller.stop()
+        count = len(backend.sent)
+        _wait_for(lambda: not controller.is_running())
+        assert len(backend.sent) == count
+        assert backend.discarded and not backend.valid and backend.token == 8
+        assert controller.status().state == "aborted"
+    finally:
+        controller.shutdown()
+
+
+@pytest.mark.parametrize("interrupt", ["stop", "preempt", "fault", "scope"])
+def test_interrupt_long_interval_never_rearms(interrupt):
+    backend = _Backend()
+    controller = ReplayController(backend)
+    try:
+        assert controller.start(_pose(), repeat_count=0, interval_s=60)[0]
+        _wait_for(lambda: controller.status().message == "Waiting between rounds")
+        if interrupt == "stop":
+            assert controller.stop()
+        elif interrupt == "preempt":
+            backend.cancel_replay_motion("manual")
+        elif interrupt == "fault":
+            backend.state.system_fault_bitmap = 1
+        else:
+            backend.state.active_joint_mask = 0
+        _wait_for(lambda: not controller.is_running())
+        assert controller.status().state == "aborted"
+        assert len(backend.sent) == 1 and backend.token == 8
+    finally:
+        controller.shutdown()
+
+
+def test_stop_during_return_preserves_last_sent_pose():
+    backend = _Backend()
+    controller = ReplayController(backend)
+    try:
+        assert controller.start(_trace(), repeat_count=0)[0]
+        _wait_for(lambda: len(backend.sent) >= 9)
+        assert controller.stop()
+        _wait_for(lambda: not controller.is_running())
+        status = controller.status()
+        assert status.state == "aborted" and status.round_index == 1
+        assert 10 < status.current_targets[0] < 16
+        assert list(status.current_targets) == backend.sent[-1][0]
+    finally:
+        controller.shutdown()

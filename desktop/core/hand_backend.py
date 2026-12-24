@@ -745,13 +745,15 @@ class HandBackend(ApplicationActions):
         )
         return True
 
-    def end_replay_motion(self, token: int) -> None:
+    def end_replay_motion(self, token: int, *, discard_pending: bool = False) -> None:
         with self._replay_motion_lock:
             if (
                 self._replay_motion_active
                 and int(token) == int(self._replay_motion_generation)
             ):
                 self._replay_motion_active = False
+                if discard_pending:
+                    self._controller.invalidate_joint_commands()
                 log_session("REPLAY_OWNER", f"RELEASE token={token}")
 
     def request_state_sync(self, sync_mask: int) -> bool:
@@ -784,11 +786,12 @@ class HandBackend(ApplicationActions):
                     return blocked_result
                 return callback()
 
-    def _run_manual_transaction(self, callback, blocked_result=False):
+    def _run_manual_transaction(self, callback, blocked_result=False, *, require_idle=False):
         """Keep STOP locks free during device ACK/readback and disk waits."""
         with self._ros2_output_lock, self._replay_motion_lock:
             if (self._calibration_workflow.is_host_calibration_active()
-                    or self._calibration_workflow.is_import_active() or self._manual_transaction_active):
+                    or self._calibration_workflow.is_import_active() or self._manual_transaction_active
+                    or require_idle and (self._ros2_output_armed or self._replay_motion_active)):
                 return blocked_result
             self.cancel_replay_motion('manual transaction')
             self._set_ros2_output_armed_locked(False, reason='manual transaction')

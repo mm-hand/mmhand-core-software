@@ -14,6 +14,7 @@ from desktop.core.host_calibration.time_alignment import TimeAlignmentError
 from desktop.core.host_calibration.math import (
     TendonRawFitBuffer, build_calibration_result, build_tendon_lut,
 )
+from desktop.core.kinematics import joint_limits
 from desktop.core.protocol import (
     CMD_CALIB_LOAD_JOINT, CMD_CALIB_LOAD_LIMITS, CMD_MANUAL_ENCODER_SINGLE,
     CMD_RESET, SYSTEM_STATE_IDLE, SYSTEM_STATE_RUN_DIRECT, SYSTEM_STATE_UNCONTROLLABLE,
@@ -63,6 +64,29 @@ def io(monkeypatch):
     port = controller.create_host_calibration_io(lambda: False, 2, 4, snapshot_store=store)
     monkeypatch.setattr(runtime, 'log_session', lambda *_args: None)
     return port
+
+
+@pytest.mark.parametrize('joint', range(21))
+def test_auto_sweep_maps_manual_raw_to_desktop_urdf(io, joint):
+    start, end = joint_limits()[joint]
+    if joint in (0, 4, 8, 12):
+        start, end = end, start
+    encoder = io.controller.current_state.encoders[joint]
+    for raw in (6000, 8000, 10000, 10400):
+        encoder.raw_sensor = raw
+        assert io.angle(joint) == pytest.approx(start + (end - start) * (raw - 6000) / 4000)
+
+
+def test_auto_j04_writeback_uses_increasing_p4_angles_not_reversed_model_axis(io):
+    result = build_calibration_result(io, 4, 6000, 0, 10000, 0, 100, 2000)
+    assert result['angleK'] == pytest.approx(72 / 4000)
+    assert (result['angleMin'], result['angleMax']) == (-46, 26)
+    assert (result['mappingVersion'], result['urdfConfigCrc']) == (5, 0x1B202C14)
+    raw = TendonRawFitBuffer()
+    for encoder, motor_abs in ((6000, 0), (8000, 1000), (10000, 2000)):
+        raw.append(encoder, motor_abs, -motor_abs)
+    assert build_tendon_lut(io, 4, result, 5, 6, 2, raw)
+    assert (result['tendonLutAngleStartDeg'], result['tendonLutCount']) == (-46, 16)
 
 
 def test_empty_batch_keeps_original_initial_state_behavior(io):

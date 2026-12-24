@@ -48,6 +48,7 @@ bool sendDirectTargetResultPacket(uint32_t token,
                                            uint32_t appliedMask,
                                            uint32_t rejectedMask,
                                            uint8_t status);
+bool sendManualCutResultPacket(uint32_t session, uint8_t motor, uint8_t status);
 bool sendServoRouteStatusPacket(SystemRuntimeContext* sharedData);
 /** 发送一条已去重的安全规则事件；时间戳使用事件实际触发时刻。 */
 bool sendSafetyEventPacket(const SafetyEventRecord& event,

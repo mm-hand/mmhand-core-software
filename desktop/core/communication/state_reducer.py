@@ -58,6 +58,7 @@ from ..protocol import (
     parse_direct_target_result_packet,
     parse_fault_status_packet,
     parse_joint_calib_snapshot_packet,
+    parse_manual_cut_result_packet,
     parse_manual_encoder_reference_packet,
     parse_motor_abs_limit_packet,
     parse_product_fingerprint_packet,
@@ -95,6 +96,7 @@ STATE_SNAPSHOT_CRITICAL_PACKET_KINDS = frozenset({
     "protocol_ack",             # ACK（含 HELLO 握手、STOP/RESET、标定命令应答）
     "system_status",            # 系统状态/连接性/标定状态权威来源
     "direct_target_result",     # 直接目标执行最终结果
+    "manual_cut_result",        # 手动收绳单电机卸力终态
     "joint_calibration_snapshot",   # 关节标定快照
     "manual_reference",         # Manual 参考表回读
     "servo_rebase_zero_result",     # 当前位置设零最终结果
@@ -118,6 +120,7 @@ class StateReducer:
         "servo_position": lambda self, owner, model, payload, time_ms, rx_at: self._apply_servo_position(owner, model, payload, time_ms, rx_at),
         "servo_rebase_zero_result": lambda self, owner, model, payload, time_ms, rx_at: self._apply_servo_rebase_zero_result(owner, model, payload, time_ms, rx_at),
         "direct_target_result": lambda self, owner, model, payload, time_ms, rx_at: self._apply_direct_target_result(owner, model, payload, time_ms, rx_at),
+        "manual_cut_result": lambda self, owner, model, payload, time_ms, rx_at: self._apply_manual_cut_result(model, payload),
         "servo_online_status": lambda self, owner, model, payload, time_ms, rx_at: self._apply_servo_online_status(model, payload),
         "servo_telemetry": lambda self, owner, model, payload, time_ms, rx_at: self._apply_servo_telemetry(owner, model, payload, time_ms, rx_at),
         "fault_status": lambda self, owner, model, payload, time_ms, rx_at: self._apply_fault_status(owner, model, payload, time_ms, rx_at),
@@ -427,6 +430,15 @@ class StateReducer:
             model.has_direct_target_result = True
             emitted = True
         return emitted
+
+    def _apply_manual_cut_result(self, model, payload):
+        parsed = parse_manual_cut_result_packet(payload)
+        if parsed is None:
+            return False
+        model.manual_cut_session, model.manual_cut_motor, model.manual_cut_status = parsed
+        model.manual_cut_result_rx_ts = time.time()
+        model.monotonic_received['manual_cut_result_rx_ts'] = time.monotonic()
+        return True
 
     def _apply_servo_online_status(self, model, payload):
         rows = parse_servo_online_status_packet(payload)

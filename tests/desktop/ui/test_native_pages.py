@@ -64,6 +64,42 @@ def test_every_native_page_builds_and_refreshes_unknown_feedback(page, name):
     assert client.elements
 
 
+def test_replay_loop_settings_progress_and_stop(page, monkeypatch):
+    hand, client = page
+    start, stop = Mock(), Mock()
+    monkeypatch.setattr(hand, 'request_replay_start', start)
+    monkeypatch.setattr(hand, 'request_replay_stop', stop)
+    refresh = replay.build(hand, lambda action: action())
+    snapshot = hand.application_snapshot()
+    snapshot['replay'] = dict(file={'name': 'pose.csv'})
+    refresh(snapshot)
+    elements = client.elements.values()
+    buttons = {e.text: e for e in elements if isinstance(e, ui.button)}
+    loop = next(e for e in elements if isinstance(e, ui.checkbox) and e.text == 'Loop')
+    count, interval = [e for e in elements if isinstance(e, ui.number)]
+    assert not count.enabled and not interval.enabled and not buttons['Stop Replay'].enabled
+    element_event(buttons['Play'], 'click', None)
+    start.assert_called_once_with(repeat_count=1, interval_s=0.)
+    loop.set_value(True)
+    assert count.enabled and interval.enabled
+    count.set_value(-1)
+    count.sanitize()
+    assert count.value == -1  # Let the backend reject this, never silently loop forever.
+    count.set_value(0)
+    interval.set_value(1.5)
+    element_event(buttons['Play'], 'click', None)
+    start.assert_called_with(repeat_count=0, interval_s=1.5)
+    snapshot['replay'].update(starting=True)
+    refresh(snapshot)
+    assert buttons['Stop Replay'].enabled and not buttons['Play'].enabled
+    snapshot['replay'].update(starting=False, state='running', round_index=3, repeat_count=0)
+    refresh(snapshot)
+    assert not loop.enabled and not count.enabled and not buttons['Import CSV'].enabled
+    assert any('Round: 3/∞' in e.text for e in elements if isinstance(e, ui.label))
+    element_event(buttons['Stop Replay'], 'click', None)
+    stop.assert_called_once_with()
+
+
 def test_renumber_scan_buttons_and_new_id_for_253(page, monkeypatch):
     hand, client = page
     request = Mock()
@@ -577,6 +613,173 @@ def test_joint_page_has_no_manual_save_buttons_or_progress_panels(page):
     assert 'Load Joint & Motor Calibration' in labels
     assert all(word not in ' '.join(labels) for word in ('Retry', 'Write Modified', 'Validate', 'Install', 'Read back'))
 
+
+def test_joint_tightening_only_enables_with_saved_endpoints_and_fresh_loads(page):
+    hand, client = page
+    act = Mock()
+    refresh = joint_calibration.build(hand, act, Mock(), Mock())
+    holds = [e for e in client.elements.values() if isinstance(e, ui.button) and e.text.startswith('Hold')]
+    assert len(holds) == 27
+    assert all(not b.enabled and {e.type for e in b._event_listeners.values()} == {'pointerdown'} for b in holds)
+    assert any('Release or load 200 switches off torque on that motor only' in text for text in label_texts(client))
+
+    snapshot = idle_snapshot(hand)
+    for row in snapshot['joints']:
+        row.update(manual_valid=True, joint_quality=['READY'], raw=100)
+    for m, row in enumerate(snapshot['motors']):
+        row.update(online=True, telem_age_ms=0, load=-(0x400 | m))
+    refresh(snapshot)
+    by_label = {next(e.text for e in b.parent_slot.children if isinstance(e, ui.label)): b.text for b in holds}
+    expected = {f'M{m:02d} load: {m}': 'Hold to Tighten' for m in range(27)}
+    for primary in (0, 5, 10, 15, 20, 25):
+        expected[f'M{primary:02d} load: {primary}'] = 'Hold MAX'
+        expected[f'M{primary + 1:02d} load: {primary + 1}'] = 'Hold MIN'
+    assert by_label == expected
+    assert all(b.enabled and b.props['color'] == 'primary' and b.props['outline'] for b in holds)
+    by_id = {int(next(e.text for e in b.parent_slot.children if isinstance(e, ui.label))[1:3]): b for b in holds}
+    snapshot['motors'][0]['load'] = -(0x400 | 200)
+    snapshot['motors'][1]['load'] = 199
+    snapshot['joints'][0]['joint_quality'] = ['OFFSET']
+    snapshot['joints'][1]['joint_quality'] = ['OFFSET']
+    snapshot['joints'][2]['manual_valid'] = False
+    snapshot['joints'][3]['raw'] = None
+    snapshot['joints'][8].update(joint_quality=['OFFSET'], span=2975, urdf_span=4096, difference=1121)
+    refresh(snapshot)
+    assert not by_id[0].enabled and by_id[1].enabled
+    assert by_id[0].text == 'MAX · Taut' and by_id[1].text == 'Hold MIN'
+    assert by_id[2].enabled and by_id[2].text == 'Hold to Tighten'
+    assert by_id[11].enabled and by_id[11].text == 'Hold MIN'
+    assert by_id[10].enabled and by_id[10].text == 'Hold MAX'
+    assert any(isinstance(e, ui.tooltip) and 'difference 1121 counts' in e.text for e in client.elements.values())
+    assert not by_id[3].enabled and by_id[3].text == 'Check Manual'
+    assert not by_id[4].enabled and by_id[4].text == 'No data'
+    for quality in ('PENDING', 'UNKNOWN', 'FAILED'):
+        snapshot['joints'][1]['joint_quality'] = [quality]
+        refresh(snapshot)
+        assert not by_id[2].enabled and by_id[2].text == 'Check Manual'
+    for blocked, reason in ((dict(stop_latched=True), 'STOP'), (dict(fault_active=True), 'Fault'),
+                            (dict(busy=True), 'Busy'), (dict(control_mode='DIRECT'), 'Busy')):
+        refresh(dict(snapshot, **blocked))
+        assert not any(b.enabled for b in holds)
+        assert by_id[1].text == f'MIN · {reason}' and by_id[1].props['color'] == 'grey-9'
+
+    snapshot['motors'][5].update(telem_age_ms=501)
+    refresh(snapshot)
+    assert not by_id[5].enabled and not by_id[6].enabled
+    assert by_id[5].text == 'MAX · No data' and by_id[6].text == 'MIN · No data'
+    snapshot['motors'][6].update(online=False)
+    snapshot['motors'][7].update(load=None)
+    snapshot['motors'][8].update(telem_age_ms=None)
+    snapshot['motors'][9].update(telem_age_ms=500)
+    refresh(snapshot)
+    assert all(f'M{m:02d} load: —' in label_texts(client) for m in (5, 6, 7, 8))
+    assert 'M09 load: 9' in label_texts(client)
+    refresh(dict(snapshot, communication='Stale data'))
+    assert all(f'M{m:02d} load: —' in label_texts(client) for m in range(27))
+    assert not any(b.enabled for b in holds)
+    act.assert_not_called()
+
+
+def test_joint_tightening_lease_expires_and_cannot_restart_or_affect_a_new_press(page, monkeypatch):
+    hand, client = page
+    request = Mock(return_value=OperationResult(True, 'wind', 'Accepted'))
+    confirm = Mock()
+    now = [0.0]
+    monkeypatch.setattr(hand, 'request_manual_tightening', request)
+    monkeypatch.setattr(joint_calibration, 'monotonic', lambda: now[0])
+    refresh = joint_calibration.build(hand, lambda action: action(), Mock(), confirm)
+    snapshot = idle_snapshot(hand)
+    snapshot['joints'][4].update(manual_valid=True, joint_quality=['READY'], raw=0)
+    for m in (5, 6):
+        snapshot['motors'][m].update(online=True, telem_age_ms=0, load=0)
+    refresh(snapshot)
+    def enabled(text):
+        return next(b for b in client.elements.values() if isinstance(b, ui.button) and b.text == text and b.enabled)
+    maximum, minimum = enabled('Hold MAX'), enabled('Hold MIN')
+    def send(target, action, stamp):
+        element_event(target, 'pointerdown', dict(action=action, id=stamp))
+    send(maximum, 'start', 12)
+    request.assert_called_once()
+    assert request.call_args.args == (5,)
+    held = request.call_args.kwargs['held']
+    assert maximum.text == 'Tightening MAX' and maximum.props['color'] == 'deep-orange-10'
+    assert 'outline' not in maximum.props and not minimum.enabled
+    assert minimum.text == 'MIN · Busy'
+    for status in ('PENDING', 'RUNNING'):
+        refresh(dict(snapshot, busy=True, control_mode='DIRECT', operations=[dict(operation_id='wind', status=status)]))
+        assert maximum.enabled and not minimum.enabled and held()
+        assert maximum.text == 'Tightening MAX'
+    now[0] = .25
+    send(maximum, 'hold', 12)
+    now[0] = .5
+    assert held()
+    now[0] = .7
+    send(maximum, 'hold', 12)
+    send(maximum, 'start', 12)
+    assert not held() and request.call_count == 1
+    refresh(snapshot)
+    assert maximum.text == 'Hold MAX' and maximum.props['outline']
+    send(minimum, 'start', 13)
+    assert request.call_args.args == (6,)
+    second = request.call_args.kwargs['held']
+    send(maximum, 'stop', 12)
+    assert second() and not held() and minimum.text == 'Tightening MIN'
+    send(minimum, 'stop', 13)
+    assert not second() and minimum.text == 'Hold MIN'
+    send(minimum, 'start', 14)
+    third = request.call_args.kwargs['held']
+    client.disconnect_handlers[-1]()
+    assert not third() and minimum.text == 'Hold MIN'
+    snapshot['joints'][4]['tightening_locked'] = True
+    refresh(snapshot)
+    assert not maximum.enabled and not minimum.enabled
+    assert maximum.text == 'MAX · Locked' and minimum.text == 'MIN · Locked'
+    inspect = next(b for b in client.elements.values() if isinstance(b, ui.button)
+                   and b.text == 'Locked · Inspect' and b.visible)
+    click(inspect)
+    assert 'J04' in confirm.call_args.args[0]
+    assert request.call_count == 3
+
+
+@pytest.mark.parametrize('terminal', ['SUCCESS', 'FAILED'])
+def test_joint_tightening_rejection_and_completion_do_not_leave_a_live_indicator(page, monkeypatch, terminal):
+    hand, client = page
+    monkeypatch.setattr(joint_calibration, 'monotonic', lambda: 0.)
+    request = Mock(side_effect=[OperationResult(False, None, 'Busy'), OperationResult(True, 'wind', 'Accepted')])
+    monkeypatch.setattr(hand, 'request_manual_tightening', request)
+    refresh = joint_calibration.build(hand, lambda action: action(), Mock(), Mock())
+    snapshot = idle_snapshot(hand)
+    snapshot['joints'][1].update(manual_valid=True, joint_quality=['READY'], raw=0)
+    snapshot['motors'][2].update(online=True, telem_age_ms=0, load=0)
+    refresh(snapshot)
+    tighten = button(client, 'Hold to Tighten')
+
+    element_event(tighten, 'pointerdown', dict(action='start', id=1))
+    rejected = request.call_args.kwargs['held']
+    element_event(tighten, 'pointerdown', dict(action='hold', id=1))
+    assert not rejected() and tighten.text == 'Hold to Tighten'
+    element_event(tighten, 'pointerdown', dict(action='start', id=2))
+    held = request.call_args.kwargs['held']
+    assert held() and tighten.text == 'Tightening'
+
+    running = dict(operation_id='wind', status='RUNNING')
+    snapshot['motors'][2]['load'] = 200
+    refresh(dict(snapshot, busy=True, operations=[running]))
+    # The captured button must still receive stop even when the load blocks new presses.
+    assert tighten.enabled and tighten.text == 'Taut' and tighten.props['color'] == 'grey-9'
+    snapshot['motors'][2]['load'] = 0
+    refresh(dict(snapshot, operations=[dict(running, status=terminal), dict(running, operation_id='other')]))
+    assert tighten.text == 'Release' and tighten.enabled
+    element_event(tighten, 'pointerdown', dict(action='hold', id=2))
+    element_event(tighten, 'pointerdown', dict(action='start', id=3))
+    refresh(dict(snapshot, busy=True, operations=[running]))  # stale report for the finished request
+    assert tighten.text == 'Release' and request.call_count == 2
+    element_event(tighten, 'pointerdown', dict(action='stop', id=2))
+    assert not held() and not tighten.enabled and tighten.text == 'Busy'
+    refresh(snapshot)
+    assert tighten.enabled and tighten.text == 'Hold to Tighten'
+
+
 def test_shell_has_one_stop_default_recording_and_exact_navigation(page):
     hand, client = page
     build_page(hand)
@@ -868,15 +1071,15 @@ def test_joint_page_detail_is_manual_urdf_json_only_in_order(page):
     refresh = joint_calibration.build(hand, Mock(), Mock(), Mock())
     snapshot = idle_snapshot(hand)
     for row in snapshot['joints']:
-        row.update(manual_min=-100, manual_max=200, span=300, urdf_span=310,
+        row.update(manual_min=-100, manual_max=200, span=300,
                    min=-5.5, max=10.5, json_status='Saved', raw=123)
     refresh(snapshot)
     details = [text for text in label_texts(client) if text.startswith('Manual Span:')]
     assert len(details) == 21
-    lines = details[0].splitlines()
+    lines = details[0].splitlines()  # J20 (thumb CMC) is displayed first.
     assert len(lines) == 1
-    assert lines[0].startswith('Manual Span:')
-    for marker in ('URDF Span:', 'URDF Min (deg):', 'URDF Max (deg):', 'JSON: Saved'):
+    assert lines[0].startswith('Manual Span: 300')
+    for marker in ('URDF Span: 3413', 'URDF Min (deg): -55.00', 'URDF Max (deg): 20.00', 'JSON: Saved'):
         assert marker in lines[0]
     assert 'Raw:' not in details[0]
     raw_labels = [element for element in client.elements.values()
@@ -980,26 +1183,80 @@ def test_motor_page_points_at_a_suspect_manual_endpoint(page):
     assert not [hint for hint in hints() if hint.startswith('Manual endpoints look wrong')]
 
 
-@pytest.mark.parametrize('label', ['Calibrate Selected', 'Calibrate All'])
-def test_motor_calibrate_passes_page_origin_and_disables_while_controlling(page, label):
+@pytest.mark.parametrize('label, joints', [
+    ('Calibrate Selected', [4]), ('Calibrate Selected', [4, 5, 6, 7]),
+    ('Calibrate Selected', [4, 8]), ('Calibrate All', [4]),
+])
+def test_motor_calibrate_requires_confirmation_each_time(page, label, joints):
     hand, client = page
+    snapshot = dict(idle_snapshot(hand), selected_joints=joints)
+    hand.application_snapshot = Mock(return_value=snapshot)
     hand.request_calibration = Mock()
+    hand.select_joints = Mock(return_value=Mock(accepted=True))
     act = Mock(side_effect=lambda callback: callback())
     refresh = motor_calibration.build(hand, act, Mock())
-    snapshot = idle_snapshot(hand)
     refresh(snapshot)
     calibrate = button(client, label)
-    assert calibrate.enabled
-    if label == 'Calibrate All':
-        hand.select_joints = Mock(return_value=Mock(accepted=False))
+    dialog = next(e for e in client.elements.values() if isinstance(e, ui.dialog))
+    cancel, start = button(client, 'Cancel'), button(client, 'Start')
+    assert calibrate.enabled and not dialog.value and not dialog.props.get('persistent')
+    assert 'Confirm Automatic Calibration' in label_texts(client)
+    assert 'Have all tendons been tightened?' in label_texts(client)
+    assert cancel.background_color == 'red' and start.background_color == 'white'
+    assert start.props['text-color'] == 'black'
+    for dismiss in (lambda: click(cancel), dialog.close, client.disconnect_handlers[-1]):
         click(calibrate)
+        assert dialog.value
+        dismiss()
+        assert not dialog.value
+        click(start)
+        dialog.set_value(True)  # A delayed browser update cannot restore a dismissed request.
+        click(start)
+        dialog.close()
+    act.assert_not_called()
+    hand.select_joints.assert_not_called()
+    hand.request_calibration.assert_not_called()
+    if label == 'Calibrate All':
+        hand.select_joints.return_value.accepted = False
+        click(calibrate)
+        hand.select_joints.assert_not_called()
+        click(start)
         hand.request_calibration.assert_not_called()
         hand.select_joints.return_value.accepted = True
+        hand.select_joints.reset_mock()
     click(calibrate)
+    hand.select_joints.assert_not_called()
+    hand.request_calibration.assert_not_called()
+    click(start)
+    click(start)
+    assert not dialog.value
     hand.request_calibration.assert_called_once_with(origin='Motor Calibration')
+    if label == 'Calibrate All':
+        hand.select_joints.assert_called_once_with(range(21))
+    else:
+        hand.select_joints.assert_not_called()
+    click(calibrate)
+    assert dialog.value
     snapshot['control_mode'] = 'DIRECT'
     refresh(snapshot)
-    assert not calibrate.enabled
+    assert not dialog.value and not calibrate.enabled
+    click(start)
+    assert hand.request_calibration.call_count == 1
+
+
+@pytest.mark.parametrize('change', [dict(busy=True), dict(communication='Stale data'),
+                                    dict(stop_latched=True), dict(motor_firmware_device='another P4'),
+                                    dict(selected_joints=[8])])
+def test_auto_start_rechecks_scope_before_next_refresh(page, change):
+    hand, client = page
+    snapshot = dict(idle_snapshot(hand), selected_joints=[4])
+    hand.application_snapshot = Mock(return_value=snapshot)
+    act = Mock()
+    motor_calibration.build(hand, act, Mock())(snapshot)
+    click(button(client, 'Calibrate Selected'))
+    snapshot.update(change)
+    click(button(client, 'Start'))
+    act.assert_not_called()
 
 
 def test_control_pages_show_joint_workspace_and_motor_limit_only_when_present(page):

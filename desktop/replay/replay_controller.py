@@ -10,11 +10,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 import threading
 import time
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Iterator, List, Optional, Tuple
 
 from desktop.core.hand_backend import HandBackend
 from desktop.core.protocol import (
@@ -35,6 +35,9 @@ REPLAY_TIMELINE_REBASE_THRESHOLD_SECONDS = 0.25
 REPLAY_OUTPUT_PERIOD_SECONDS = 0.01
 # 大于该间隔视为原动作暂停或采集间断，不跨越空白区缓慢插值。
 REPLAY_MAX_INTERPOLATION_GAP_SECONDS = 0.2
+# Smoothstep has peak slope 1.5. Limit the nominal return speed in target space.
+REPLAY_RETURN_PEAK_DEG_S = 30.0
+REPLAY_RETURN_MIN_S = 0.5
 REPLAY_START_SYSTEM_STATES = (SYSTEM_STATE_READY, SYSTEM_STATE_RUN_FEEDBACK)
 
 
@@ -51,6 +54,8 @@ def replay_start_state_allowed(system_state: object) -> bool:
 class ReplayStatus:
     state: str = "idle"
     message: str = "Replay idle"
+    round_index: int = 0
+    repeat_count: int = 1
     frame_index: int = 0
     total_frames: int = 0
     elapsed_s: float = 0.0
@@ -76,6 +81,10 @@ class ReplayOutputSample:
     command_joint_mask: int
 
 
+class _ReplayAborted(Exception):
+    """Expected cancellation, device rejection or loss of ownership."""
+
+
 class ReplayController:
     """管理Replay控制权、时间调度和运行期安全门禁。"""
 
@@ -91,6 +100,7 @@ class ReplayController:
         self._status = ReplayStatus()
         self._thread: Optional[threading.Thread] = None
         self._stop_event: Optional[threading.Event] = None
+        self._token = None
 
     def set_event_sink(self, sink: Optional[Callable[[str, str], None]]) -> None:
         self._event_sink = sink
@@ -101,15 +111,43 @@ class ReplayController:
 
     def is_running(self) -> bool:
         with self._lock:
-            return bool(self._thread and self._thread.is_alive())
+            return self._stop_event is not None or bool(self._thread and self._thread.is_alive())
 
-    def start(self, trace: ReplayTrace, *, expected_application_epoch=None) -> tuple[bool, str]:
-        trace.validate()
+    @staticmethod
+    def options_error(repeat_count, interval_s) -> str:
+        if (type(repeat_count) not in (int, float) or not 0 <= repeat_count <= 9999
+                or int(repeat_count) != repeat_count):
+            return "Repeat Count must be a whole number from 0 (infinite) to 9999"
+        if type(interval_s) not in (int, float) or not 0 <= interval_s <= 3600:
+            return "Interval must be between 0 and 3600 seconds"
+        return ""
+
+    def start(self, trace: ReplayTrace, *, expected_application_epoch=None,
+              repeat_count=1, interval_s=0.0) -> tuple[bool, str]:
+        reason = self.options_error(repeat_count, interval_s)
+        if reason:
+            return False, reason
+        repeat_count = int(repeat_count)
+        stop_event = threading.Event()
         with self._lock:
-            if self._thread and self._thread.is_alive():
+            if self.is_running():
                 return False, "Replay is already running"
+            self._stop_event = stop_event
+        # A large trace may take seconds to expand. Keep status and STOP
+        # responsive; never grant a token to a cancelled preparation.
+        try:
+            trace.validate()
             state = self.backend.get_state_snapshot()
             reason, preparation, output_samples = self._prepare_replay(trace, state)
+        except Exception:
+            with self._lock:
+                self._stop_event = None
+            raise
+        with self._lock:
+            self._stop_event = None
+            if stop_event.is_set():
+                self._set_status("aborted", "Playback startup cancelled")
+                return False, "Playback startup cancelled"
             if reason:
                 self._set_status(
                     "rejected",
@@ -142,16 +180,17 @@ class ReplayController:
                 )
                 return False, message
 
-            stop_event = threading.Event()
             self._stop_event = stop_event
+            self._token = token
             self._thread = threading.Thread(
                 target=self._run,
                 args=(
                     trace,
                     output_samples,
-                    preparation,
                     token,
                     stop_event,
+                    repeat_count,
+                    interval_s,
                 ),
                 name="mmhand-replay-csv",
                 daemon=False,
@@ -159,6 +198,7 @@ class ReplayController:
             self._set_status(
                 "running",
                 f"Playing {trace.name}",
+                round_index=1, repeat_count=repeat_count,
                 total_frames=len(output_samples),
                 duration_s=trace.duration_s,
                 source_joint_mask=preparation.source_joint_mask,
@@ -168,12 +208,18 @@ class ReplayController:
                 clamped_sample_count=preparation.clamped_sample_count,
                 warnings=preparation.warnings,
             )
-            self._thread.start()
+            try:
+                self._thread.start()
+            except Exception:
+                self.backend.end_replay_motion(token)
+                self._stop_event = self._token = self._thread = None
+                self._set_status("rejected", "Replay worker failed to start")
+                raise
         self._emit(
             "replay_start",
             (
                 f"file={trace.path}; frames={trace.frame_count}; "
-                f"duration_s={trace.duration_s:.3f}; "
+                f"duration_s={trace.duration_s:.3f}; repeats={repeat_count}; interval_s={interval_s}; "
                 f"source_mask=0x{preparation.source_joint_mask:08X}; "
                 f"effective_mask=0x{preparation.effective_joint_mask:08X}; "
                 f"skipped_mask=0x{preparation.skipped_joint_mask:08X}; "
@@ -184,14 +230,12 @@ class ReplayController:
 
     def stop(self, reason: str = "User stopped replay") -> bool:
         with self._lock:
-            event = self._stop_event
-            running = bool(self._thread and self._thread.is_alive())
-        if not running or event is None:
-            return False
-        event.set()
-        self.backend.cancel_replay_motion(reason)
-        if reason in ("User stopped replay", "Replay UI Stop"):
-            self._hold_current_joint_feedback()
+            if self._stop_event is None or self._stop_event.is_set():
+                return False
+            self._stop_event.set()
+            # Never enqueue an unowned hold: manual/ROS may already have taken over.
+            if self._token is not None:
+                self.backend.end_replay_motion(self._token, discard_pending=True)
         self._emit("replay_stop", reason)
         return True
 
@@ -276,6 +320,9 @@ class ReplayController:
         if effective_mask == 0:
             return "CSV contains no usable values for the current P4 active joints", None, []
 
+        reason = self.backend.replay_feedback_issue(state, effective_mask)
+        if reason:
+            return reason, None, []
         baseline = list(state.angles or [])
         if len(baseline) != ENCODER_COUNT:
             baseline = [0.0] * ENCODER_COUNT
@@ -414,191 +461,124 @@ class ReplayController:
         current_active = int(state.active_joint_mask)
         if active_mask & ~current_active:
             return "Active scope changed during Replay"
-        return ""
+        return self.backend.replay_feedback_issue(state, active_mask)
 
-    def _run(
-        self,
-        trace: ReplayTrace,
-        output_samples: List[ReplayOutputSample],
-        preparation: ReplayPreparation,
-        token: int,
-        stop_event: threading.Event,
-    ) -> None:
-        start_time = time.monotonic()
-        timeline_shift_s = 0.0
-        timeline_rebase_count = 0
+    @staticmethod
+    def _return_samples(samples: List[ReplayOutputSample], mask: int) -> Iterator[ReplayOutputSample]:
+        # Prepared slots carry the last command. A sparse joint's first real
+        # value can occur much later than frame zero; never return it to padding.
+        end = samples[-1].targets
+        first = list(end)
+        seen = changed = 0
+        distance = 0.0
+        for sample in samples:
+            new = sample.command_joint_mask & ~seen
+            seen |= new
+            while new:
+                bit = new & -new
+                new ^= bit
+                joint = bit.bit_length() - 1
+                first[joint] = sample.targets[joint]
+                delta = abs(first[joint] - end[joint])
+                if delta:
+                    changed |= bit
+                    distance = max(distance, delta)
+            if seen == mask:
+                break
+        if not changed:
+            return
+        duration = max(REPLAY_RETURN_MIN_S, 1.5 * distance / REPLAY_RETURN_PEAK_DEG_S)
+        steps = math.ceil(duration / REPLAY_OUTPUT_PERIOD_SECONDS)
+        for step in range(1, steps + 1):
+            t = step / steps
+            alpha = t * t * (3 - 2 * t)
+            targets = tuple(a + (b - a) * alpha for a, b in zip(end, first))
+            yield ReplayOutputSample(step * REPLAY_OUTPUT_PERIOD_SECONDS, targets, changed)
+
+    def _wait_until(self, deadline, token, mask, stop_event):
+        while True:
+            if stop_event.is_set():
+                raise _ReplayAborted("Replay stopped")
+            reason = self._runtime_reject_reason(token, mask)
+            if reason:
+                raise _ReplayAborted(reason)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            stop_event.wait(min(REPLAY_WAIT_POLL_SECONDS, remaining))
+
+    def _run(self, trace, output_samples, token, stop_event, repeat_count, interval_s):
+        status = self.status()
         abort_reason = ""
-        frame_index = 0
+
+        def update(**changes):
+            nonlocal status
+            status = replace(status, **changes)
+            with self._lock:
+                self._status = status
+
+        def send(sample, **progress):
+            result = self.backend.send_joint_targets(
+                sample.targets, source=f"Replay:{trace.name}", live=True,
+                command_joint_mask=sample.command_joint_mask, motion_token=token,
+            )
+            if not result.sent:
+                raise _ReplayAborted(result.message or "Failed to send Replay target")
+            update(current_targets=sample.targets, current_joint_mask=sample.command_joint_mask, **progress)
+
+        def wait(deadline):
+            self._wait_until(deadline, token, status.effective_joint_mask, stop_event)
+
         try:
-            while frame_index < len(output_samples):
-                if stop_event.is_set():
-                    abort_reason = "Replay stopped"
-                    break
-                abort_reason = self._runtime_reject_reason(
-                    token, preparation.effective_joint_mask
-                )
-                if abort_reason:
-                    break
-
-                sample = output_samples[frame_index]
-                deadline = start_time + timeline_shift_s + float(sample.time_s)
-                while True:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0.0:
-                        break
-                    if stop_event.wait(min(REPLAY_WAIT_POLL_SECONDS, remaining)):
-                        abort_reason = "Replay stopped"
-                        break
-                    abort_reason = self._runtime_reject_reason(
-                        token, preparation.effective_joint_mask
-                    )
-                    if abort_reason:
-                        break
-                if abort_reason:
+            while True:
+                start = time.monotonic()
+                for index, sample in enumerate(output_samples, 1):
+                    deadline = start + sample.time_s
+                    wait(deadline)
+                    lag = time.monotonic() - deadline
+                    if lag > REPLAY_TIMELINE_REBASE_THRESHOLD_SECONDS:
+                        start += lag
+                        update(timeline_rebase_count=status.timeline_rebase_count + 1,
+                               timeline_shift_s=status.timeline_shift_s + lag)
+                        self._emit("replay_timeline_rebase",
+                                   f"file={trace.path}; lag_ms={lag * 1000:.1f}; "
+                                   f"count={status.timeline_rebase_count}; "
+                                   f"total_shift_ms={status.timeline_shift_s * 1000:.1f}")
+                    send(sample, frame_index=index, elapsed_s=sample.time_s)
+                if status.round_index == repeat_count:
                     break
 
-                elapsed = time.monotonic() - start_time
-                scheduling_lag = elapsed - timeline_shift_s - float(sample.time_s)
-                if scheduling_lag > REPLAY_TIMELINE_REBASE_THRESHOLD_SECONDS:
-                    # 调度延迟时整体后移剩余时间轴：当前帧正常发送，后续帧不会突发补发。
-                    timeline_shift_s += scheduling_lag
-                    timeline_rebase_count += 1
-                    self._emit(
-                        "replay_timeline_rebase",
-                        (
-                            f"file={trace.path}; lag_ms={scheduling_lag * 1000.0:.1f}; "
-                            f"count={timeline_rebase_count}; "
-                            f"total_shift_ms={timeline_shift_s * 1000.0:.1f}"
-                        ),
-                    )
-                result = self.backend.send_joint_targets(
-                    sample.targets,
-                    source=f"Replay:{trace.name}",
-                    live=True,
-                    command_joint_mask=sample.command_joint_mask,
-                    motion_token=token,
-                )
-                if not result.sent:
-                    abort_reason = result.message or "Failed to send Replay target"
-                    break
-
-                self._set_status(
-                    "running",
-                    f"Playing {trace.name}",
-                    frame_index=frame_index + 1,
-                    total_frames=len(output_samples),
-                    # 进度按动作时间轴而非墙钟时间计算；重定位后的等待不应让进度虚增。
-                    elapsed_s=min(trace.duration_s, float(sample.time_s)),
-                    duration_s=trace.duration_s,
-                    current_targets=sample.targets,
-                    current_joint_mask=sample.command_joint_mask,
-                    source_joint_mask=preparation.source_joint_mask,
-                    effective_joint_mask=preparation.effective_joint_mask,
-                    skipped_joint_mask=preparation.skipped_joint_mask,
-                    clamped_joint_mask=preparation.clamped_joint_mask,
-                    clamped_sample_count=preparation.clamped_sample_count,
-                    timeline_rebase_count=timeline_rebase_count,
-                    timeline_shift_s=timeline_shift_s,
-                    warnings=preparation.warnings,
-                )
-                frame_index += 1
+                # Hold the end target first. Even a zero-duration, one-pose
+                # loop must yield to cancellation and cannot spin unboundedly.
+                update(message="Waiting between rounds")
+                wait(time.monotonic() + max(interval_s, REPLAY_OUTPUT_PERIOD_SECONDS))
+                update(message="Returning to start")
+                for sample in self._return_samples(output_samples, status.effective_joint_mask):
+                    # Never catch up a delayed return by bursting commands.
+                    wait(time.monotonic() + REPLAY_OUTPUT_PERIOD_SECONDS)
+                    send(sample)
+                update(round_index=status.round_index + 1, message=f"Playing {trace.name}",
+                       frame_index=0, elapsed_s=0.0)
+        except _ReplayAborted as exc:
+            abort_reason = str(exc)
         except Exception as exc:
             abort_reason = f"Replay error: {exc}"
         finally:
-            self.backend.end_replay_motion(token)
             with self._lock:
-                if self._stop_event is stop_event:
-                    self._stop_event = None
-            if abort_reason:
-                last_sample = (
-                    output_samples[frame_index - 1]
-                    if frame_index > 0
-                    else None
-                )
-                self._set_status(
-                    "aborted",
-                    abort_reason,
-                    total_frames=len(output_samples),
-                    duration_s=trace.duration_s,
-                    current_targets=(
-                        last_sample.targets if last_sample is not None else ()
-                    ),
-                    current_joint_mask=(
-                        last_sample.command_joint_mask
-                        if last_sample is not None
-                        else 0
-                    ),
-                    source_joint_mask=preparation.source_joint_mask,
-                    effective_joint_mask=preparation.effective_joint_mask,
-                    skipped_joint_mask=preparation.skipped_joint_mask,
-                    clamped_joint_mask=preparation.clamped_joint_mask,
-                    clamped_sample_count=preparation.clamped_sample_count,
-                    timeline_rebase_count=timeline_rebase_count,
-                    timeline_shift_s=timeline_shift_s,
-                    warnings=preparation.warnings,
-                )
-                self._emit("replay_abort", abort_reason)
-            else:
-                final_sample = output_samples[-1]
-                self._set_status(
-                    "completed",
-                    f"Replay completed: {trace.name}",
-                    frame_index=len(output_samples),
-                    total_frames=len(output_samples),
-                    elapsed_s=trace.duration_s,
-                    duration_s=trace.duration_s,
-                    current_targets=final_sample.targets,
-                    current_joint_mask=final_sample.command_joint_mask,
-                    source_joint_mask=preparation.source_joint_mask,
-                    effective_joint_mask=preparation.effective_joint_mask,
-                    skipped_joint_mask=preparation.skipped_joint_mask,
-                    clamped_joint_mask=preparation.clamped_joint_mask,
-                    clamped_sample_count=preparation.clamped_sample_count,
-                    timeline_rebase_count=timeline_rebase_count,
-                    timeline_shift_s=timeline_shift_s,
-                    warnings=preparation.warnings,
-                )
-                self._emit("replay_complete", f"file={trace.path}")
+                if stop_event.is_set():
+                    abort_reason = "Replay stopped"
+                self.backend.end_replay_motion(token, discard_pending=bool(abort_reason))
+                self._stop_event = self._token = None
+                if abort_reason:
+                    update(state="aborted", message=abort_reason)
+                else:
+                    update(state="completed", message=f"Replay completed: {trace.name}", elapsed_s=trace.duration_s)
+            self._emit("replay_abort" if abort_reason else "replay_complete",
+                       abort_reason or f"file={trace.path}; rounds={status.round_index}")
 
-    def _set_status(
-        self,
-        state: str,
-        message: str,
-        *,
-        frame_index: int = 0,
-        total_frames: int = 0,
-        elapsed_s: float = 0.0,
-        duration_s: float = 0.0,
-        current_targets: Tuple[float, ...] = (),
-        current_joint_mask: int = 0,
-        source_joint_mask: int = 0,
-        effective_joint_mask: int = 0,
-        skipped_joint_mask: int = 0,
-        clamped_joint_mask: int = 0,
-        clamped_sample_count: int = 0,
-        timeline_rebase_count: int = 0,
-        timeline_shift_s: float = 0.0,
-        warnings: Tuple[str, ...] = (),
-    ) -> None:
+    def _set_status(self, state, message, **fields):
         with self._lock:
-            self._status = ReplayStatus(
-                state=state,
-                message=message,
-                frame_index=int(frame_index),
-                total_frames=int(total_frames),
-                elapsed_s=float(elapsed_s),
-                duration_s=float(duration_s),
-                current_targets=tuple(float(value) for value in current_targets),
-                current_joint_mask=int(current_joint_mask),
-                source_joint_mask=int(source_joint_mask),
-                effective_joint_mask=int(effective_joint_mask),
-                skipped_joint_mask=int(skipped_joint_mask),
-                clamped_joint_mask=int(clamped_joint_mask),
-                clamped_sample_count=int(clamped_sample_count),
-                timeline_rebase_count=int(timeline_rebase_count),
-                timeline_shift_s=float(timeline_shift_s),
-                warnings=tuple(str(value) for value in warnings),
-            )
+            self._status = ReplayStatus(state=state, message=message, **fields)
 
     def _emit(self, event_type: str, detail: str) -> None:
         sink = self._event_sink
@@ -607,20 +587,3 @@ class ReplayController:
                 sink(event_type, detail)
             except Exception:
                 pass
-
-    def _hold_current_joint_feedback(self) -> None:
-        """普通Stop冻结当前关节角；E-STOP由更高层直接切断控制，不在此补发。"""
-        try:
-            state = self.backend.get_state_snapshot()
-            angles = list(state.angles or [])
-            joint_mask = int(state.active_joint_mask)
-            if len(angles) != ENCODER_COUNT or joint_mask == 0:
-                return
-            self.backend.send_joint_targets(
-                angles,
-                source="Hold Replay Stop",
-                live=True,
-                command_joint_mask=joint_mask,
-            )
-        except Exception:
-            pass

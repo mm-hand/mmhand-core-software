@@ -142,6 +142,8 @@ def _render_cpp(schema: dict) -> str:
         "kClearCalibrationScopePayloadBytes": "CMD_CLEAR_CALIBRATION_SCOPE",
         "kMotorAbsZeroPayloadBytes": "CMD_MOTOR_ABS_ZERO",
         "kMotorDirectReleasePayloadBytes": "CMD_MOTOR_DIRECT_RELEASE",
+        "kManualTightenPayloadBytes": "CMD_MANUAL_TIGHTEN",
+        "kManualTorqueOffPayloadBytes": "CMD_MANUAL_TORQUE_OFF",
         "kStateSyncRequestPayloadBytes": "CMD_STATE_SYNC_REQUEST",
         "kDiagnosticsSubscribePayloadBytes": "CMD_DIAGNOSTICS_SUBSCRIBE",
     }

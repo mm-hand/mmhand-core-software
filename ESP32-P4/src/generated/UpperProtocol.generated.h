@@ -53,6 +53,7 @@ inline constexpr uint8_t PACKET_TYPE_CONTROL_COMPONENTS = 0x1D; ///< 同周期PI
 inline constexpr uint8_t PACKET_TYPE_ADAPTIVE_KP = 0x1F; ///< 21 路自适应 Kp 倍率与实际值
 inline constexpr uint8_t PACKET_TYPE_SERVO_ONLINE_STATUS = 0x20; ///< 27路上线会话、固件主次版本和配置检查结果
 inline constexpr uint8_t PACKET_TYPE_TACTILE_ZERO_RESULT = 0x21; ///< 触觉力标零结果：事务号、写入目标位图及回读通过位图
+inline constexpr uint8_t PACKET_TYPE_MANUAL_CUT_RESULT = 0x22; ///< 手动收绳卸力结果：会话、Mxx、状态（1主动 2负载 3异常 4卸力失败）
 
 // Desktop -> P4 命令及 ACK 状态。
 inline constexpr uint8_t CMD_SERVO_MAINTENANCE = 0xF4; ///< 舵机维护会话、探测及单步改号
@@ -61,6 +62,8 @@ inline constexpr uint8_t CMD_START = 0xCC; ///< 申请当前活动范围的就�
 inline constexpr uint8_t CMD_STOP = 0xCD; ///< 停止当前运行并撤销待执行目标
 inline constexpr uint8_t CMD_RESET = 0xCE; ///< 清除允许恢复的系统故障锁存
 inline constexpr uint8_t CMD_MOTOR_POS_ABS = 0xD3; ///< 通用logical ABS直控：token、实际电机位图、27路int32 counts、速度和加速度；token=0不跟踪，位图=0用当前scope
+inline constexpr uint8_t CMD_MANUAL_TIGHTEN = 0xD4; ///< 单电机手动收绳：会话、token（首帧等于会话）、Mxx、ABS、速度、加速度；P4本地负载保护
+inline constexpr uint8_t CMD_MANUAL_TORQUE_OFF = 0xD5; ///< 切断指定手动收绳会话及Mxx的扭矩；最终结果见0x22
 inline constexpr uint8_t CMD_ACTIVE_SCOPE = 0xD7; ///< 同步 active joint/motor mask 与 control enable
 inline constexpr uint8_t CMD_RUN_FEEDBACK = 0xD8; ///< 申请状态机进入负反馈运行
 inline constexpr uint8_t CMD_HOST_HEARTBEAT = 0xDC; ///< 刷新上位机在线计时器，不携带业务数据
@@ -117,6 +120,8 @@ inline constexpr size_t kPullJointIntoWorkspacePayloadBytes = 4;
 inline constexpr size_t kClearCalibrationScopePayloadBytes = 4;
 inline constexpr size_t kMotorAbsZeroPayloadBytes = 4;
 inline constexpr size_t kMotorDirectReleasePayloadBytes = 4;
+inline constexpr size_t kManualTightenPayloadBytes = 16;
+inline constexpr size_t kManualTorqueOffPayloadBytes = 5;
 inline constexpr size_t kStateSyncRequestPayloadBytes = 4;
 inline constexpr size_t kDiagnosticsSubscribePayloadBytes = 2;
 inline constexpr size_t kSerialRxBufferSize = 1024;
@@ -132,6 +137,8 @@ inline constexpr size_t generatedCommandPayloadLength(uint8_t command)
         case CMD_STOP: return 0;
         case CMD_RESET: return 0;
         case CMD_MOTOR_POS_ABS: return kMotorPosAbsPayloadBytes;
+        case CMD_MANUAL_TIGHTEN: return kManualTightenPayloadBytes;
+        case CMD_MANUAL_TORQUE_OFF: return kManualTorqueOffPayloadBytes;
         case CMD_ACTIVE_SCOPE: return kActiveScopePayloadBytes;
         case CMD_RUN_FEEDBACK: return 0;
         case CMD_HOST_HEARTBEAT: return 0;
@@ -165,6 +172,7 @@ inline constexpr bool generatedCommandRequiresHandshake(uint8_t command)
         case CMD_ANGLE_CTRL: return true;
         case CMD_START: return true;
         case CMD_MOTOR_POS_ABS: return true;
+        case CMD_MANUAL_TIGHTEN: return true;
         case CMD_RUN_FEEDBACK: return true;
         case CMD_CALIB_LOAD_JOINT: return true;
         case CMD_CALIB_LOAD_LIMITS: return true;
