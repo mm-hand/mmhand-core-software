@@ -35,6 +35,8 @@ int main()
 {
     ServoAngleData_t position = {};
     position.timestamp = 0xFEDCBA98U;
+    position.cycle = {1234, 0x100000010ULL, 0x100000020ULL,
+                      {0x100000020ULL, 0x100000016ULL, 0, 0x10000001AULL}, 11, 3, 8};
     for (unsigned i = 0; i < 27; ++i) {
         position.servoAngles[i] = -70000 + int(i) * 5007;
     }
@@ -42,17 +44,21 @@ int main()
     position.servoAngles[26] = INT_MAX;
     unsigned char buffer[180];
     std::memset(buffer, 0xA5, sizeof(buffer));
-    assert(p4::host::encodeServoPositionPacket(buffer, 115, position) == 0);
+    assert(p4::host::encodeServoPositionPacket(buffer, 146, position) == 0);
     for (auto value : buffer) assert(value == 0xA5);
     assert(p4::host::encodeServoPositionPacket(nullptr, sizeof(buffer), position) == 0);
-    assert(p4::host::encodeServoPositionPacket(buffer, sizeof(buffer), position) == 116);
-    // One frame: FE/length/03/27 native ABS/time/FF.
-    assert(buffer[0] == 0xFE && buffer[1] == 114 && buffer[2] == 0x03);
-    assert(buffer[115] == 0xFF && buffer[116] == 0xA5 && buffer[117] == 0xA5);
+    assert(p4::host::encodeServoPositionPacket(buffer, sizeof(buffer), position) == 147);
+    assert(buffer[0] == 0xFE && buffer[1] == 145 && buffer[2] == 0x03);
+    assert(buffer[146] == 0xFF && buffer[147] == 0xA5 && buffer[148] == 0xA5);
     for (unsigned i = 0; i < 27; ++i) {
         assert(read32(buffer + 3 + i * 4) == static_cast<unsigned>(position.servoAngles[i]));
     }
-    assert(read32(buffer + 111) == position.timestamp);
+    assert(read32(buffer + 111) == 1234);
+    assert(read32(buffer + 115) == 1 && read32(buffer + 119) == 16);
+    assert(read32(buffer + 123) == 1 && read32(buffer + 127) == 32);
+    assert(read32(buffer + 131) == 10 && read32(buffer + 135) == 0xFFFF0006U);
+    assert(buffer[139] == 11 && buffer[140] == 3 && buffer[141] == 8);
+    assert(read32(buffer + 142) == position.timestamp);
     ServoTelemetryData_t telemetry = {};
     telemetry.timestamp = 0xABCDEF12;
     for (unsigned i = 0; i < 27; ++i) {

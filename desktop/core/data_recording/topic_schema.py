@@ -12,13 +12,20 @@ from __future__ import annotations
 from typing import Dict, List
 
 
-# CSV 统一只暴露两条时间轴：
-# host_time 为带毫秒的本地日期时间，p4_time_ms 为固件开机后的 millis()。
+# 保留原有列。采样报文额外记录源时刻、对齐时刻和校时质量。
 TIME_FIELDS = ["sample_index", "host_time", "p4_time_ms"]
+SAMPLE_FIELDS = ["sample_p4_us", "sample_host_unix_us", "sample_host_monotonic_us", "usb_rtt_us"]
+TACTILE_FIELDS = ["source", "sample_s3_us", "can_rtt_us", *SAMPLE_FIELDS,
+                  "tactile_summary_seq", "summary_valid_mask", "tactile_full_seq", "tactile_full_crc"]
+SERVO_FIELDS = ["servo_cycle", "cycle_start_p4_us", "bus_requested_mask", "bus_fresh_mask",
+                "bus_timeout_mask", *(f"bus{i}_p4_us" for i in range(4))]
 
 
 TOPIC_FIELDNAMES: Dict[str, List[str]] = {
-    "packet_frames": [*TIME_FIELDS, "source", "packet_type", "payload_hex"],
+    "angle_samples": [*TIME_FIELDS, "packet_type", "sample_s3_us", "can_rtt_us", *SAMPLE_FIELDS,
+                      "valid_mask", *(f"J{i:02d}_{kind}" for kind in ("raw", "deg") for i in range(21))],
+    "packet_frames": [*TIME_FIELDS, "source", "packet_type", "payload_hex",
+                      "sample_s3_us", "can_rtt_us", *SAMPLE_FIELDS, *SERVO_FIELDS],
     "core_state": [
         *TIME_FIELDS,
         "mode",
@@ -46,7 +53,7 @@ TOPIC_FIELDNAMES: Dict[str, List[str]] = {
         "has_fault_status_data",
     ],
     "tactile_full": [
-        *TIME_FIELDS,
+        *TIME_FIELDS, *TACTILE_FIELDS,
         "finger_index",
         "finger_name",
         "sensor_index",
@@ -101,6 +108,8 @@ def _wide_joint_fields() -> List[str]:
     fields = [
         *TIME_FIELDS,
         "control_trace_sequence",
+        "encoder_s3_us", "encoder_p4_us", "encoder_host_unix_us",
+        "servo_p4_us", "servo_host_unix_us", "can_rtt_us", "usb_rtt_us",
         "target_token",
         "command_age_ms",
         "feedback_age_ms",
@@ -129,7 +138,7 @@ def _wide_joint_fields() -> List[str]:
 
 def _wide_servo_fields() -> List[str]:
     fields = [
-        *TIME_FIELDS,
+        *TIME_FIELDS, "packet_type", *SAMPLE_FIELDS, *SERVO_FIELDS,
     ]
     for idx in range(27):
         label = f"M{idx:02d}"
@@ -157,16 +166,14 @@ _FINGER_CN_NAMES = ["拇指", "食指", "中指", "无名指", "小指"]
 
 def _wide_tactile_summary_fields() -> List[str]:
     fields = [
-        *TIME_FIELDS,
+        *TIME_FIELDS, *TACTILE_FIELDS,
         "tactile_online",
-        "tactile_summary_seq",
-        "tactile_full_seq",
-        "tactile_full_crc",
         "tactile_full_crc_errors",
         "tactile_full_seq_mismatches",
         "tactile_full_dropped",
     ]
     for name in _FINGER_NAMES:
+        fields.extend(f"{name}_s{i}_{axis}" for i in range(3) for axis in ("fx", "fy", "fz"))
         fields.extend([
             f"{name}_sensor_count",
             f"{name}_max_force",
@@ -187,6 +194,7 @@ TOPIC_FIELDNAMES.update(
 
 CSV_TOPIC_FILENAMES: Dict[str, str] = {
     "packet_frames": "08_raw_frames.csv",
+    "angle_samples": "09_angle_samples.csv",
     "core_state": "01_core_state.csv",
     "joint_wide": "02_joint_feedback.csv",
     "servo_wide": "03_motor_feedback.csv",

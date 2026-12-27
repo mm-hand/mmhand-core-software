@@ -35,6 +35,7 @@ class AlignedFeedbackSample:
     timestamp_ms: int
     raw_bracket_ms: tuple[int, int]
     abs_bracket_ms: tuple[int, int]
+    timestamp_us: int | None = None
 
     @property
     def raw_gap_ms(self) -> int:
@@ -62,10 +63,11 @@ class _Segment:
     values: tuple[tuple[int, ...], ...]
 
 
-def _relative_time(timestamp: int, origin: int) -> int:
-    # A calibration phase is much shorter than the uint32 half-period. Signed
-    # modular subtraction also handles a late packet around clock rollover.
-    return ((timestamp - origin + 0x80000000) & 0xFFFFFFFF) - 0x80000000
+def _relative_us(frame: FeedbackFrame, origin_ms: int) -> int:
+    if frame.timing is not None and frame.timing.p4_us is not None:
+        return frame.timing.p4_us - origin_ms * 1000
+    # Legacy frames and invalid barriers only have a wrapping millisecond stamp.
+    return (((frame.p4_time_ms - origin_ms + 0x80000000) & 0xFFFFFFFF) - 0x80000000) * 1000
 
 
 def _round_away(value: float) -> int:
@@ -85,13 +87,16 @@ def _segments(frames: tuple[FeedbackFrame, ...], kind: str, indices: tuple[int, 
                  and frame.valid_mask & required_mask == required_mask)
         if valid and kind == "encoder_raw":
             valid = 0 <= frame.values[indices[0]] < 16384
-        time_ms = _relative_time(frame.p4_time_ms, origin)
-        previous = by_time.get(time_ms)
+        time_us = _relative_us(frame, origin)
+        if valid and kind == "servo_abs" and frame.motor_times_us:
+            # 双腱必须来自同一轮，取所选两条总线均已收齐的时刻。
+            time_us = max(frame.motor_times_us[i] for i in indices) - origin * 1000
+        previous = by_time.get(time_us)
         if previous is None:
-            by_time[time_ms] = frame, valid
+            by_time[time_us] = frame, valid
         else:
             latest = frame if frame.sequence >= previous[0].sequence else previous[0]
-            by_time[time_ms] = latest, previous[1] and valid
+            by_time[time_us] = latest, previous[1] and valid
 
     segments: list[_Segment] = []
     times: list[int] = []
@@ -104,33 +109,33 @@ def _segments(frames: tuple[FeedbackFrame, ...], kind: str, indices: tuple[int, 
             times.clear()
             values.clear()
 
-    for time_ms, (frame, valid) in sorted(by_time.items()):
+    for time_us, (frame, valid) in sorted(by_time.items()):
         if not valid:
             close()
             continue
-        if times and time_ms - times[-1] > max_gap:
+        if times and time_us - times[-1] > max_gap * 1000:
             close()
         point = tuple(frame.values[index] for index in indices)
         if kind == "encoder_raw" and values:
             previous_raw = values[-1][0]
             delta = ((point[0] - previous_raw + 8192) % 16384) - 8192
             point = (previous_raw + delta,)
-        times.append(time_ms)
+        times.append(time_us)
         values.append(point)
         point_count += 1
     close()
     return tuple(segments), point_count
 
 
-def _evaluate(segment: _Segment, time_ms: int) -> tuple[tuple[float, ...], tuple[int, int]]:
-    upper = bisect_left(segment.times, time_ms)
-    if upper < len(segment.times) and segment.times[upper] == time_ms:
-        return tuple(float(value) for value in segment.values[upper]), (time_ms, time_ms)
+def _evaluate(segment: _Segment, time_us: int) -> tuple[tuple[float, ...], tuple[int, int]]:
+    upper = bisect_left(segment.times, time_us)
+    if upper < len(segment.times) and segment.times[upper] == time_us:
+        return tuple(float(value) for value in segment.values[upper]), (time_us, time_us)
     if upper == 0 or upper == len(segment.times):
         raise TimeAlignmentError("time alignment cannot extrapolate outside measured feedback")
     lower = upper - 1
     t0, t1 = segment.times[lower], segment.times[upper]
-    fraction = (time_ms - t0) / (t1 - t0)
+    fraction = (time_us - t0) / (t1 - t0)
     values = tuple(a + (b - a) * fraction
                    for a, b in zip(segment.values[lower], segment.values[upper]))
     return values, (t0, t1)
@@ -154,10 +159,12 @@ def align_feedback(frames: Iterable[FeedbackFrame], joint: int,
         raise ValueError("time alignment requires one joint and one or two distinct motors")
     if raw_max_gap_ms <= 0 or abs_max_gap_ms <= 0:
         raise ValueError("maximum feedback gaps must be positive")
-    packets = tuple(frames)
+    packets = tuple(frame for frame in frames if frame.kind in ("encoder_raw", "servo_abs"))
     if not packets:
         raise TimeAlignmentError("time alignment has no feedback history")
-    origin = packets[0].p4_time_ms
+    first_us = next((f.timing.p4_us for f in packets
+                     if f.timing is not None and f.timing.p4_us is not None), None)
+    origin = first_us // 1000 if first_us is not None else packets[0].p4_time_ms
     raw_segments, raw_count = _segments(
         packets, "encoder_raw", (joint,), origin, raw_max_gap_ms)
     abs_segments, abs_count = _segments(
@@ -173,19 +180,19 @@ def align_feedback(frames: Iterable[FeedbackFrame], joint: int,
         start = max(raw_segment.times[0], abs_segment.times[0])
         end = min(raw_segment.times[-1], abs_segment.times[-1])
         if start <= end:
-            sample_times = sorted({time_ms for time_ms in raw_segment.times + abs_segment.times
-                                   if start <= time_ms <= end})
-            for time_ms in sample_times:
-                raw, raw_bracket = _evaluate(raw_segment, time_ms)
-                absolute, abs_bracket = _evaluate(abs_segment, time_ms)
+            sample_times = sorted({t for t in raw_segment.times + abs_segment.times if start <= t <= end})
+            for time_us in sample_times:
+                raw, raw_bracket = _evaluate(raw_segment, time_us)
+                absolute, abs_bracket = _evaluate(abs_segment, time_us)
                 physical_raw = _round_away(raw[0]) % 16384
                 samples.append(AlignedFeedbackSample(
                     encoder=physical_raw,
                     primary_abs=_round_away(absolute[0]),
                     secondary_abs=_round_away(absolute[1]) if len(absolute) == 2 else 0,
-                    timestamp_ms=(origin + time_ms) & 0xFFFFFFFF,
-                    raw_bracket_ms=tuple((origin + value) & 0xFFFFFFFF for value in raw_bracket),
-                    abs_bracket_ms=tuple((origin + value) & 0xFFFFFFFF for value in abs_bracket),
+                    timestamp_us=origin * 1000 + time_us if first_us is not None else None,
+                    timestamp_ms=(origin + time_us // 1000) & 0xFFFFFFFF,
+                    raw_bracket_ms=tuple((origin + value // 1000) & 0xFFFFFFFF for value in raw_bracket),
+                    abs_bracket_ms=tuple((origin + value // 1000) & 0xFFFFFFFF for value in abs_bracket),
                 ))
         if raw_segment.times[-1] <= abs_segment.times[-1]:
             raw_index += 1

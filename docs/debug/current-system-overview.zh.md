@@ -1,6 +1,6 @@
 # 当前系统代码、协议与验收边界
 
-2026-10-25 原生ABS改动见[电机坐标与恢复](native-motor-abs.zh.md)。下文历史实机证据仍对应当时固件；新协议为6，需要配套更新上位机和P4。
+当前上位机和 P4 使用协议 **v12**。同步更新 S3 后可记录角度、舵机和触觉的采样时刻。操作见[采样时间对齐](sample-time-alignment.zh.md)和[电机坐标与恢复](native-motor-abs.zh.md)。下文历史实机证据仍对应当时固件。
 
 核对日期：2026-10-16。根目录：`C:/Users/73547/mmhand-core-software`。
 依据当前工作区源码和 `docs/debug/control-tuning.md` 的最新结果；不是根据旧版 AI README 推断。本次只做代码检查与统计，没有新增硬件运动测试，也没有修改生成的 AI README/HTML。
@@ -186,7 +186,7 @@ flowchart LR
   R[ROS2: 21维关节角 deg] --> H[上位机 HandBackend]
   H <-->|P4 USB Serial/JTAG: 命令和状态| P[P4]
   H <-->|S3 USB Serial/JTAG: 全量触觉和维护| S[S3]
-  S -->|1 Mbit/s CAN: 磁编及触觉合力| P
+  S <-->|1 Mbit/s CAN 磁编、触觉和校时| P
   P <-->|4条 1 Mbaud UART舵机总线| M[27个产品电机]
   S <-->|磁编SPI: 10 MHz| E[21路AS5047P]
   S <-->|触觉SPI: 1 MHz| T[5指×3触觉地址]
@@ -200,48 +200,52 @@ P4负责实时控制和执行安全；S3负责传感器采集和SPI触觉维护�
 
 帧封装：`FE | LEN(1字节) | TYPE/CMD | PAYLOAD | FF`。`LEN=1字节类型+负载+1字节尾`，全帧=`LEN+2`。通用外层没有统一CRC；参数、校准或传感器内部校验各按具体包定义。混合文本日志由解帧器跳过，不能把日志当作协议成功依据。
 
-协议版本4；HELLO负载9字节，包含版本和两个32位模型/拓扑契约值。握手只授权使用协议，不自动选择范围或授权运动。固定业务规模21关节、27电机。大多数P4上行包在业务负载尾追加大端uint32的P4毫秒时间戳；维护结果/诊断等并非全部采用相同尾字段，不能统一盲剥4字节。
+协议版本 **12**。HELLO 负载 9 字节，包含版本和两个 32 位模型/拓扑契约值。握手只授权使用协议，不自动选择范围或授权运动。固定业务规模 21 关节、27 电机。角度、触觉和舵机包在原有大端 uint32 P4 毫秒尾戳之前增加微秒采样字段。是否有尾戳按 `P4_TRAILING_TIMESTAMP_PACKET_TYPES` 判断。只读校时 `0xE3` 不续期控制租约，回包 `0x22` 含请求序号及 P4 收发微秒时刻，无毫秒尾戳。
 
-关键字节序：目标关节角21个float32为小端；掩码/多圈int32/事务标识等按各编码器明确处理，多数为大端；F8参数的39个float32为大端。不要用一个全局“小端/大端”概括整条协议。
+CB 的目标掩码和 21 个 float32 为小端。F8 参数的 61 个 float32 及采样时间字段为大端。其他字段按各包编码器处理。
 
 ACK负载含原命令、执行时模式/状态、结果码；0=同步成功，2=已排队，1=当前模式拒绝，3=缺Manual，4=非法数据，6=Manual CRC不符，7=缺Auto，8=契约不符。**QUEUED不等于已经ENABLED，也不等于舵机机械到位。** 状态和执行结果包承担最终确认。普通ACK没有事务ID，因此同类确认事务必须串行；维护与Direct目标另有token。
 
 完整下行/上行编号表见附录A/B。主要流程：
 
 - 连接：F3握手→ED静态状态同步→F8参数→F9独立查询；标定和多圈根据本机设备记录恢复。
-- Feedback使能：准备/释放旧owner→D7设活动范围→CC就绪→EA目标与D8运行打成一次队列事务→等待P4状态为RUN_FEEDBACK且ownerCONTROL且control_enabled。
+- Feedback 使能先准备或释放旧 owner，经 D7 设活动范围和 CC 就绪，再把 CB 目标与 D8 运行打成一次队列事务。等待 P4 状态为 RUN_FEEDBACK、owner 为 CONTROL 且 control_enabled。
 - Direct使能：同样先交接，再设范围，D3发送当前ABS保持；1A确认总线执行结果，状态包确认Direct owner。
 - CD全局STOP撤销输出并锁存；CE明确Clear Faults。切换模式内部用F6释放普通owner，不增加Pause或Exit Control按钮。
 - 自动标定算法在上位机执行，P4提供Direct、反馈、归零和结果装载等原语。旧0xCA固件自动标定命令已删除；CC START仍是当前流程需要的就绪命令。
-- 参数F8载荷165字节=`version1+revision4+39×float32+CRC32(4)`；整组仅空闲时应用。39字段中ROS2输入的8字段在主机执行，当前仍作为整组revision/CRC的一部分发给P4，不能因此说P4也运行了One Euro。
+- F8 主参数载荷 253 字节，FB 渐进换向参数载荷 53 字节。均为版本、修订号、浮点数组和 CRC32，F9 按参数块查询。ROS2 输入滤波由上位机执行。
 - 电机维护F4载荷12字节：token4、session4、op/bus/old/new各1。op0能力、1开始、2结束、3探测、4改号；1B结果负载16字节，版本3，带stage/status/present。253中转；84/85/86由每次上线检查配置。
 - 四条电机总线支持扫描0–30（124个地址）或0–253（1016个地址）。改号以本次扫描为准，写入前探测相关源和目标地址。交换或循环需要253中转时，检查对应总线的253地址。
 
-### 4.2 S3 → P4 CAN
+### 4.2 S3 ↔ P4 CAN
 
-经典CAN，标准11位ID、单帧最多8字节、1Mbit/s。当前业务为S3向P4传感器上报，不存在本轮触觉改号经CAN转发。
+经典 CAN，标准 11 位 ID、单帧最多 8 字节、1 Mbit/s。S3 上报传感器数据，P4 发起校时，也可请求触觉力标零。触觉改号仍走 S3 USB。
 
 | CAN ID | 内容 | 一批及校验 |
 |---|---|---|
-| 0x100–0x105 | 21个uint16磁编raw，大端，每帧最多4路 | 42字节真实负载，尾部空位填充不计入CRC |
-| 0x106 | 编码器批次序号、CRC16及尺寸元数据 | 6数据帧+1元数据帧；P4重组超时20ms；0xFFFF表示该路无效 |
+| 0x100–0x105 | 21 个大端 uint16 磁编 raw，0xFFFF 表示无效 | 42 字节角度，0x105 末 6 字节为 S3 命令批次起始微秒 |
+| 0x106 | 批次序号、CRC16、尺寸、扩展版本和扩展 CRC16 | 原 CRC 覆盖 42 字节，扩展 CRC 覆盖 48 字节及序号，重组超时 20 ms |
+| 0x107 / 0x108 | P4 校时请求 / S3 应答 | 大端 16 位序号和发送端的 48 位微秒时刻 |
+| 0x109 | P4 回传最佳估计给 S3 直连使用 | 序号、有符号响应时间差 µs、最佳 RTT µs、估计年龄 ms，各 16 位 |
 | 0x1F0–0x1F2 | 编码器错误详情 | 3帧，每帧seq+7路错误码；重组100ms，旧错误表清除超时300ms |
 | 0x240–0x246 | 五指三模块三轴合力摘要 | 45字节力+2字节15位有效mask+2字节CRC16=49字节；每帧seq+7字节；重组80ms |
+| 0x247 / 0x248 | 触觉力标零请求 / 结果 | 对应上位机 0xE2 / 0x21 |
+| 0x249 | 触觉批次时间，先于摘要发送 | 序号、S3 扫描起始微秒 48 位、绑定摘要和时间的扩展 CRC16 低字节 |
 | 0x3F0 | 稀疏原始触觉诊断 | 调试分支，常规控制不用它 |
 | 0x400–0x4DA | 全量触觉调试分片 | 1530字节分219帧，重组400ms；当前S3默认关闭全量CAN发送，接收/调试代码仍存在 |
 
-CAN编码器数据帧自身没有每帧序号，使用末尾元数据及整批CRC16拒绝混批。P4只发布重组成功的快照，而不是逐个分帧修改21路状态。
+P4 只发布重组成功的快照。时间扩展缺失或校验失败时保留原校验通过的传感器数据，缺失时间标为 0。时钟估计失效时保留有效 S3 原始时刻。算法和失效条件见[采样时间对齐](sample-time-alignment.zh.md)。
 
-当前默认CAN只传触觉合力；全阵列走S3直连USB，避免219帧的全量CAN批次挤占磁编反馈。
+触觉默认经 CAN 上报合力和批次时间，全阵列走 S3 直连 USB，避免 219 帧的全量 CAN 批次挤占磁编反馈。
 
 ### 4.3 上位机 ↔ S3 USB
 
-这是独立协议会话：不能把P4解析器直接套在S3上。外层同为FE/LEN/TYPE/PAYLOAD/FF，但S3当前全量触觉TYPE=0x0E，P4的0x0E却是Auto/LUT快照；S3由专门`TactileSerialComm`解析。
+S3 由 `TactileSerialComm` 独立解析。外层同为 FE/LEN/TYPE/PAYLOAD/FF。摘要和全量分片均携带 20 字节采样时间 `>QQI`，无 P4 毫秒尾戳。S3 的 0x0E 为全量触觉，P4 的 0x0E 为 Auto/LUT 快照。
 
 | S3类型 | 用途 |
 |---|---|
-| 0x0A | 45字节合力、序号、15位有效mask |
-| 0x0E | 当前T2全触觉分片，1530字节阵列按约240字节切块，整帧CRC16/序号防混拼 |
+| 0x0A | 序号、45 字节合力、15 位有效掩码和采样时间，完整帧 72 字节 |
+| 0x0E | T2 全量触觉，1530 字节分 6×219 + 216 字节，七片共用本轮采样时间，完整帧 252 或 249 字节 |
 | 0x10 | SPI采集/CRC/失败等触觉诊断 |
 
 selector=`finger_bus×3+pageID`，共0–14；手指顺序Little/Ring/Middle/Index/Thumb。op0扫描、op1改号、op2核对中断事务并恢复已知语义映射，op2不写传感器EEPROM。同一已缓存请求不会重复EEPROM写入；主机超时后先探测实际地址，不盲重写。
@@ -344,7 +348,7 @@ S3 RX→触觉解析与USB发送
 | Plot / Tactile | 平面手形、15个安装位置、X/Y/Z/Magnitude切换、手指/模块详情、Fx/Fy/Fz与新鲜度。S3直连FULL按厂商XY显示52或25测点；P4-only SUMMARY显示Σ合力；无新鲜传感器数据不伪造测点，位置灰/无有效数据。数值仍是设备raw单位，不是已标定的N或Pa。 |
 | Settings / Renumber Motor | Scan (0–30)、Scan (0–253)、Renumber All、BUS/Current ID/New ID输入表、完整等比电机ID示意图。P4有效连接门禁；文字说明同BUS同ID无法区分，上线检查统一配置84/85/86=254/254/0，改号流程不再操作这些参数。无逐行改号按钮，无新增Reset ID上层。 |
 | Settings / Control Parameters | Save Parameters、Restore Defaults、revision/CRC/P4应用状态；Kp config/Ki config/Kd config（AA/MCP/PIP/DIP/CMC五组）、Ki组内共享积分限幅/噪声/确认时间、双腱恢复增益、编码器快慢窗、快速换向、碰撞阈值、最终输出约束、ROS2滤波分组折叠面板。Kp/Ki/Kd按关节类型共用，无每关节覆盖；恢复默认读本机默认JSON。 |
-| Settings / Diagnostics | Clear Faults、在线电机/编码器数量、owner和状态age；问题列表和详情、Operation History；可展开Task Runtime、Routes、Fingerprint、Raw Snapshot，任务统计按需订阅。 |
+| Settings / Diagnostics | Sample clocks 显示采样时刻、CAN 和 USB 校时质量。另有 Clear Faults、在线数量、owner 和状态 age、问题详情、Operation History、Task Runtime、Routes、Fingerprint、Raw Snapshot，任务统计按需订阅。 |
 
 所有控制、标定、Replay范围初始为空；连接/重连清选择，不以UI旧勾选自动授权。Plot曲线选择也初始None。Tactile详情选择某一模块只是查看，不是运动选择。
 
@@ -360,14 +364,14 @@ S3 RX→触觉解析与USB发送
 - 同BUS同ID多设备不可分辨；CRC有效不证明只有一台，也不证明具体型号身份。重编号与物理安装模型关联需要保持原始清单。
 - 开始/排队ACK、总线写完成、机械到位是不同层次。目前没有把全手动态性能或真实碰撞当作已通过的结果。
 
-## 附录A：上位机→P4全部31类命令
+## 附录 A　上位机 → P4 命令
 
 负载字节数不包含FE/LEN/CMD/FF。名称与长度取自当前生成协议，语义说明按当前实现阅读。
 
 | 命令 | 标识 | 负载字节 | 含义 |
 |---|---|---:|---|
 | 0xF4 | CMD_SERVO_MAINTENANCE | 12 | 舵机维护会话、探测及单步改号 |
-| 0xCB | CMD_ANGLE_CTRL | 84 | 下发完整 21 路关节目标角，单位 degree |
+| 0xCB | CMD_ANGLE_CTRL | 88 | 小端关节掩码和 21 路小端目标角，单位 degree |
 | 0xCC | CMD_START | 0 | 申请当前活动范围的就绪状态，供上位机标定流程使用 |
 | 0xCD | CMD_STOP | 0 | 停止当前运行并撤销待执行目标 |
 | 0xCE | CMD_RESET | 0 | 清除允许恢复的系统故障锁存 |
@@ -376,57 +380,59 @@ S3 RX→触觉解析与USB发送
 | 0xD8 | CMD_RUN_FEEDBACK | 0 | 申请状态机进入负反馈运行 |
 | 0xE1 | CMD_TRUST_MULTITURN | 4 | 按电机位图把当前原生ABS认作标定坐标系（不写电机），P4清除对应多圈未知位 |
 | 0xDC | CMD_HOST_HEARTBEAT | 0 | 刷新上位机在线计时器，不携带业务数据 |
-| 0xDE | CMD_MOTOR_POS_ABS_ONE | 5 | 单台 Mxx logical ABS 直控，Mxx 加 int32 counts |
-| 0xDF | CMD_CALIB_LOAD_JOINT | 189 | 恢复单关节唯一 Auto/LUT v4 标定快照 |
+| 0xDF | CMD_CALIB_LOAD_JOINT | 188 | 恢复单关节 Auto/LUT v5 标定快照 |
 | 0xE0 | CMD_CALIB_LOAD_LIMITS | 224 | 批量恢复 27 路 ABS 标定范围与有效位图 |
+| 0xE2 | CMD_TACTILE_FORCE_ZERO | 4 | 通过 S3 对在线触觉模块执行力标零 |
+| 0xE3 | CMD_CLOCK_SYNC | 4 | 大端 uint32 请求序号，允许握手前只读探测，不刷新控制租约 |
 | 0xE5 | CMD_CLEAR_CALIBRATION | 0 | 清除全部 Auto/LUT 标定结果，保留 Manual |
 | 0xE6 | CMD_MANUAL_ENCODER_REFERENCE | 85 | 写入或清除 21 组 Manual Min/Max 原始磁编值 |
-| 0xE7 | CMD_MANUAL_ENCODER_QUERY | 0 | 请求 P4 立即回传 Manual 标定表 |
 | 0xE8 | CMD_MANUAL_ENCODER_SINGLE | 5 | 写入单个 Jxx 的 Manual Min/Max |
 | 0xE9 | CMD_PULL_JOINT_INTO_WORKSPACE | 4 | 按 21 位关节掩码启动 P4 Pull Joint into Workspace |
-| 0xEA | CMD_ANGLE_CTRL_MASKED | 88 | 按关节掩码下发稀疏关节目标角 |
 | 0xEB | CMD_CLEAR_CALIBRATION_SCOPE | 4 | 按电机位图清除关联关节 Auto/LUT |
 | 0xED | CMD_STATE_SYNC_REQUEST | 4 | 按位请求静态状态、标定快照、路由和产品指纹 |
-| 0xEE | CMD_TASK_DIAG_SUBSCRIBE | 1 | 打开或关闭 RTOS 任务诊断按需上报 |
-| 0xFA | CMD_CONTROL_DIAGNOSTICS | 2 | 控制诊断订阅：启用字节和1至100控制周期采样分频 |
-| 0xF0 | CMD_SERVO_REBASE_ZERO | 4 | 按电机位图用0x0B校正舵机实际ABS为0，读回确认后P4 ABS同步为0 |
-| 0xF1 | CMD_MOTOR_ABS_ZERO | 4 | Direct电机页按非空电机位图将当前位置设为ABS零点；复用硬件0x0B归零事务及0x19最终结果 |
+| 0xEE | CMD_DIAGNOSTICS_SUBSCRIBE | 2 | 首字节 bit0 订阅任务诊断、bit1 订阅控制 trace，次字节为分频 |
+| 0xF1 | CMD_MOTOR_ABS_ZERO | 4 | 标定页和 Direct 页共用，按非空电机位图将当前位置设为 ABS 零点，最终结果见 0x19 |
 | 0xF2 | CMD_MOTOR_DIRECT_RELEASE | 4 | 结束当前普通直控并保留扭矩和故障；非零token匹配已执行事务，零匹配当前直控代际 |
 | 0xF3 | CMD_PROTOCOL_HELLO | 9 | 双向版本及控制模型与反馈拓扑契约握手，不授权运动 |
 | 0xF6 | CMD_CONTROL_RELEASE | 0 | 释放普通控制权，不锁存急停，不恢复旧目标 |
-| 0xF8 | CMD_CONTROL_PARAMETERS_SET | 177 | 原子设置42个控制与输入滤波参数，版本4、修订、浮点数组、CRC32 |
-| 0xF9 | CMD_CONTROL_PARAMETERS_QUERY | 0 | 读回P4当前控制参数修订、CRC和已配置状态 |
+| 0xF8 | CMD_CONTROL_PARAMETERS_SET | 253 | 版本 7、修订、61 个控制与输入滤波参数、CRC32 |
+| 0xF9 | CMD_PARAMETERS_QUERY | 1 | 按 block 读回修订和 CRC，0 为主参数，1 为渐进换向参数 |
+| 0xFB | CMD_CONTROL_RAMP_PARAMETERS_SET | 53 | 版本 2、修订、11 个渐进换向参数、CRC32 |
 
 
-## 附录B：P4→上位机全部26类包
+## 附录 B　P4 → 上位机包
+
+表中长度均为含 FE、LEN、类型、相应尾戳和 FF 的完整帧字节数。采样字段和分片说明见[采样时间对齐](sample-time-alignment.zh.md)。
 
 | 类型 | 标识 | 含义 |
 |---|---|---|
 | 0x1B | PACKET_TYPE_SERVO_MAINTENANCE | 舵机维护事务结果 |
-| 0x01 | PACKET_TYPE_SENSOR | 21 关节映射角 |
+| 0x01 | PACKET_TYPE_SENSOR | 21 路映射角和对应磁编采样时间，70 字节 |
 | 0x20 | PACKET_TYPE_SERVO_ONLINE_STATUS | 每路上线代次、固件版本、配置检查结果 |
-| 0x03 | PACKET_TYPE_SERVO_POSITION | 27路原生有符号ABS与时间戳，完整帧116字节 |
-| 0x05 | PACKET_TYPE_SERVO_TELEM | 舵机遥测 |
+| 0x03 | PACKET_TYPE_SERVO_POSITION | 27 路原生有符号 ABS 和舵机轮次、总线时间及状态，147 字节 |
+| 0x05 | PACKET_TYPE_SERVO_TELEM | 27 路舵机遥测和轮次、总线时间及状态，255 字节 |
 | 0x06 | PACKET_TYPE_PROTO_ACK | 命令 ACK |
 | 0x07 | PACKET_TYPE_FAULT_STATUS | 过载位图、触发负载与每路 ERROR 字节 |
-| 0x0A | PACKET_TYPE_TACTILE | 五指触觉摘要 |
-| 0x0B | PACKET_TYPE_ENCODER_RAW | 21 路磁编 raw |
+| 0x0A | PACKET_TYPE_TACTILE | 五指触觉摘要和批次采样时间，76 字节 |
+| 0x0B | PACKET_TYPE_ENCODER_RAW | 21 路磁编 raw 和命令批次采样时间，70 字节 |
 | 0x0C | PACKET_TYPE_SYSTEM_STATUS | 状态机与 owner |
 | 0x0D | PACKET_TYPE_MOTOR_ABS_LIMIT | 标定 ABS 边界 |
 | 0x0E | PACKET_TYPE_JOINT_CALIB_SNAPSHOT | Auto/LUT 快照 |
-| 0x0F | PACKET_TYPE_TACTILE_FULL | 全量触觉阵列 |
-| 0x10 | PACKET_TYPE_CALIB_DIAG | 结构化标定诊断 |
+| 0x0F | PACKET_TYPE_TACTILE_FULL | T2 全量触觉分片和批次采样时间，256 或 253 字节 |
 | 0x11 | PACKET_TYPE_TASK_DIAG | RTOS 任务诊断 |
 | 0x12 | PACKET_TYPE_MANUAL_ENCODER_REFERENCE | 21 路 Manual Min/Max |
 | 0x13 | PACKET_TYPE_SERVO_LOGICAL_RANGE | 27 路会话 logical range |
 | 0x14 | PACKET_TYPE_PRODUCT_FINGERPRINT | 产品配置指纹 |
 | 0x15 | PACKET_TYPE_SERVO_ROUTE_STATUS | 动态舵机 BUS 路由、冲突、容量和扫描状态 |
 | 0x16 | PACKET_TYPE_SAFETY_EVENT | 去重后的结构化安全规则事件 |
-| 0x18 | PACKET_TYPE_CONTROL_TRACE | 同一控制周期的目标角、反馈角、舵机CMD和下位机时间 |
+| 0x18 | PACKET_TYPE_CONTROL_TRACE | 控制周期、目标、反馈和舵机命令，基础帧含编码器与舵机时间，基础帧 256 字节，详情帧 248 字节 |
 | 0x19 | PACKET_TYPE_SERVO_REBASE_ZERO_RESULT | 硬件ABS设零事务的最终token、成功失败位图；尾108字节保留区固定为0 |
 | 0x1A | PACKET_TYPE_DIRECT_TARGET_RESULT | 通用直控目标完成总线同步写后的事务结果，与机械到位独立 |
-| 0x1C | PACKET_TYPE_CONTROL_PARAMETERS | 控制参数整组应用结果及实际修订和CRC读回 |
-| 0x1D | PACKET_TYPE_CONTROL_COMPONENTS | 同周期PI、换向和慢反馈分量及采样分频 |
+| 0x1C | PACKET_TYPE_CONTROL_PARAMETERS | 参数块、状态、修订和 CRC 读回 |
+| 0x1D | PACKET_TYPE_CONTROL_COMPONENTS | 同周期 PI、换向和慢反馈分量及采样分频，218 字节 |
+| 0x1F | PACKET_TYPE_ADAPTIVE_KP | 21 路自适应 Kp 倍率和实际值 |
+| 0x21 | PACKET_TYPE_TACTILE_ZERO_RESULT | 触觉力标零事务号、目标及回读通过位图，12 字节 |
+| 0x22 | PACKET_TYPE_CLOCK_SYNC | 大端 `>IQQ` 请求序号、P4 接收和发送微秒时刻，无毫秒尾戳，24 字节 |
 
 
 ## 附录C：主要源码和验收依据

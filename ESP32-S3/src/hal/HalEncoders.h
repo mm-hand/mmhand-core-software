@@ -61,6 +61,7 @@ private:
 
     EncoderFSMState _fsmStates[ENCODER_TOTAL_NUM]; ///< 每路下一拍要读取的寄存器状态。
     uint16_t _cmdPipeline[ENCODER_TOTAL_NUM];      ///< 上一拍已发命令，用于解释本拍响应。
+    uint64_t _commandBatchUs = 0;                  ///< 与命令流水线一起更新。
     uint16_t _latchedErrorCodes[ENCODER_TOTAL_NUM];///< 跨采样保留的详细错误码。
     uint8_t _recoveryAttempts[ENCODER_TOTAL_NUM]; ///< 连续诊断/掉线恢复次数。
     EncoderWireResult _wire{};                    ///< 最近一次接线自检结果。

@@ -20,6 +20,8 @@ import math
 from threading import Lock
 from typing import Iterable
 
+from ..protocol import SampleTiming
+
 
 class FeedbackHistoryError(RuntimeError):
     """The requested calibration feedback history is no longer available."""
@@ -34,6 +36,8 @@ class FeedbackFrame:
     received_at: float
     sequence: int
     batch: int | None = None
+    timing: SampleTiming | None = None
+    motor_times_us: tuple[int | None, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,11 +62,14 @@ class TimestampedFeedbackHistory:
         self._discarded_through = 0
 
     def record(self, kind: str, p4_time_ms: int | None, values: Iterable[int],
-               valid_mask: int, received_at: float, *, batch: int | None = None) -> FeedbackFrame:
+               valid_mask: int, received_at: float, *, batch: int | None = None,
+               timing: SampleTiming | None = None,
+               motor_times_us: tuple[int | None, ...] = ()) -> FeedbackFrame:
         if kind not in ("encoder_raw", "servo_abs", "tactile_summary", "tactile_pressure"):
             raise ValueError(f"unsupported feedback kind: {kind}")
         timestamp = None if p4_time_ms is None else int(p4_time_ms)
-        if kind != "tactile_pressure" and (timestamp is None or not 0 <= timestamp <= 0xFFFFFFFF):
+        if ((timestamp is None and kind not in ("tactile_pressure", "tactile_summary"))
+                or (timestamp is not None and not 0 <= timestamp <= 0xFFFFFFFF)):
             raise ValueError("P4 feedback time must be uint32 milliseconds")
         positions = tuple(int(value) for value in values)
         mask = int(valid_mask)
@@ -77,10 +84,16 @@ class TimestampedFeedbackHistory:
             # An invalid packet, or corrected values at the same P4 timestamp,
             # is a distinct event. Only an identical re-transmission is skipped.
             if (timestamp is not None and previous is not None and previous.p4_time_ms == timestamp
-                    and previous.values == positions and previous.valid_mask == mask and previous.batch == batch):
+                    and previous.values == positions and previous.valid_mask == mask and previous.batch == batch
+                    and previous.motor_times_us == motor_times_us
+                    and (previous.timing is timing or
+                         (previous.timing is not None and timing is not None
+                          and previous.timing.p4_us == timing.p4_us
+                          and previous.timing.s3_us == timing.s3_us and previous.timing.cycle == timing.cycle))):
                 return previous
             self._sequence += 1
-            frame = FeedbackFrame(kind, timestamp, positions, mask, arrival, self._sequence, batch)
+            frame = FeedbackFrame(kind, timestamp, positions, mask, arrival, self._sequence, batch,
+                                  timing, tuple(motor_times_us))
             if len(self._frames) == self._max_frames:
                 self._discarded_through = self._frames.popleft().sequence
             self._frames.append(frame)

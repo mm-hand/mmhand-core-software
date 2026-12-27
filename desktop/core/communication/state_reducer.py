@@ -37,6 +37,12 @@ from ..protocol import (
     CMD_STOP,
     ENCODER_COUNT,
     MOTOR_COUNT,
+    PACKET_TYPE_ENCODER_RAW,
+    PACKET_TYPE_SENSOR,
+    PACKET_TYPE_SERVO_POSITION,
+    PACKET_TYPE_SERVO_TELEM,
+    PACKET_TYPE_TACTILE,
+    PACKET_TYPE_TACTILE_FULL,
     PROTO_ACK_STATUS_OK,
     PROTO_ACK_STATUS_CONTRACT_MISMATCH,
     PROTO_ACK_STATUS_QUEUED,
@@ -76,11 +82,14 @@ from ..protocol import (
     parse_tactile_full_fragment,
     parse_tactile_packet,
     parse_task_diag_packet,
+    split_sample_timing,
 )
 from .ack_tracker import AckTracker
+from .clock_sync import ClockSync
 from .event_channel import EventChannel
 from .feedback_history import TimestampedFeedbackHistory
 from .packet_router import P4PacketRouter
+from .tactile_clock import TactileSummaryWindow
 
 
 ModelFinalizer = Callable[[HandModel], None]
@@ -157,6 +166,11 @@ class StateReducer:
         # 高频原始反馈按协议包逐帧留存，不能从批次末尾的 HandModel 反推历史。
         # UI 快照仍保持 latest-value；需要时间对齐的业务显式读取此独立历史。
         self.feedback_history = TimestampedFeedbackHistory()
+        self.clock = ClockSync()
+        self.clock_mapping = None
+        self.tactile_window = TactileSummaryWindow()
+        self._summary_forces = ()
+        self.tactile_full_records = []
         self.tactile_zero_result = None
         # 只有 SYSTEM_STATUS 的包尾时间是当前设备时钟；raw/ABS 保留采集
         # 时间，历史诊断也可回放旧 timestamp，不能拿它们判断设备重启。
@@ -186,6 +200,11 @@ class StateReducer:
         self._last_model = None
         self._last_publish_monotonic = 0.0
         self.feedback_history.reset()
+        self.clock.reset()
+        self.clock_mapping = None
+        self.tactile_window = TactileSummaryWindow()
+        self._summary_forces = ()
+        self.tactile_full_records = []
         self.tactile_zero_result = None
         self._feedback_status_clock_ms = None
         self._task_runtime_window_sequence = None
@@ -193,7 +212,7 @@ class StateReducer:
         self._task_runtime_dropped_windows = 0
         self._control_parts.clear()
 
-    def begin(self) -> tuple[HandModel, float]:
+    def begin(self, received_at=None) -> tuple[HandModel, float]:
         """返回本批数据归并用的常驻工作模型，不做整模型拷贝。"""
         working = self._working
         if working is None:
@@ -204,7 +223,7 @@ class StateReducer:
                 # 正常在线路径的工作模型常驻，begin 不再复制。
                 working.copy_state_from(previous)
             self._working = working
-        host_received_at = time.time()
+        host_received_at = time.time() if received_at is None else received_at
         working.host_rx_time = host_received_at
         return working, host_received_at
 
@@ -238,7 +257,7 @@ class StateReducer:
         self._last_model = snapshot
         return snapshot
 
-    def process_packets(self, owner, packets: list[tuple]) -> Optional[HandModel]:
+    def process_packets(self, owner, packets: list[tuple], *, received_at=None, received_us=None) -> Optional[HandModel]:
         """归并一批 P4 包。
 
         ``owner`` 是暂时保留的兼容钩子，只提供日志、触觉重组和动态 parser。
@@ -248,7 +267,10 @@ class StateReducer:
             raise RuntimeError("StateReducer requires packet router and ACK tracker")
         if packets:
             owner._heartbeat_enabled = True
-        model, _host_received_at = self.begin()
+        model, _host_received_at = self.begin(received_at)
+        self.tactile_full_records = []
+        self.clock_mapping = self.clock.mapping(time.perf_counter_ns() // 1000 if received_us is None else received_us)
+        model.clock_rtt_us = self.clock_mapping.rtt_us if self.clock_mapping is not None else None
         emitted = False
         publish_now = False
 
@@ -274,9 +296,19 @@ class StateReducer:
             publish_now=publish_now,
         )
 
+    def _sample(self, kind, payload, stamp):
+        data, timing = split_sample_timing(kind, payload, clock=self.clock_mapping, packet_p4_ms=stamp)
+        if timing is not None and timing.p4_us is not None:
+            stamp = (timing.p4_us // 1000) & 0xFFFFFFFF
+        elif timing is not None and kind in (PACKET_TYPE_TACTILE, PACKET_TYPE_TACTILE_FULL):
+            # 未同步的触觉包只保留包尾接收时间，不把它当作采样时间。
+            stamp = None
+        return data, timing, stamp
+
     def _apply_sensor(self, owner, model, payload, packet_p4_time_ms, _host_received_at):
         """Apply one sensor packet within the RX batch boundary."""
         emitted = False
+        payload, timing, stamp = self._sample(PACKET_TYPE_SENSOR, payload, packet_p4_time_ms)
         angles, errors, _ = parse_sensor_packet(payload)
         if angles:
             for i in range(min(ENCODER_COUNT, len(angles), len(model.encoders))):
@@ -305,13 +337,15 @@ class StateReducer:
             model.has_sensor_data = True
             model.encoder_mapped_last_rx_ts = _host_received_at
             model.monotonic_received['encoder_mapped_last_rx_ts'] = time.monotonic()
-            model.encoder_mapped_p4_time_ms = int(packet_p4_time_ms or 0)
+            model.encoder_mapped_timing = timing
+            model.encoder_mapped_p4_time_ms = int(stamp or 0)
             emitted = True
         return emitted
 
     def _apply_encoder_raw(self, owner, model, payload, packet_p4_time_ms, _host_received_at):
         """Apply one encoder_raw packet within the RX batch boundary."""
         emitted = False
+        payload, timing, stamp = self._sample(PACKET_TYPE_ENCODER_RAW, payload, packet_p4_time_ms)
         raw_values, errors, faults = parse_sensor_packet(payload)
         if raw_values:
             for i in range(min(ENCODER_COUNT, len(raw_values), len(model.encoders))):
@@ -322,8 +356,9 @@ class StateReducer:
                     model.encoders[i].raw_sensor = raw_values[i]
                 model.encoders[i].error = raw_error
             model.has_encoder_raw_data = True
-            model.encoder_raw_p4_time_ms = int(packet_p4_time_ms or 0)
-            model.encoder_raw_last_rx_ts = time.time()
+            model.encoder_raw_timing = timing
+            model.encoder_raw_p4_time_ms = int(stamp or 0)
+            model.encoder_raw_last_rx_ts = _host_received_at
             model.monotonic_received['encoder_raw_last_rx_ts'] = time.monotonic()
             valid_mask = sum(
                 1 << index
@@ -341,17 +376,21 @@ class StateReducer:
                 valid_mask = 0
             if model.has_encoder_health_status:
                 valid_mask &= ~int(model.encoder_fault_bitmap)
-            if packet_p4_time_ms is not None:
+            if timing is not None and timing.p4_us is None:
+                # v12 未同步时，CAN 收包时间只能用于标记断点，不能参与拟合。
+                valid_mask = 0
+            if stamp is not None:
                 self.feedback_history.record(
-                    "encoder_raw", int(packet_p4_time_ms),
+                    "encoder_raw", int(stamp),
                     tuple(int(value) for value in raw_values),
-                    valid_mask, model.encoder_raw_last_rx_ts,
+                    valid_mask, model.encoder_raw_last_rx_ts, timing=timing,
                 )
             emitted = True
         return emitted
 
     def _apply_servo_position(self, owner, model, payload, packet_p4_time_ms, _host_received_at):
         """Apply the motor's native signed ABS feedback."""
+        payload, timing, stamp = self._sample(PACKET_TYPE_SERVO_POSITION, payload, packet_p4_time_ms)
         parsed = parse_servo_position_packet(payload)
         if parsed is None:
             return False
@@ -359,9 +398,10 @@ class StateReducer:
         for i in range(min(MOTOR_COUNT, len(angles))):
             model.servo_angles[i] = int(angles[i])
         # 使用位置帧自身的 P4 时间戳。
-        if packet_p4_time_ms is not None:
-            model.servo_feedback_p4_time_ms = int(packet_p4_time_ms)
-        model.servo_abs_last_rx_ts = time.time()
+        model.servo_feedback_timing = timing
+        if stamp is not None:
+            model.servo_feedback_p4_time_ms = int(stamp)
+        model.servo_abs_last_rx_ts = _host_received_at
         model.monotonic_received['servo_abs_last_rx_ts'] = time.monotonic()
         model.has_servo_angle_data = True
         # ABS 没有单路有效位。尚无权威在线状态时，不能把占位 ABS 当成可信反馈。
@@ -371,11 +411,17 @@ class StateReducer:
             & ((1 << min(MOTOR_COUNT, len(angles))) - 1)
             if model.has_connectivity_status else 0
         )
-        if packet_p4_time_ms is not None:
+        motor_times = ()
+        if timing is not None:
+            # 路由可能热插拔改变，按本帧收到时的路由保存。
+            if model.has_servo_route_status:
+                motor_times = tuple(timing.fresh_bus_us(bus) for bus in model.servo_route_bus)
+            valid_mask &= sum(1 << i for i, t in enumerate(motor_times) if t is not None)
+        if stamp is not None:
             self.feedback_history.record(
-                "servo_abs", int(packet_p4_time_ms),
+                "servo_abs", int(stamp),
                 tuple(int(value) for value in angles),
-                valid_mask, model.servo_abs_last_rx_ts,
+                valid_mask, model.servo_abs_last_rx_ts, timing=timing, motor_times_us=motor_times,
             )
         return True
 
@@ -447,6 +493,7 @@ class StateReducer:
     def _apply_servo_telemetry(self, owner, model, payload, packet_p4_time_ms, _host_received_at):
         """Apply one servo_telemetry packet within the RX batch boundary."""
         emitted = False
+        payload, timing, stamp = self._sample(PACKET_TYPE_SERVO_TELEM, payload, packet_p4_time_ms)
         parsed = parse_servo_telem_packet(payload)
         if parsed is not None:
             speeds, loads, currents, volts, temps = parsed
@@ -456,8 +503,9 @@ class StateReducer:
                 model.servo_current[i] = int(currents[i])
                 model.servo_voltage[i] = int(volts[i])
                 model.servo_temperature[i] = int(temps[i])
-            model.servo_telem_p4_time_ms = int(packet_p4_time_ms or 0)
-            model.servo_telem_last_rx_ts = time.time()
+            model.servo_telem_timing = timing
+            model.servo_telem_p4_time_ms = int(stamp or 0)
+            model.servo_telem_last_rx_ts = _host_received_at
             model.monotonic_received['servo_telem_last_rx_ts'] = time.monotonic()
             emitted = True
         return emitted
@@ -498,6 +546,15 @@ class StateReducer:
                         # 撤销旧 epoch，不能跨自主重启拼接位置曲线。
                         # uint32 的正常自然回卷 signed_delta 仍为正。
                         self.feedback_history.reset()
+                        self.clock.reset()
+                        self.clock_mapping = None
+                        self.tactile_window = TactileSummaryWindow()
+                        self._summary_forces = ()
+                        owner._reset_tactile_full_reassembly()
+                        owner._last_tactile_summary_seq = None
+                        owner._last_tactile_summary_groups = None
+                        owner._last_tactile_full_ts = 0.0
+                        model.clear_sample_times()
                 self._feedback_status_clock_ms = status_clock_ms
             (
                 system_state,
@@ -814,6 +871,14 @@ class StateReducer:
             model.control_trace_encoder_timestamp_ms = int(
                 parsed["encoder_timestamp_ms"]
             )
+            samples = {key: parsed[key] for key in (
+                "encoder_s3_us", "encoder_p4_us", "can_rtt_us", "servo_p4_us") if key in parsed}
+            if self.clock_mapping is not None:
+                for name in ("encoder", "servo"):
+                    stamp = samples.get(f"{name}_p4_us")
+                    if stamp is not None:
+                        samples[f"{name}_host_unix_us"] = self.clock_mapping.unix_us(stamp)
+            model.control_trace_sample_times = samples
             model.control_trace_active_joint_mask = int(
                 parsed["active_joint_mask"]
             )
@@ -828,7 +893,7 @@ class StateReducer:
             model.control_trace_motor_command_abs = list(
                 parsed["motor_command_abs"]
             )
-            model.control_trace_last_rx_ts = time.time()
+            model.control_trace_last_rx_ts = _host_received_at
             model.monotonic_received['control_trace_last_rx_ts'] = time.monotonic()
             emitted = True
         return emitted
@@ -887,20 +952,24 @@ class StateReducer:
     def _apply_tactile_summary(self, owner, model, payload, packet_p4_time_ms, _host_received_at):
         """Apply one tactile_summary packet within the RX batch boundary."""
         emitted = False
+        payload, timing, stamp = self._sample(PACKET_TYPE_TACTILE, payload, packet_p4_time_ms)
         parsed = parse_tactile_packet(payload)
         if parsed is not None:
             _seq, groups, module_valid_mask = parsed
-            now = time.time()
-            if packet_p4_time_ms is not None:
+            self.tactile_window.add(payload, timing)
+            owner._check_tactile_epoch(model, timing)
+            now = _host_received_at
+            self._summary_forces = tuple(axis for finger in groups for module in finger for axis in module)
+            if stamp is not None or timing is not None:
                 self.feedback_history.record(
-                    "tactile_summary", packet_p4_time_ms,
-                    (axis for finger in groups for module in finger for axis in module),
-                    module_valid_mask, now, batch=int(_seq),
-                )
+                    "tactile_summary", stamp, self._summary_forces, module_valid_mask, now,
+                    batch=int(_seq), timing=timing)
             stable_groups = owner._stabilize_tactile_groups(groups)
             owner._last_tactile_summary_groups = stable_groups
             owner._last_tactile_summary_seq = int(_seq)
             model.tactile_summary_seq = int(_seq)
+            model.tactile_summary_timing = timing
+            model.monotonic_received['tactile_summary_last_rx_ts'] = time.monotonic()
             model.tactile_source = TACTILE_SOURCE_P4_CAN_RELAY
             model.tactile_module_valid_mask = int(module_valid_mask)
             model.tactile_online = True
@@ -935,6 +1004,7 @@ class StateReducer:
     def _apply_tactile_full(self, owner, model, payload, packet_p4_time_ms, _host_received_at):
         """Apply one tactile_full packet within the RX batch boundary."""
         emitted = False
+        payload, timing, stamp = self._sample(PACKET_TYPE_TACTILE_FULL, payload, packet_p4_time_ms)
         parsed = parse_tactile_full_fragment(payload)
         if parsed is not None:
             seq, frag_idx, frag_count, chunk, summary_seq, full_crc = parsed
@@ -945,6 +1015,8 @@ class StateReducer:
                 chunk,
                 summary_seq,
                 full_crc,
+                timing,
+                model.tactile_summary_timing,
             )
             if accepted is not None:
                 raw, accepted_summary_seq, accepted_crc = accepted
@@ -956,6 +1028,12 @@ class StateReducer:
                     model.tactile_full_seq_mismatches = owner._tactile_full_seq_mismatches
                     emitted = True
                     return emitted
+                self.tactile_full_records.append((accepted_summary_seq, timing, raw,
+                                                  model.tactile_module_valid_mask, accepted_crc))
+                self.feedback_history.record(
+                    "tactile_pressure", stamp, self._summary_forces + tuple(raw[2::3]),
+                    model.tactile_module_valid_mask, _host_received_at, batch=accepted_summary_seq,
+                    timing=timing)
                 model.tactile_data = owner._build_tactile_fingers_from_full(
                     raw,
                     owner._last_tactile_summary_groups,
@@ -963,8 +1041,10 @@ class StateReducer:
                 model.tactile_source = TACTILE_SOURCE_P4_CAN_RELAY
                 model.tactile_data_level = TACTILE_DATA_LEVEL_FULL
                 model.tactile_online = True
-                model.tactile_last_rx_ts = time.time()
+                model.tactile_last_rx_ts = _host_received_at
                 model.monotonic_received['tactile_last_rx_ts'] = time.monotonic()
+                model.tactile_full_timing = timing
+                model.monotonic_received['tactile_full_last_rx_ts'] = time.monotonic()
                 model.tactile_full_seq = int(seq)
                 model.tactile_full_summary_seq = (
                     int(accepted_summary_seq)
@@ -1016,6 +1096,12 @@ class StateReducer:
                 owner._protocol_compatible = False
                 owner._heartbeat_enabled = False
                 model.protocol_compatible = False
+            if ((ack_cmd == CMD_PROTOCOL_HELLO and int(status) != PROTO_ACK_STATUS_OK)
+                    or int(status) == PROTO_ACK_STATUS_CONTRACT_MISMATCH):
+                self.clock.reset()
+                self.tactile_window = TactileSummaryWindow()
+                self.clock_mapping = None
+                model.clock_rtt_us = None
             model.proto_ack_p4_time_ms = int(packet_p4_time_ms or 0)
             if ack_cmd == CMD_RESET and status in (
                 PROTO_ACK_STATUS_OK, PROTO_ACK_STATUS_QUEUED

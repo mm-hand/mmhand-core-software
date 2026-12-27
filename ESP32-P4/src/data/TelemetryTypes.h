@@ -6,6 +6,7 @@
 #define MMHAND_TELEMETRY_TYPES_H
 
 #include "../config/DimensionsConfig.h"
+#include "JointTypes.h"
 #include <stdint.h>
 
 struct TactileZeroResult {
@@ -24,6 +25,7 @@ struct RemoteTactileData_t {
     uint32_t fullTimestamp;                  ///< 全量帧完成接收时间。
     bool isValid;                            ///< 汇总帧至少完整接收一次。
     bool fullValid;                          ///< 全量帧至少完整接收一次。
+    S3SampleTime_t sampleTime;               ///< 同一批次摘要、全量共用扫描起点。
 };
 
 #endif // MMHAND_TELEMETRY_TYPES_H

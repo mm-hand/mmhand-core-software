@@ -6,6 +6,29 @@ from unittest.mock import Mock
 import pytest
 
 from desktop.core.data_models import HandModel
+from desktop.core.protocol import SampleTiming
+
+
+def test_sample_clocks_report_each_link_only_while_aligned_and_fresh(hand):
+    state = hand._controller.current_state
+    state.can_link_online = True
+    state.encoder_raw_timing = SampleTiming(p4_us=None, s3_us=100)
+    sample = hand.application_snapshot()['diagnostics']['sample_clocks']
+    assert not sample['can_synced'] and not sample['usb_synced']
+    assert sample['samples']['raw']['s3_us'] == 100
+    state.clock_rtt_us = 800
+    state.encoder_raw_timing = SampleTiming(p4_us=90, s3_us=100, can_rtt_us=300, host_unix_us=500)
+    sample = hand.application_snapshot()['diagnostics']['sample_clocks']
+    assert sample['can_synced'] and sample['can_rtt_us'] == 300
+    assert sample['usb_synced'] and sample['usb_rtt_us'] == 800
+    assert sample['samples']['raw']['host_unix_us'] == 500
+    state.clock_rtt_us = None
+    sample = hand.application_snapshot()['diagnostics']['sample_clocks']
+    assert sample['can_synced'] and not sample['usb_synced']
+    assert sample['samples']['raw']['host_unix_us'] is None
+    state.monotonic_received['encoder_raw_last_rx_ts'] -= 1
+    sample = hand.application_snapshot()['diagnostics']['sample_clocks']
+    assert not sample['can_synced'] and 'raw' not in sample['samples']
 
 def test_p4_connection_age_uses_recent_packets_not_slow_system_status(hand):
     state = hand._controller.current_state

@@ -13,8 +13,8 @@ static const uint8_t kProductFingerprintSchemaVersion = 2;
 static const uint32_t kProductControlModelCrc = 0xEF7805AEUL;
 static const uint32_t kProductVisualModelCrc = 0xD5CA466DUL;
 static const uint32_t kProductHardwareMapCrc = 0xCC2DB96DUL;
-static const uint32_t kProductParameterCrc = 0xBBD848D0UL;
-static const uint32_t kProductFirmwareSourceCrc = 0xDF9713D6UL;
+static const uint32_t kProductParameterCrc = 0xBD1BD62CUL;
+static const uint32_t kProductFirmwareSourceCrc = 0x9A67A07CUL;
 static const uint32_t kProductStructureCommitCrc = 0xDF6D97B2UL;
 
 #endif // PRODUCT_FINGERPRINT_GENERATED_H

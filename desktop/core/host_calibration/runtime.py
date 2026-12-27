@@ -222,8 +222,13 @@ class HostCalibrationIO:
         return self._state().direct_target_status
 
     def encoder_raw(self, joint):
-        state = self._state()
+        return self._encoder_raw_from_state(self._state(), joint)
+
+    def _encoder_raw_from_state(self, state, joint):
         bit = 1 << joint
+        timing = getattr(state, 'encoder_raw_timing', None)
+        if timing is not None and timing.p4_us is None:
+            return None
         age = self._age(state, getattr(state, 'encoder_raw_p4_time_ms', 0),
                         state.received_at('encoder_raw_last_rx_ts'))
         if (not state.has_encoder_raw_data or age > kEncoderTrustedSampleMaxAgeMs
@@ -499,11 +504,7 @@ class HostCalibrationIO:
         mask = sum(1 << m for m in joint_motors(aa))
         if (not self._fresh_feedback(state, mask) or mask & ~state.servo_route_controllable_bitmap
                 or mask & state.servo_route_conflict_bitmap
-                or not state.has_encoder_raw_data or not state.can_link_online
-                or not state.encoder_online_bitmap & (1 << aa)
-                or state.encoder_fault_bitmap & (1 << aa) or state.encoders[aa].raw_error
-                or self._age(state, state.encoder_raw_p4_time_ms,
-                             state.received_at('encoder_raw_last_rx_ts')) > kEncoderTrustedSampleMaxAgeMs):
+                or self._encoder_raw_from_state(state, aa) is None):
             raise ValueError('AA feedback is stale, offline or untrusted')
         mapped = map_manual_scaled_encoder_to_urdf(
             self, aa, result, state.encoders[aa].raw_sensor)

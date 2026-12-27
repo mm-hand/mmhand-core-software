@@ -59,6 +59,26 @@ def test_every_native_page_builds_and_refreshes_unknown_feedback(page, name):
     assert client.elements
 
 
+def test_diagnostics_sample_clocks_keep_raw_time_and_clear_unavailable_conversions(page):
+    hand, client = page
+    refresh = diagnostics.build(hand, Mock())
+    snapshot = hand.application_snapshot()
+    clocks = snapshot['diagnostics']['sample_clocks']
+    clocks['samples']['raw'] = dict(s3_us=123, p4_us=456, host_unix_us=789)
+    clocks.update(can_synced=True, can_rtt_us=25, usb_synced=True, usb_rtt_us=48)
+    refresh(snapshot)
+    table = next(item for item in client.elements.values()
+                 if isinstance(item, ui.table) and item.rows and item.rows[0].get('source') == 'Raw encoders')
+    assert table.rows[0]['host_unix_us'] == '789'
+    clocks.update(can_synced=False, usb_synced=False)
+    clocks['samples']['raw'] = dict(s3_us=456)
+    refresh(snapshot)
+    assert table.rows[0]['s3_us'] == '456' and table.rows[0]['p4_us'] == '—'
+    assert table.rows[0]['host_unix_us'] == '—'
+    assert any(isinstance(item, ui.label) and item.text.count('Not synced') == 2
+               for item in client.elements.values())
+
+
 def test_renumber_scan_buttons_and_new_id_for_253(page, monkeypatch):
     hand, client = page
     request = Mock()

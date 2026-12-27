@@ -1,9 +1,36 @@
 # MM-Hand NiceGUI UI
 
-Launch from the repository root with `python run.py --no-ros2`, then open `http://127.0.0.1:8080`.
-If port 8080 is occupied, the app automatically serves on the next free port
-and prints the chosen port. Omit `--no-ros2` when the ROS2 environment is
-available.
+See [P4/S3 sampling clocks](../../docs/debug/sample-time-alignment.zh.md) to check timestamps for joint angles, servos and tactile feedback.
+
+## Install and run
+
+Run these commands from the repository root in Windows PowerShell. CI uses
+Python 3.12. Create the virtual environment once and repeat the install step
+when `desktop/requirements.txt` changes.
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r desktop\requirements.txt
+.\.venv\Scripts\python.exe -m pip check
+.\.venv\Scripts\python.exe run.py --no-ros2
+```
+
+For subsequent launches, run just the last command. In an activated environment
+use `python run.py --no-ros2`. Open `http://127.0.0.1:8080` or the next free
+port printed by the app. Press Ctrl+C in the terminal to stop the server.
+
+For ROS 2 input, use a Python environment with the desktop requirements and
+the ROS 2 packages `rclpy` and `std_msgs` available, then run `python run.py`.
+
+To run the desktop tests, install `requirements-test.txt` in the same environment.
+It includes the runtime dependencies.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-test.txt
+.\.venv\Scripts\python.exe -m pytest -q tests\desktop
+```
+
+## Console layout
 
 `browser_view.py` builds the fixed connection bar, status bar, four main tabs with subpages, dialogs
 and System Log. `web/` has one ordinary build/refresh module per page, and

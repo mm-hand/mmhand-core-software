@@ -28,7 +28,19 @@ constexpr uint8_t kTactileDiagDecimation = 30;
 constexpr uint8_t kTactileFullMagic0 = 'T';
 constexpr uint8_t kTactileFullMagic1 = '2';
 // 256字节串口缓冲中为帧头、元数据和尾字节预留空间。
-constexpr size_t kTactileFullSerialChunkBytes = 240;
+constexpr size_t kTactileFullSerialChunkBytes = 219;  // 与 P4 的 T2 分片保持一致
+constexpr size_t kSampleBytes = 8 + 8 + 4;
+static_assert(4 + 9 + kTactileFullSerialChunkBytes + kSampleBytes <= 256);
+constexpr size_t kFragments = (TACTILE_FULL_BYTES + kTactileFullSerialChunkBytes - 1) /
+                              kTactileFullSerialChunkBytes;
+constexpr size_t kSummaryFrameBytes = 4 + 1 + TACTILE_SUMMARY_BYTES + 2 + kSampleBytes;
+constexpr size_t kFullFrameBytes = TACTILE_FULL_BYTES + kFragments * (4 + 9 + kSampleBytes);
+
+void appendSampleTime(uint8_t* buffer, size_t& idx, const TactileData& data) {
+    for (int shift = 56; shift >= 0; shift -= 8) buffer[idx++] = uint8_t(data.sampleUs >> shift);
+    for (int shift = 56; shift >= 0; shift -= 8) buffer[idx++] = uint8_t(data.sampleP4Us >> shift);
+    for (int shift = 24; shift >= 0; shift -= 8) buffer[idx++] = uint8_t(data.rttUs >> shift);
+}
 
 /** @brief 取三轴绝对幅值最大值；X/Y按有符号值解释，Z按无符号压力解释。 */
 uint8_t axisMagnitude(const uint8_t* axes) {
@@ -119,11 +131,10 @@ void flattenTactileFull(const TactileData& data, uint8_t* out, size_t outLen) {
 }
 
 /** @brief 通过S3调试串口发送摘要、序号和15位模块有效位图。 */
-void sendSerialTactileSummary(const TactileData& data, uint8_t seq, uint16_t moduleValidMask) {
+size_t encodeSerialTactileSummary(uint8_t* buffer, const TactileData& data, uint8_t seq, uint16_t moduleValidMask) {
     uint8_t payload[TACTILE_SUMMARY_BYTES] = {0};
     flattenTactileSummary(data, payload, sizeof(payload));
 
-    uint8_t buffer[2 + 1 + 1 + TACTILE_SUMMARY_BYTES + 2 + 1] = {0};
     size_t idx = 0;
     buffer[idx++] = kProtocolHeader;
     buffer[idx++] = 0;
@@ -134,30 +145,29 @@ void sendSerialTactileSummary(const TactileData& data, uint8_t seq, uint16_t mod
     // 与CAN/P4摘要保持同一布局，避免直连S3和P4中继出现两套解析规则。
     buffer[idx++] = (uint8_t)(moduleValidMask >> 8);
     buffer[idx++] = (uint8_t)(moduleValidMask & 0xFF);
+    appendSampleTime(buffer, idx, data);
     buffer[idx++] = kProtocolTail;
     buffer[1] = (uint8_t)(idx - 2);
-    Serial.write(buffer, idx);
+    return idx;
 }
 
 /**
- * @brief 将1530字节全量触觉数据按240字节分片，通过S3调试串口发送。
- * @note [待确认是否保留] 当前无独立开关且每33ms发送一次，会与文本Serial日志混在同一串口。
+ * @brief 1530 字节全量触觉分 7 片发送，每片携带同一批采样时刻。
  */
-void sendSerialTactileFullDump(const TactileData& data, uint8_t seq) {
+size_t encodeSerialTactileFullDump(uint8_t* output, const TactileData& data, uint8_t seq) {
     uint8_t raw[TACTILE_FULL_BYTES] = {0};
     flattenTactileFull(data, raw, sizeof(raw));
 
-    const uint8_t fragCount = (uint8_t)((TACTILE_FULL_BYTES + kTactileFullSerialChunkBytes - 1) /
-                                        kTactileFullSerialChunkBytes);
+    size_t written = 0;
     const uint16_t fullCrc = crc16Ccitt(raw, sizeof(raw));
-    for (uint8_t fragIdx = 0; fragIdx < fragCount; fragIdx++) {
+    for (uint8_t fragIdx = 0; fragIdx < kFragments; fragIdx++) {
         const size_t offset = (size_t)fragIdx * kTactileFullSerialChunkBytes;
         const size_t remaining = TACTILE_FULL_BYTES - offset;
         const uint8_t chunkLen = (uint8_t)((remaining > kTactileFullSerialChunkBytes)
             ? kTactileFullSerialChunkBytes
             : remaining);
 
-        uint8_t buffer[256] = {0};
+        uint8_t* buffer = output + written;
         size_t idx = 0;
         buffer[idx++] = kProtocolHeader;
         buffer[idx++] = 0;
@@ -168,27 +178,29 @@ void sendSerialTactileFullDump(const TactileData& data, uint8_t seq) {
         buffer[idx++] = seq;
         buffer[idx++] = seq;
         buffer[idx++] = fragIdx;
-        buffer[idx++] = fragCount;
+        buffer[idx++] = kFragments;
         buffer[idx++] = chunkLen;
         buffer[idx++] = (uint8_t)(fullCrc & 0xFF);
         buffer[idx++] = (uint8_t)((fullCrc >> 8) & 0xFF);
         memcpy(buffer + idx, raw + offset, chunkLen);
         idx += chunkLen;
+        appendSampleTime(buffer, idx, data);
         buffer[idx++] = kProtocolTail;
         buffer[1] = (uint8_t)(idx - 2);
-        Serial.write(buffer, idx);
+        written += idx;
     }
+    return written;
 }
 
 /** @brief 低频发送分模块SPI诊断；新包号保证旧上位机可直接忽略。 */
-void sendSerialTactileDiagnostics(const TactileReadDiag& diag) {
+size_t encodeSerialTactileDiagnostics(uint8_t* buffer, const TactileReadDiag& diag) {
     constexpr size_t kMaskCount = 8;
     constexpr size_t kCounterArrayCount = 4;
     constexpr size_t kReasonArrayCount = 3;
     constexpr size_t kPayloadBytes = 1 + 4 + kMaskCount * 2 +
         kCounterArrayCount * TACTILE_MODULE_NUM * 2 +
         kReasonArrayCount * TACTILE_MODULE_NUM;
-    uint8_t buffer[2 + 1 + kPayloadBytes + 1] = {0};
+    static_assert(4 + kPayloadBytes <= 256);
     size_t idx = 0;
     buffer[idx++] = kProtocolHeader;
     buffer[idx++] = 0;
@@ -230,7 +242,7 @@ void sendSerialTactileDiagnostics(const TactileReadDiag& diag) {
     idx += TACTILE_MODULE_NUM;
     buffer[idx++] = kProtocolTail;
     buffer[1] = (uint8_t)(idx - 2);
-    Serial.write(buffer, idx);
+    return idx;
 }
 } // namespace
 
@@ -267,7 +279,8 @@ void Task_Tactile(void* pvParameters) {
             }
         }
         tactile.update();
-        const TactileData data = tactile.getData();
+        TactileData data = tactile.getData();
+        twaiBus.alignTactile(data);
         const TactileReadDiag diag = tactile.getDiagnostics();
 
 #if ENABLE_TACTILE_CAN_RELAY
@@ -290,8 +303,10 @@ void Task_Tactile(void* pvParameters) {
         const uint8_t tactileSeq = tactileSeqCounter++;
 #endif
 
-        // [待确认是否保留] 即使P4通过CAN转发，S3仍会额外从Serial直接发送一份摘要。
-        sendSerialTactileSummary(data, tactileSeq, diag.summaryOkMask);
+        // 同一轮只触发一次 HWCDC 发送，避免连续刷新 USB FIFO 破坏首个 T2 分片。
+        // 此静态缓冲仅由本任务使用，不占用采样任务栈。
+        static uint8_t serialBatch[kSummaryFrameBytes + kFullFrameBytes + 256];
+        size_t used = encodeSerialTactileSummary(serialBatch, data, tactileSeq, diag.summaryOkMask);
         if (activeZeroToken) {
             uint16_t nearZero = 0;
             for (uint8_t finger = 0; finger < TACTILE_GROUP_NUM; ++finger) {
@@ -318,13 +333,16 @@ void Task_Tactile(void* pvParameters) {
             twaiBus.sendTactileFullDump(data, tactileSeq);
 #endif
             // S3串口全量上报不受ENABLE_TACTILE_CAN_FULL_DUMP控制。
-            sendSerialTactileFullDump(data, tactileSeq);
+            used += encodeSerialTactileFullDump(serialBatch + used, data, tactileSeq);
         }
 
         static uint8_t diagDecimator = 0;
         if (++diagDecimator >= kTactileDiagDecimation) {
             diagDecimator = 0;
-            sendSerialTactileDiagnostics(diag);
+            used += encodeSerialTactileDiagnostics(serialBatch + used, diag);
+        }
+        if (Serial && Serial.availableForWrite() >= int(used)) {
+            Serial.write(serialBatch, used);
         }
 
         static uint32_t lastPrint = 0;

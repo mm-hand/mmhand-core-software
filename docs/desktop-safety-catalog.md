@@ -176,20 +176,20 @@ are not listed. f-string messages are templates.
 
 | Line | Message | Issue |
 | --- | --- | --- |
-| 293 | invalid encoder count | HOST_ACTION_FAILED ⚠ fallback |
-| 298 | joint angle limit conflicts with the allowed k/b range | HOST_ACTION_FAILED ⚠ fallback |
+| 307 | invalid encoder count | HOST_ACTION_FAILED ⚠ fallback |
+| 312 | joint angle limit conflicts with the allowed k/b range | HOST_ACTION_FAILED ⚠ fallback |
 
 ## desktop/core/hand_backend.py
 
 | Line | Message | Issue |
 | --- | --- | --- |
-| 569 | ROS2 enable blocked: host calibration is active | HOST_OPERATION_BUSY |
-| 571 | ROS2 enable blocked: device transaction is active | HOST_OPERATION_BUSY |
-| 574 | ROS2 enable blocked: P4 serial is not connected | HOST_OPERATION_BUSY |
-| 578 | ROS2 enable blocked: protocol/model handshake unconfirmed | HOST_RESULT_UNKNOWN |
-| 581 | ROS2 enable blocked: active joint scope is empty | HOST_SELECTION_EMPTY |
-| 618 | ROS2 enable blocked: host calibration is active | HOST_OPERATION_BUSY |
-| 620 | ordinary controller is not enabled; press ENABLE first | HOST_ACTION_FAILED ⚠ fallback |
+| 579 | ROS2 enable blocked: host calibration is active | HOST_OPERATION_BUSY |
+| 581 | ROS2 enable blocked: device transaction is active | HOST_OPERATION_BUSY |
+| 584 | ROS2 enable blocked: P4 serial is not connected | HOST_OPERATION_BUSY |
+| 588 | ROS2 enable blocked: protocol/model handshake unconfirmed | HOST_RESULT_UNKNOWN |
+| 591 | ROS2 enable blocked: active joint scope is empty | HOST_SELECTION_EMPTY |
+| 628 | ROS2 enable blocked: host calibration is active | HOST_OPERATION_BUSY |
+| 630 | ordinary controller is not enabled; press ENABLE first | HOST_ACTION_FAILED ⚠ fallback |
 
 ## desktop/core/host_calibration/finish.py
 
@@ -209,23 +209,23 @@ are not listed. f-string messages are templates.
 | 163 | faults=0x{…}, route conflicts=0x{…} | HOST_ACTION_FAILED ⚠ fallback |
 | 171 | state={…}, owner={…}, token={…}/{…}, result={…} | HOST_ACTION_FAILED ⚠ fallback |
 | 176 | not stopped: state={…}, owner={…} | HOST_ACTION_FAILED ⚠ fallback |
-| 1148 | device or model identity changed before calibration commit | HOST_ACTION_FAILED ⚠ fallback |
-| 1150 | invalid host joint calibration result | HOST_ACTION_FAILED ⚠ fallback |
-| 1153 | mechanical result retained in host diagnostics; LUT build invalid, not uploaded | HOST_ACTION_FAILED ⚠ fallback |
-| 1158 | could not release motion before Manual/LUT commit | HOST_ACTION_FAILED ⚠ fallback |
-| 1162 | Manual writeback failed | HOST_ACTION_FAILED ⚠ fallback |
-| 1165 | joint LUT writeback failed | HOST_ACTION_FAILED ⚠ fallback |
-| 1172 | calibration motor limits incomplete | HOST_ACTION_FAILED ⚠ fallback |
-| 1178 | joint ABS limits writeback failed | HOST_ACTION_FAILED ⚠ fallback |
-| 1181 | calibration cancelled after device writeback | HOST_CANCELLED |
-| 1189 | calibration applied to P4 but trusted native ABS feedback did not return; snapshot not written | HOST_ACTION_FAILED ⚠ fallback |
-| 1198 | calibration applied to P4 but runtime anchor persistence failed; snapshot not written | HOST_ACTION_FAILED ⚠ fallback |
-| 1275 | calibration complete; motion owner release failed | HOST_ACTION_FAILED ⚠ fallback |
-| 1286 | calibration complete; active scope restore failed | HOST_ACTION_FAILED ⚠ fallback |
-| 1288 | calibration complete; P4 preparation failed | HOST_ACTION_FAILED ⚠ fallback |
-| 1291 | calibration complete; Pull Joint into Workspace start failed | HOST_ACTION_FAILED ⚠ fallback |
-| 1294 | calibration complete; Pull Joint into Workspace result timeout | HOST_RESULT_UNKNOWN |
-| 1297 | Pull Joint into Workspace failed | HOST_ACTION_FAILED ⚠ fallback |
+| 1149 | device or model identity changed before calibration commit | HOST_ACTION_FAILED ⚠ fallback |
+| 1151 | invalid host joint calibration result | HOST_ACTION_FAILED ⚠ fallback |
+| 1154 | mechanical result retained in host diagnostics; LUT build invalid, not uploaded | HOST_ACTION_FAILED ⚠ fallback |
+| 1159 | could not release motion before Manual/LUT commit | HOST_ACTION_FAILED ⚠ fallback |
+| 1163 | Manual writeback failed | HOST_ACTION_FAILED ⚠ fallback |
+| 1166 | joint LUT writeback failed | HOST_ACTION_FAILED ⚠ fallback |
+| 1173 | calibration motor limits incomplete | HOST_ACTION_FAILED ⚠ fallback |
+| 1179 | joint ABS limits writeback failed | HOST_ACTION_FAILED ⚠ fallback |
+| 1182 | calibration cancelled after device writeback | HOST_CANCELLED |
+| 1190 | calibration applied to P4 but trusted native ABS feedback did not return; snapshot not written | HOST_ACTION_FAILED ⚠ fallback |
+| 1199 | calibration applied to P4 but runtime anchor persistence failed; snapshot not written | HOST_ACTION_FAILED ⚠ fallback |
+| 1276 | calibration complete; motion owner release failed | HOST_ACTION_FAILED ⚠ fallback |
+| 1287 | calibration complete; active scope restore failed | HOST_ACTION_FAILED ⚠ fallback |
+| 1289 | calibration complete; P4 preparation failed | HOST_ACTION_FAILED ⚠ fallback |
+| 1292 | calibration complete; Pull Joint into Workspace start failed | HOST_ACTION_FAILED ⚠ fallback |
+| 1295 | calibration complete; Pull Joint into Workspace result timeout | HOST_RESULT_UNKNOWN |
+| 1298 | Pull Joint into Workspace failed | HOST_ACTION_FAILED ⚠ fallback |
 
 ## desktop/core/id_actions.py
 

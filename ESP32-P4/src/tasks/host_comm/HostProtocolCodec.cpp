@@ -11,11 +11,33 @@
 
 namespace p4::host {
 
+void appendU64BigEndian(uint8_t* buffer, size_t* idx, uint64_t value)
+{
+    appendU32BigEndian(buffer, idx, uint32_t(value >> 32));
+    appendU32BigEndian(buffer, idx, uint32_t(value));
+}
+
+void appendServoCycle(uint8_t* buffer, size_t* idx, const ServoFeedbackCycleMeta_t& cycle)
+{
+    static_assert(NUM_BUSES == 4, "Host protocol expects four servo buses");
+    appendU32BigEndian(buffer, idx, cycle.sequence);
+    appendU64BigEndian(buffer, idx, cycle.cycleStartedUs);
+    appendU64BigEndian(buffer, idx, cycle.cycleCompletedUs);
+    // 以整轮完成时刻为基准，保留四条总线的微秒精度，遥测帧仍能装入 256 字节。
+    for (uint64_t busUs : cycle.busSampleTimestampUs) {
+        const uint64_t delta = cycle.cycleCompletedUs - busUs;
+        appendU16BigEndian(buffer, idx, busUs && delta < UINT16_MAX ? uint16_t(delta) : UINT16_MAX);
+    }
+    buffer[(*idx)++] = cycle.requestedBusMask;
+    buffer[(*idx)++] = cycle.freshBusMask;
+    buffer[(*idx)++] = cycle.timeoutBusMask;
+}
+
 size_t encodeServoPositionPacket(uint8_t* buffer,
                                  size_t capacity,
                                  const ServoAngleData_t& position)
 {
-    constexpr size_t length = 3U + SERVO_TOTAL_NUM * 4U + 4U + 1U;
+    constexpr size_t length = 3U + SERVO_TOTAL_NUM * 4U + kServoCycleBytes + kP4TimestampBytes + 1U;
     static_assert(length - 2U <= UINT8_MAX,
                   "servo position frame length exceeds wire field");
     if (!buffer || capacity < length) {
@@ -28,6 +50,7 @@ size_t encodeServoPositionPacket(uint8_t* buffer,
     for (uint8_t i = 0; i < SERVO_TOTAL_NUM; ++i) {
         appendI32BigEndian(buffer, &idx, position.servoAngles[i]);
     }
+    appendServoCycle(buffer, &idx, position.cycle);
     appendU32BigEndian(buffer, &idx, position.timestamp);
     buffer[idx++] = PROTOCOL_TAIL;
     return idx;

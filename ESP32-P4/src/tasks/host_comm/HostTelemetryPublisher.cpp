@@ -560,10 +560,20 @@ bool sendJointCalibSnapshotPacket(uint8_t jointIndex)
     return FW_SERIAL_WRITE(buffer, idx) == idx;
 }
 
+static void appendS3SampleTime(uint8_t* buffer, size_t* idx, const S3SampleTime_t& sample)
+{
+    appendU64BigEndian(buffer, idx, sample.s3Us);
+    appendU64BigEndian(buffer, idx, sample.p4Us);
+    appendU32BigEndian(buffer, idx, sample.rttUs);
+}
+
+static constexpr size_t kS3SampleBytes = 2 * 8 + 4;
+static constexpr size_t kAngleFrameBytes = 4 + 2 * ENCODER_TOTAL_NUM + kS3SampleBytes + kP4TimestampBytes;
+
 /** 上报 21 路磁编 raw、有效状态和源快照时间。 */
 bool sendEncoderRawPacket(const RemoteSensorData_t& sensorRaw)
 {
-    uint8_t buffer[68];
+    uint8_t buffer[kAngleFrameBytes];
     size_t idx = 0;
 
     buffer[idx++] = PROTOCOL_HEADER;
@@ -579,7 +589,8 @@ bool sendEncoderRawPacket(const RemoteSensorData_t& sensorRaw)
         buffer[idx++] = (uint8_t)((val >> 8) & 0xFF);
         buffer[idx++] = (uint8_t)(val & 0xFF);
     }
-    // 使用 CAN 接收该批磁编原始数据时记录的 P4 时间，而不是串口发送时间。
+    appendS3SampleTime(buffer, &idx, sensorRaw.sampleTime);
+    // 保留原先的 CAN 收齐时刻，用于独立检查传输延迟。
     appendU32BigEndian(buffer, &idx, sensorRaw.timestamp);
     buffer[idx++] = PROTOCOL_TAIL;
     buffer[1] = (uint8_t)(idx - 2);
@@ -589,7 +600,7 @@ bool sendEncoderRawPacket(const RemoteSensorData_t& sensorRaw)
 /** 上报 21 路映射角；角度流与 raw 流保持独立，避免不可达的 raw 分支。 */
 bool sendMappedAnglePacket(const MappedAngleData_t& mappedAngle)
 {
-    uint8_t buffer[64];
+    uint8_t buffer[kAngleFrameBytes];
     size_t idx = 0;
     buffer[idx++] = PROTOCOL_HEADER;
     buffer[idx++] = 0;
@@ -600,6 +611,7 @@ bool sendMappedAnglePacket(const MappedAngleData_t& mappedAngle)
             : static_cast<int16_t>(PROTOCOL_DISCONNECT_SENTINEL);
         appendI16BigEndian(buffer, &idx, value);
     }
+    appendS3SampleTime(buffer, &idx, mappedAngle.sampleTime);
     appendU32BigEndian(buffer, &idx, mappedAngle.timestamp);
     buffer[idx++] = PROTOCOL_TAIL;
     buffer[1] = static_cast<uint8_t>(idx - 2U);
@@ -644,7 +656,8 @@ bool sendControlTracePacket(const ControlTraceData_t& trace)
     static_assert(24 + SERVO_TOTAL_NUM * 8 + 8 <= 256, "trace detail packet too large");
     if (FW_SERIAL_WRITE(detail, di) != di) return false;
     // 21 路目标角/反馈角与 27 路实际舵机 CMD 共用同一个控制周期时间戳。
-    // 完整帧为 228 bytes，仍在单字节协议长度上限内。
+    // 直接携带控制所用的两个源时刻，避免从独立降采样的遥测推断。
+    static_assert(228 + kS3SampleBytes + 8 <= 256, "trace base packet too large");
     uint8_t buffer[256];
     size_t idx = 0;
     buffer[idx++] = PROTOCOL_HEADER;
@@ -666,6 +679,8 @@ bool sendControlTracePacket(const ControlTraceData_t& trace)
     for (uint8_t i = 0; i < SERVO_TOTAL_NUM; ++i) {
         appendI32BigEndian(buffer, &idx, trace.motorCommandAbs[i]);
     }
+    appendS3SampleTime(buffer, &idx, trace.encoderSampleTime);
+    appendU64BigEndian(buffer, &idx, trace.servoSampleUs);
     appendU32BigEndian(buffer, &idx, trace.timestamp);
     buffer[idx++] = PROTOCOL_TAIL;
     buffer[1] = static_cast<uint8_t>(idx - 2U);
@@ -675,7 +690,7 @@ bool sendControlTracePacket(const ControlTraceData_t& trace)
 /** 原生ABS与采样时间，一帧一个位置来源。 */
 bool sendServoPositionPackets(const ServoAngleData_t& position)
 {
-    uint8_t buffer[3U + SERVO_TOTAL_NUM * 4U + 4U + 1U];
+    uint8_t buffer[3U + SERVO_TOTAL_NUM * 4U + kServoCycleBytes + kP4TimestampBytes + 1U];
     const size_t length = encodeServoPositionPacket(buffer, sizeof(buffer), position);
     return length != 0U && FW_SERIAL_WRITE(buffer, length) == length;
 }
@@ -690,7 +705,7 @@ bool sendServoOnlineStatusPacket(const ServoTelemetryData_t& telemetry)
 
 bool sendServoTelemetryPacket(const ServoTelemetryData_t& telemetry)
 {
-    static_assert(3 + SERVO_TOTAL_NUM * 8 + kP4TimestampBytes + 1 <= 256,
+    static_assert(3 + SERVO_TOTAL_NUM * 8 + kServoCycleBytes + kP4TimestampBytes + 1 <= 256,
                   "servo telemetry packet exceeds serial buffer");
     uint8_t buffer[256];
     size_t idx = 0;
@@ -705,6 +720,7 @@ bool sendServoTelemetryPacket(const ServoTelemetryData_t& telemetry)
         buffer[idx++] = telemetry.voltage[i];
         buffer[idx++] = telemetry.temperature[i];
     }
+    appendServoCycle(buffer, &idx, telemetry.cycle);
     appendU32BigEndian(buffer, &idx, telemetry.timestamp);
     buffer[idx++] = PROTOCOL_TAIL;
     buffer[1] = static_cast<uint8_t>(idx - 2U);
@@ -762,6 +778,7 @@ bool sendTactileSummaryPacket(const RemoteTactileData_t& tactile)
     // 模块有效位图紧跟45字节摘要；bit=1表示本轮S3摘要SPI读取及CRC8均成功。
     buffer[idx++] = static_cast<uint8_t>((tactile.moduleValidMask >> 8) & 0xFFU);
     buffer[idx++] = static_cast<uint8_t>(tactile.moduleValidMask & 0xFFU);
+    appendS3SampleTime(buffer, &idx, tactile.sampleTime);
     appendU32BigEndian(buffer, &idx, tactile.timestamp);
     buffer[idx++] = PROTOCOL_TAIL;
     buffer[1] = static_cast<uint8_t>(idx - 2U);
@@ -774,7 +791,7 @@ bool sendTactileFullPackets(const RemoteTactileData_t& tactile)
     if (!tactile.fullValid) {
         return false;
     }
-    static const size_t kTactileFullSerialChunkBytes = 239;
+    constexpr size_t kTactileFullSerialChunkBytes = 256 - 4 - 9 - kS3SampleBytes - kP4TimestampBytes;
     const uint8_t fragCount = static_cast<uint8_t>(
         (TACTILE_FULL_BYTES + kTactileFullSerialChunkBytes - 1U) /
         kTactileFullSerialChunkBytes);
@@ -805,6 +822,7 @@ bool sendTactileFullPackets(const RemoteTactileData_t& tactile)
         buffer[idx++] = static_cast<uint8_t>((fullCrc >> 8) & 0xFFU);
         memcpy(buffer + idx, tactile.fullValues + offset, chunkLen);
         idx += chunkLen;
+        appendS3SampleTime(buffer, &idx, tactile.sampleTime);
         appendU32BigEndian(buffer, &idx, tactile.fullTimestamp);
         buffer[idx++] = PROTOCOL_TAIL;
         buffer[1] = static_cast<uint8_t>(idx - 2U);

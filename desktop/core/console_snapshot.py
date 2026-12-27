@@ -13,6 +13,7 @@ measurements remain unknown; presentation labels never authorize motion.
 """
 import math
 import time
+from dataclasses import asdict
 
 from .electrical_status import can_state, joint_states
 from .host_calibration.math import forward_encoder_delta, deg_to_encoder_count, f32
@@ -20,7 +21,7 @@ from .host_calibration.config import joint_motors
 from .motor_mapping import MOTOR_TO_JOINT_INDEX
 from .calibration_snapshot import parse_mask
 from .angle_mapping import get_spec
-from .data_models import resolve_joint_workspace_range
+from .data_models import TACTILE_SOURCE_S3_SERIAL, resolve_joint_workspace_range
 from .protocol import (
     ENCODER_COUNT,
     ServoOnlineCheck,
@@ -142,6 +143,36 @@ def direct_zero_required(state, fresh=False):
     if not fresh or not int(getattr(state, 'servo_online_bitmap', 0) or 0):
         return False
     return not int(getattr(state, 'motor_abs_limit_valid_bitmap', 0) or 0)
+
+
+def sample_clocks(state, fresh):
+    """仅展示当前连接的新鲜采样，独立判断 CAN 和 USB 的校时状态。"""
+    now = time.monotonic()
+    usb_rtt = state.clock_rtt_us if fresh and state.protocol_compatible else None
+    tactile_live = state.tactile_online and (fresh or state.tactile_source == TACTILE_SOURCE_S3_SERIAL)
+    samples = {}
+    for key, timing, field in (
+        ('raw', state.encoder_raw_timing, 'encoder_raw_last_rx_ts'),
+        ('mapped', state.encoder_mapped_timing, 'encoder_mapped_last_rx_ts'),
+        ('abs', state.servo_feedback_timing, 'servo_abs_last_rx_ts'),
+        ('telem', state.servo_telem_timing, 'servo_telem_last_rx_ts'),
+        ('tactile_summary', state.tactile_summary_timing, 'tactile_summary_last_rx_ts'),
+        ('tactile_full', state.tactile_full_timing, 'tactile_full_last_rx_ts'),
+    ):
+        received = state.received_at(field)
+        online = tactile_live if key.startswith('tactile_') else fresh
+        if not online or timing is None or not received or not 0 <= now - received <= 0.6:
+            continue
+        row = asdict(timing)
+        if key in ('raw', 'mapped') and not state.can_link_online:
+            continue
+        if usb_rtt is None:
+            row['host_unix_us'] = row['host_monotonic_us'] = None
+        samples[key] = row
+    raw = samples.get('raw', {})
+    can_rtt = raw.get('can_rtt_us') if raw.get('s3_us') and raw.get('p4_us') else None
+    return dict(can_synced=bool(can_rtt), can_rtt_us=can_rtt, usb_synced=usb_rtt is not None,
+                usb_rtt_us=usb_rtt, tactile_source=state.tactile_source, samples=samples)
 
 
 def enrich_snapshot(hand, state, snapshot, now, fresh):
@@ -303,6 +334,7 @@ def enrich_snapshot(hand, state, snapshot, now, fresh):
             tactile['modules'].append(dict(finger=f, module=m, valid=valid, age_ms=int(age * 1000) if state.tactile_module_last_rx_ts[index] else None,
                 force=sensor.resultant.tolist() if valid else None,
                 taxels=sensor.contact_forces.tolist() if valid and state.tactile_data_level == 'FULL' else None))
+    snapshot['diagnostics']['sample_clocks'] = sample_clocks(state, fresh)
     snapshot['diagnostics']['routes'] = [dict(motor=m['motor'], bus=m['bus'], route=m['route'], online=m['online']) for m in snapshot['motors']]
     snapshot['diagnostics']['raw_warning_bitmap'] = state.calibration_warning_bitmap
     snapshot['diagnostics']['applied_output_margins'] = getattr(hand._controller, '_applied_output_margins', None)

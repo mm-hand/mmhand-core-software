@@ -9,6 +9,7 @@
 """
 import struct
 import json
+from dataclasses import dataclass
 from enum import Enum, IntEnum
 from typing import List, Optional, Sequence, Tuple
 
@@ -255,12 +256,80 @@ ENCODER_OPEN_SENTINEL = 0x7FFE
 ENCODER_SHORT_SENTINEL = 0x7FFD
 
 
+@dataclass(frozen=True, slots=True)
+class SampleTiming:
+    """一帧采样的时钟与质量信息。未对齐时保留源时钟，换算结果为空。"""
+
+    p4_us: Optional[int]
+    s3_us: Optional[int] = None
+    can_rtt_us: Optional[int] = None
+    cycle: Optional[int] = None
+    start_us: Optional[int] = None
+    bus_delta_us: Optional[tuple[Optional[int], ...]] = None
+    requested_mask: Optional[int] = None
+    fresh_mask: Optional[int] = None
+    timeout_mask: Optional[int] = None
+    packet_p4_ms: Optional[int] = None
+    host_monotonic_us: Optional[int] = None
+    host_unix_us: Optional[int] = None
+
+    def fresh_bus_us(self, bus: int) -> Optional[int]:
+        """本轮收到该总线全部应答时才可用作标定样本。"""
+        if self.p4_us is None or self.bus_delta_us is None or not 0 <= bus < len(self.bus_delta_us):
+            return None
+        fresh = self.requested_mask & self.fresh_mask & ~self.timeout_mask
+        delta = self.bus_delta_us[bus]
+        if delta is None or not fresh & (1 << bus):
+            return None
+        return self.p4_us - delta
+
+
+_ENCODER_TIMING = struct.Struct(">QQI")
+_SERVO_TIMING = struct.Struct(">IQQ4HBBB")
+
+
+def split_sample_timing(packet_type: int, payload: bytes, *, clock=None,
+                        packet_p4_ms=None) -> tuple[bytes, Optional[SampleTiming]]:
+    """在剥离公共毫秒包尾后解码 v12 扩展。旧包原样交给既有定长解析器。"""
+    if packet_type in (PACKET_TYPE_SENSOR, PACKET_TYPE_ENCODER_RAW, PACKET_TYPE_TACTILE,
+                       PACKET_TYPE_TACTILE_FULL):
+        if packet_type == PACKET_TYPE_TACTILE:
+            size = 1 + TACTILE_SUMMARY_BYTES + 2
+        elif packet_type == PACKET_TYPE_TACTILE_FULL:
+            if len(payload) < 9 or not payload.startswith(TACTILE_FULL_PACKET_MAGIC):
+                return payload, None
+            size = 9 + payload[6]
+        else:
+            size = ENCODER_COUNT * 2
+        if len(payload) != size + _ENCODER_TIMING.size:
+            return payload, None
+        s3_us, p4_us, rtt = _ENCODER_TIMING.unpack_from(payload, size)
+        fields = dict(s3_us=s3_us or None, can_rtt_us=rtt or None)
+        if not s3_us or not rtt:
+            p4_us = None
+    elif packet_type in (PACKET_TYPE_SERVO_POSITION, PACKET_TYPE_SERVO_TELEM):
+        size = MOTOR_COUNT * (4 if packet_type == PACKET_TYPE_SERVO_POSITION else 8)
+        if len(payload) != size + _SERVO_TIMING.size:
+            return payload, None
+        cycle, start, p4_us, *deltas, requested, fresh, timeout = _SERVO_TIMING.unpack_from(payload, size)
+        fields = dict(cycle=cycle, start_us=start or None,
+                      bus_delta_us=tuple(None if d == 0xFFFF or d > p4_us - start else d for d in deltas),
+                      requested_mask=requested, fresh_mask=fresh, timeout_mask=timeout)
+        if not cycle or not 0 < start <= p4_us:
+            p4_us = None
+    else:
+        return payload, None
+    if p4_us and clock is not None:
+        fields.update(host_monotonic_us=clock.monotonic_us(p4_us), host_unix_us=clock.unix_us(p4_us))
+    return payload[:size], SampleTiming(p4_us=p4_us or None, packet_p4_ms=packet_p4_ms, **fields)
+
+
 def parse_sensor_packet(payload: bytes) -> Tuple[List[int], List[bool], List[str]]:
     """Parse 21 encoder words. faults: '' (ok), 'error', 'open', 'short'."""
     angles: List[int] = []
     errors: List[bool] = []
     faults: List[str] = []
-    if len(payload) != ENCODER_COUNT * 2:
+    if len(payload) not in (ENCODER_COUNT * 2, ENCODER_COUNT * 2 + _ENCODER_TIMING.size):
         return angles, errors, faults
 
     for i in range(ENCODER_COUNT):
@@ -625,7 +694,13 @@ def parse_control_trace_packet(payload: bytes) -> Optional[dict]:
     header_size = 7 * 4
     angle_size = ENCODER_COUNT * 2
     motor_command_size = MOTOR_COUNT * 4
-    if len(payload) != header_size + angle_size * 2 + motor_command_size:
+    base_size = header_size + angle_size * 2 + motor_command_size
+    timing = {}
+    if len(payload) == base_size + _ENCODER_TIMING.size + 8:
+        s3, encoder, rtt, servo = struct.unpack_from(">QQIQ", payload, base_size)
+        timing = dict(encoder_s3_us=s3 or None, encoder_p4_us=encoder or None,
+                      can_rtt_us=rtt or None, servo_p4_us=servo or None)
+    elif len(payload) != base_size:
         return None
     (
         sequence,
@@ -648,6 +723,7 @@ def parse_control_trace_packet(payload: bytes) -> Optional[dict]:
         "target_token": int(target_token),
         "target_accepted_ms": int(target_accepted_ms),
         "encoder_timestamp_ms": int(encoder_timestamp_ms),
+        **timing,
         "active_joint_mask": int(active_joint_mask),
         "valid_joint_mask": int(valid_joint_mask),
         "motor_command_mask": int(motor_command_mask),
@@ -739,7 +815,7 @@ def parse_servo_telem_packet(
     Tuple[List[int], List[int], List[int], List[int], List[int]]
 ]:
     # 每路固定 8 字节；在线状态不在 100 Hz 遥测中重复发送。
-    if len(payload) != MOTOR_COUNT * 8:
+    if len(payload) not in (MOTOR_COUNT * 8, MOTOR_COUNT * 8 + _SERVO_TIMING.size):
         return None
 
     channel_count = MOTOR_COUNT
@@ -761,10 +837,10 @@ def parse_servo_telem_packet(
 
 
 def parse_servo_position_packet(payload: bytes) -> Optional[List[int]]:
-    """Protocol v5: 27 native signed ABS values, without a duplicate single-turn array."""
-    if len(payload) != MOTOR_COUNT * 4:
+    """Read the 27 native signed ABS values, optionally followed by v12 cycle timing."""
+    if len(payload) not in (MOTOR_COUNT * 4, MOTOR_COUNT * 4 + _SERVO_TIMING.size):
         return None
-    return list(struct.unpack(f">{MOTOR_COUNT}i", payload))
+    return list(struct.unpack_from(f">{MOTOR_COUNT}i", payload))
 
 
 def parse_servo_rebase_zero_result_packet(
@@ -840,7 +916,7 @@ def parse_tactile_packet(
 ) -> Optional[Tuple[int, List[List[List[int]]], int]]:
     """解析统一触觉摘要：序号、45字节三维力和15位模块有效位图。"""
     expected_len = 1 + TACTILE_SUMMARY_BYTES + 2
-    if len(payload) != expected_len:
+    if len(payload) not in (expected_len, expected_len + _ENCODER_TIMING.size):
         return None
 
     seq = payload[0]
@@ -886,7 +962,7 @@ def parse_tactile_full_fragment(
         full_crc = payload[7] | (payload[8] << 8)
         if frag_count <= 0 or frag_idx >= frag_count:
             return None
-        if len(payload) != 9 + chunk_len:
+        if len(payload) not in (9 + chunk_len, 9 + chunk_len + _ENCODER_TIMING.size):
             return None
         return (
             seq,
@@ -1080,6 +1156,14 @@ def build_calib_load_joint_cmd(result: dict) -> bytes:
 def build_host_heartbeat_cmd() -> bytes:
     """界面打开时维持下位机 host-online 计时器。"""
     return _build_command_frame(CMD_HOST_HEARTBEAT, b"")
+
+
+def build_clock_sync_cmd(token: int) -> bytes:
+    return _build_command_frame(CMD_CLOCK_SYNC, struct.pack(">I", token))
+
+
+def parse_clock_sync_packet(payload: bytes):
+    return struct.unpack(">IQQ", payload) if len(payload) == 20 else None
 
 
 def build_clear_calibration_cmd() -> bytes:

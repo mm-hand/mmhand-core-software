@@ -6,14 +6,16 @@
 #ifndef MMHAND_CONTROL_TRACE_TYPES_H
 #define MMHAND_CONTROL_TRACE_TYPES_H
 
-#include "../config/DimensionsConfig.h"
+#include "JointTypes.h"
 #include <stdint.h>
 
 struct ControlTraceData_t {
     uint32_t sequence;                 ///< 控制跟踪帧序号，用于识别上行丢帧。
     uint32_t targetToken;              ///< 本周期实际读取的关节目标代次。
     uint32_t targetAcceptedTimestamp;  ///< P4 完整接收该目标帧的时间。
-    uint32_t encoderTimestamp;         ///< 本周期角度所用磁编快照的采样时间。
+    uint32_t encoderTimestamp;         ///< 本周期使用的磁编快照在 P4 的接收时间。
+    S3SampleTime_t encoderSampleTime;
+    uint64_t servoSampleUs;            ///< 本周期使用的舵机采集轮次完成时刻。
     uint32_t activeJointMask;          ///< 本周期真正参与 PID 的关节位图。
     uint32_t validJointMask;           ///< actualDegCenti 中有效关节位图。
     uint32_t motorCommandMask;         ///< 本周期成功发布到 ServoBus 邮箱的 Mxx 位图。

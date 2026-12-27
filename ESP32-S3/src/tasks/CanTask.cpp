@@ -80,7 +80,7 @@ void Task_CanBus(void *pvParameters) {
         wasBusOff = busOff;
 
         if (isBusOk) {
-            const uint32_t zeroToken = twaiBus.receiveTactileZeroRequest();
+            const uint32_t zeroToken = twaiBus.receiveRequests();
             if (zeroToken && xTacTask) {
                 xTaskNotify(xTacTask, zeroToken, eSetValueWithoutOverwrite);
             }

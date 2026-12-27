@@ -7,7 +7,7 @@
 #ifndef P4_CONFIG_PROTOCOL_SENSOR_CAN_PROTOCOL_H
 #define P4_CONFIG_PROTOCOL_SENSOR_CAN_PROTOCOL_H
 
-#include <Arduino.h>
+#include <stdint.h>
 
 #include "../../data/JointTypes.h"
 #include "../../data/TelemetryTypes.h"
@@ -19,6 +19,12 @@ constexpr uint16_t CAN_ID_ENC_CRC = CAN_ID_ENC_LAST + 1;
 constexpr uint8_t CAN_ENC_FRAME_COUNT = (ENCODER_TOTAL_NUM + 3) / 4;
 constexpr uint8_t CAN_ENC_PAYLOAD_BYTES = ENCODER_TOTAL_NUM * 2;
 constexpr uint8_t CAN_ENC_CRC_DLC = 8;
+// 0x105 剩余 6 字节填 S3 微秒，0x106 第 5..7 字节填版本和扩展 CRC16。
+constexpr uint8_t CAN_ENC_TIME_BYTES = 6;
+constexpr uint8_t CAN_ENC_TIME_VERSION = 1;
+constexpr uint16_t CAN_ID_CLOCK_REQUEST = 0x107; // uint16 BE token + uint48 BE P4 微秒
+constexpr uint16_t CAN_ID_CLOCK_REPLY = 0x108;   // token + uint48 BE S3 微秒
+constexpr uint16_t CAN_ID_CLOCK_UPDATE = 0x109;  // BE token、响应相对请求偏移 (i16 us)、RTT (us)、年龄 (ms)
 constexpr uint32_t CAN_ENC_REASSEMBLY_TIMEOUT_MS = 20;
 
 // 磁编码器错误详情：三帧覆盖 21 路，每帧格式为 [seq][7 个 error code]。
@@ -45,6 +51,7 @@ constexpr uint16_t CAN_TAC_SUMMARY_PACKET_BYTES =
     CAN_TAC_SUMMARY_CRC_INPUT_BYTES + CAN_TAC_SUMMARY_CRC_BYTES;
 constexpr uint16_t CAN_ID_TAC_ZERO_REQUEST = 0x247; // uint32 BE token
 constexpr uint16_t CAN_ID_TAC_ZERO_RESULT = 0x248;  // token, attempted, verified (all BE)
+constexpr uint16_t CAN_ID_TAC_TIME = 0x249;         // seq + uint48 BE S3 微秒 + 扩展 CRC16 低字节
 constexpr uint16_t CAN_ID_TAC_RAW_DIAG = 0x3F0;
 
 // 触觉全量：不完整批次超时后整批丢弃，禁止将不同 seq 的数据拼成一帧快照。

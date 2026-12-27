@@ -1,5 +1,7 @@
 # ESP32 JTAG debugging (P4 / S3) — OpenOCD + GDB without ESP-IDF
 
+角度、舵机和触觉的双 USB 只读检查见[采样时间对齐](sample-time-alignment.zh.md)。先结束 OpenOCD 再运行串口采集。
+
 How to do source-level breakpoint debugging (breakpoints, single-step,
 variable inspection, FreeRTOS thread listing) on the MMHand ESP32-P4 and
 ESP32-S3 firmware, from the command line, for humans and AI agents alike.

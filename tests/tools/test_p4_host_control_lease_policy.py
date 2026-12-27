@@ -74,11 +74,11 @@ int main()
     // Firmware calibration has no admission API; it runs exclusively in the host.
     assert(p4::system::canAcceptRunFeedback(SYSTEM_STATE_READY));
     assert(!p4::system::canAcceptRunFeedback(SYSTEM_STATE_JOINT_BEYOND_WORKSPACE));
-    assert(kHostProtocolVersion == 11);
-    assert(p4::system::protocolContractMatches(11, 31, 58, kHostProtocolVersion, 31, 58));
-    assert(!p4::system::protocolContractMatches(10, 31, 58, kHostProtocolVersion, 31, 58));
-    assert(!p4::system::protocolContractMatches(11, 30, 58, kHostProtocolVersion, 31, 58));
-    assert(!p4::system::protocolContractMatches(11, 31, 59, kHostProtocolVersion, 31, 58));
+    assert(kHostProtocolVersion == 12);
+    assert(p4::system::protocolContractMatches(12, 31, 58, kHostProtocolVersion, 31, 58));
+    assert(!p4::system::protocolContractMatches(11, 31, 58, kHostProtocolVersion, 31, 58));
+    assert(!p4::system::protocolContractMatches(12, 30, 58, kHostProtocolVersion, 31, 58));
+    assert(!p4::system::protocolContractMatches(12, 31, 59, kHostProtocolVersion, 31, 58));
     return 0;
 }
 ''',

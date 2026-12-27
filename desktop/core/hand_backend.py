@@ -50,6 +50,10 @@ def list_ports() -> List[tuple]:
 def merge_tactile_state(state: HandModel, tactile_state: HandModel) -> None:
     state.tactile_data = list(getattr(tactile_state, "tactile_data", []) or [])
     state.tactile_summary_seq = getattr(tactile_state, "tactile_summary_seq", None)
+    state.tactile_summary_timing = getattr(tactile_state, "tactile_summary_timing", None)
+    state.tactile_full_timing = getattr(tactile_state, "tactile_full_timing", None)
+    for field in ('tactile_summary_last_rx_ts', 'tactile_full_last_rx_ts'):
+        state.monotonic_received[field] = getattr(tactile_state, "monotonic_received", {}).get(field, 0.0)
     state.tactile_full_seq = getattr(tactile_state, "tactile_full_seq", None)
     state.tactile_full_summary_seq = getattr(tactile_state, "tactile_full_summary_seq", None)
     state.tactile_full_crc = getattr(tactile_state, "tactile_full_crc", None)
@@ -317,6 +321,7 @@ class HandBackend(ApplicationActions):
         if not port:
             return False
         comm = TactileSerialComm(str(port))
+        comm.paired_clock = self._paired_tactile_clock
         comm.recording_packet_sink = getattr(self, "_recording_packet_sink", None)
         if not comm.connect():
             return False
@@ -325,6 +330,11 @@ class HandBackend(ApplicationActions):
         self._tactile_state = None
         self._next_tactile_reconnect_ts = 0.0
         return True
+
+    def _paired_tactile_clock(self, summaries):
+        # 在每一批 S3 数据到达时解析当前连接，支持先接 S3 和独立重连 P4。
+        paired_clock = getattr(self.comm, 'paired_tactile_clock', None)
+        return paired_clock(summaries) if paired_clock else None
 
     def disconnect_tactile_serial(self) -> None:
         if self.tactile_comm is not None:

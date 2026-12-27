@@ -9,6 +9,11 @@
 #define CAN_ENC_FRAME_COUNT ((ENCODER_TOTAL_NUM + 3) / 4)
 #define CAN_ENC_PAYLOAD_BYTES (ENCODER_TOTAL_NUM * 2)
 #define CAN_ENC_CRC_DLC 8
+#define CAN_ENC_TIME_BYTES 6
+#define CAN_ENC_TIME_VERSION 1
+#define CAN_ID_CLOCK_REQUEST 0x107
+#define CAN_ID_CLOCK_REPLY 0x108
+#define CAN_ID_CLOCK_UPDATE 0x109
 
 // 21路错误详情：每帧1字节序号+7路压缩错误码，共3帧。
 #define CAN_ID_ERROR_DETAIL_BASE 0x1F0
@@ -18,6 +23,7 @@
 #define CAN_ID_TAC_SUMMARY_BASE 0x240
 #define CAN_ID_TAC_ZERO_REQUEST 0x247
 #define CAN_ID_TAC_ZERO_RESULT 0x248
+#define CAN_ID_TAC_TIME 0x249
 #define CAN_ID_TAC_RAW_DIAG 0x3F0
 #define CAN_TAC_SUMMARY_FRAME_COUNT 7
 #define CAN_TAC_SUMMARY_PAYLOAD_PER_FRAME 7
@@ -47,7 +53,10 @@ public:
     uint8_t sendEncoderData(const EncoderData& encData);
     /** @brief 发送触觉摘要和15位模块有效位图，并返回该批次序号。 */
     uint8_t sendTactileSummary(const TactileData& tacData, uint16_t moduleValidMask);
-    uint32_t receiveTactileZeroRequest();
+    /** @brief 应答 CAN 对时，并返回待处理的触觉归零令牌，0 表示无。 */
+    uint32_t receiveRequests();
+    /** @brief 将本批采样时间换算至 P4 单调时钟，供 S3 直连串口使用。 */
+    void alignTactile(TactileData& data);
     void sendTactileZeroResult(uint32_t token, uint16_t attempted, uint16_t verified);
     /** @brief 发送全量触觉调试数据；默认调用路径关闭。 */
     void sendTactileFullDump(const TactileData& tacData, uint8_t seq);

@@ -1,8 +1,10 @@
 #include "HalTactile.h"
 #include "HalSensorSpi.h"
+#include "../system/FirmwareLog.h"
 
 #include <SPI.h>
 #include <cstring>
+#include <esp_timer.h>
 
 namespace {
 // 触觉模块寄存器读取协议：5字节命令头、1字节状态、负载、1字节CRC8。
@@ -295,9 +297,8 @@ bool HalTactile::readRegisters(
     _lastReadResult.recvCrc = recvCrc;
     _lastReadResult.calcCrc = calcCrc;
 
-    // 诊断探针：把这一次事务线上收到的整帧（状态+数据+CRC）原样打出来。
-    // 按“选择器+寄存器”分别限流，保证同一模块的摘要读和全量读都能各看到一次。
-    // 确认根因后可删。
+#if FW_LOG_ENABLED(FW_LOG_LEVEL_TRACE)
+    // 逐字节的 SPI 调试输出会打断 USB 阵列传输，采集模式保留二进制诊断和错误计数。
     static uint32_t lastDumpMs[64] = {0};
     static uint32_t lastFailMs[64] = {0};
     const uint8_t dumpKey = (uint8_t)(selectorPattern |
@@ -314,6 +315,7 @@ bool HalTactile::readRegisters(
         }
         Serial.printf(" crc=%02X/%02X\n", recvCrc, calcCrc);
     };
+#endif
 
     if (recvCrc != calcCrc) {
         _lastReadResult.reason = TactileReadFailReason::CrcMismatch;
@@ -322,20 +324,24 @@ bool HalTactile::readRegisters(
         } else if (_crcFailShortGap != UINT16_MAX) {
             _crcFailShortGap++;
         }
+#if FW_LOG_ENABLED(FW_LOG_LEVEL_TRACE)
         lastFailMs[dumpKey] = millis();
         if (millis() - lastDumpMs[dumpKey] >= 500) {
             lastDumpMs[dumpKey] = millis();
             dumpFrame("[TacRaw]");
         }
+#endif
         memset(payload, 0, payloadLen);
         return false;
     }
 
+#if FW_LOG_ENABLED(FW_LOG_LEVEL_TRACE)
     // 该地址刚失败过，就补一条成功帧，方便和失败帧逐字节对比。
     if (lastFailMs[dumpKey] != 0 && millis() - lastFailMs[dumpKey] < 3000) {
         lastFailMs[dumpKey] = 0;
         dumpFrame("[TacOk]");
     }
+#endif
 
     memcpy(payload, raw + kLenCmdHead + kLenStatus, payloadLen);
     return true;
@@ -505,6 +511,8 @@ void HalTactile::update() {
         nextDiag.lastFailCalcCrc = _lastReadResult.calcCrc;
     };
 
+    // 每个模块依次读取摘要和分布，二者共用本轮扫描起点。
+    next.sampleUs = esp_timer_get_time();
     if (_spiReady) {
         for (uint8_t g = 0; g < TACTILE_GROUP_NUM; g++) {
             TacGroup& grp = next.groups[g];

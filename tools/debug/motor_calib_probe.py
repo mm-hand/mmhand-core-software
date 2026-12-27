@@ -203,7 +203,7 @@ def collect_probe(trace_dir, joint, motor):
             if len(payload) == 240:
                 sequence = struct.unpack_from('>I', payload, 0)[0]
                 details[sequence] = struct.unpack_from('>27i', payload, 24)[motor]
-            elif len(payload) == 220:
+            elif len(payload) in (220, 248):
                 sequence = struct.unpack_from('>7I', payload, 0)[0]
                 traces[sequence] = struct.unpack_from('>21h', payload, 28 + 42)[joint] / 100.0
     return [(traces[s], details[s]) for s in traces if s in details]

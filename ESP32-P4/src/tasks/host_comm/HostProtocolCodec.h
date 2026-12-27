@@ -21,6 +21,9 @@ void appendI32BigEndian(uint8_t* buffer, size_t* index, int32_t value);
 void appendI16BigEndian(uint8_t* buffer, size_t* index, int16_t value);
 void appendU16BigEndian(uint8_t* buffer, size_t* index, uint16_t value);
 void appendU32BigEndian(uint8_t* buffer, size_t* index, uint32_t value);
+void appendU64BigEndian(uint8_t* buffer, size_t* index, uint64_t value);
+inline constexpr size_t kServoCycleBytes = 4 + 2 * 8 + 2 * NUM_BUSES + 3;
+void appendServoCycle(uint8_t* buffer, size_t* index, const ServoFeedbackCycleMeta_t& cycle);
 // read* 从固定宽度大端字段解码，不推进外部游标。
 uint32_t readU32BigEndian(const uint8_t* bytes);
 int32_t readI32BigEndian(const uint8_t* bytes);

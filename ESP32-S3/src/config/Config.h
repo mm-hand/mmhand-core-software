@@ -52,6 +52,7 @@ struct EncoderData {
     uint16_t rawAngles[ENCODER_TOTAL_NUM];     ///< AS5047P 14位原始角度，范围0~16383。
     uint16_t errorFlags[ENCODER_TOTAL_NUM];    ///< 0=本帧有效，1=本帧错误。
     uint16_t latchedErrors[ENCODER_TOTAL_NUM]; ///< 跨帧锁存的详细错误码。
+    uint64_t sampleUs;                        ///< 上一拍读命令批次开始的 S3 单调微秒时间。
 };
 
 struct TacIndent1610 {
@@ -74,6 +75,9 @@ struct TacGroup {
 
 struct TactileData {
     TacGroup groups[TACTILE_GROUP_NUM];
+    uint64_t sampleUs;       ///< 本轮摘要和全量扫描开始的 S3 单调时间。
+    uint64_t sampleP4Us;     ///< CAN 对时换算的 P4 采样时间，未同步为 0。
+    uint32_t rttUs;          ///< 对时往返时间，未同步为 0。
 };
 
 // ===========================================

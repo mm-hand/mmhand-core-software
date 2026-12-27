@@ -1,6 +1,7 @@
 #include "HalEncoders.h"
 #include "HalSensorSpi.h"
 #include <cstring>
+#include <esp_timer.h>
 
 // 任务层使用的全局单例引用；实际对象由getInstance内的静态变量持有。
 HalEncoders &encoders = HalEncoders::getInstance();
@@ -343,6 +344,9 @@ void HalEncoders::collectGroup138(uint8_t groupIndex, int groupStart, uint8_t co
 void HalEncoders::getData(EncoderData &outData) {
     int globalIdx = 0;
     outData = {};
+    // 本拍返回上一轮扫描的结果；五组共用该轮开始时间。
+    outData.sampleUs = _commandBatchUs;
+    _commandBatchUs = esp_timer_get_time();
 
     for (uint8_t grp = 0; grp < GROUP_COUNT; grp++) {
         const uint8_t count = group_sizes_[grp];
@@ -410,6 +414,8 @@ void HalEncoders::probeWires(EncoderWireResult& out) {
     const uint32_t seq = out.seq;
     out = {};
     out.seq = seq;
+    // 自检也会发送 ANGLE，覆盖下一轮扫描将读出的响应。
+    _commandBatchUs = esp_timer_get_time();
     for (uint8_t finger = 0; finger < GROUP_COUNT; finger++) {
         uint16_t up[MAX_GROUP_SIZE] = {0};
         uint16_t down[MAX_GROUP_SIZE] = {0};

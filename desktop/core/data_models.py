@@ -20,6 +20,7 @@ from enum import Enum
 from .protocol import (
     ENCODER_COUNT,
     MOTOR_COUNT,
+    SampleTiming,
     manual_encoder_reference_entry_crc,
 )
 
@@ -49,6 +50,8 @@ _SCALAR_STATE_TYPES = {int, float, bool, str, bytes, type(None)}
 def _copy_state_value(value):
     """Copy nested telemetry; flat scalar lists use the fast built-in list copy."""
     value_type = type(value)
+    if value_type is SampleTiming:
+        return value  # frozen，内部也只含标量和不可变元组
     if value_type is list:
         for item in value:
             if type(item) not in _SCALAR_STATE_TYPES:
@@ -293,6 +296,8 @@ class HandModel:
     motors: List[MotorSlot] = field(default_factory=_default_motors)
     tactile_data: List[FingerTactile] = field(default_factory=list)
     tactile_summary_seq: Optional[int] = None
+    tactile_summary_timing: Optional[SampleTiming] = None
+    tactile_full_timing: Optional[SampleTiming] = None
     tactile_full_seq: Optional[int] = None
     tactile_full_summary_seq: Optional[int] = None
     tactile_full_crc: Optional[int] = None
@@ -332,6 +337,12 @@ class HandModel:
     # 当前状态最近一次有效 P4 数据包的 millis() 时间。0 表示尚未收到 P4 时间。
     p4_time_ms: int = 0
     has_p4_time: bool = False
+    # 采样时间与主机收包时间分开保留。旧包未携带扩展时 timing 为空。
+    clock_rtt_us: Optional[int] = None
+    encoder_raw_timing: Optional[SampleTiming] = None
+    encoder_mapped_timing: Optional[SampleTiming] = None
+    servo_feedback_timing: Optional[SampleTiming] = None
+    servo_telem_timing: Optional[SampleTiming] = None
     # 最近一帧 PACKET_TYPE_SERVO_POSITION 自带的 P4 时间戳；记录舵机 ABS 时
     # 必须使用该值，不能借用随后到达的其他状态包时间。
     servo_feedback_p4_time_ms: int = 0
@@ -343,6 +354,7 @@ class HandModel:
     control_trace_p4_time_ms: int = 0
     control_trace_target_accepted_ms: int = 0
     control_trace_encoder_timestamp_ms: int = 0
+    control_trace_sample_times: dict[str, Optional[int]] = field(default_factory=dict)
     control_trace_active_joint_mask: int = 0
     control_trace_valid_joint_mask: int = 0
     control_trace_motor_command_mask: int = 0
@@ -533,6 +545,28 @@ class HandModel:
     def received_at(self, field: str) -> float:
         """Monotonic receive time; missing telemetry is never treated as fresh."""
         return self.monotonic_received.get(field, 0.0)
+
+    def clear_tactile_samples(self) -> None:
+        self.tactile_summary_timing = self.tactile_full_timing = None
+        self.tactile_summary_seq = self.tactile_full_seq = None
+        self.tactile_full_summary_seq = self.tactile_full_crc = None
+        self.tactile_data = []
+        self.tactile_data_level = TACTILE_DATA_LEVEL_NONE
+        self.tactile_online = False
+        self.tactile_module_valid_mask = 0
+        self.tactile_module_online = [False] * (5 * TACTILE_SENSORS_PER_FINGER)
+        for name in ("tactile", "tactile_summary", "tactile_full"):
+            self.monotonic_received.pop(f"{name}_last_rx_ts", None)
+
+    def clear_sample_times(self) -> None:
+        """断开连接或 P4 重启后，不复用先前设备的时间映射。"""
+        self.clock_rtt_us = None
+        self.encoder_raw_timing = self.encoder_mapped_timing = None
+        self.clear_tactile_samples()
+        self.servo_feedback_timing = self.servo_telem_timing = None
+        self.control_trace_sample_times.clear()
+        for name in ("encoder_raw", "encoder_mapped", "servo_abs", "servo_telem", "control_trace"):
+            self.monotonic_received.pop(f"{name}_last_rx_ts", None)
 
     def copy_state_from(
         self,

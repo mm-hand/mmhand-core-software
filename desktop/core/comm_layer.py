@@ -32,12 +32,13 @@ from .communication import (
     StateReducer,
 )
 from .communication.feedback_history import TimestampedFeedbackHistory
+from .communication.clock_sync import ClockMapping, unix_ns
+from .communication.tactile_clock import TactileSummaryWindow, sample_key
 from .data_models import (
     FingerTactile,
     HandModel,
     MotorState,
     TACTILE_DATA_LEVEL_FULL,
-    TACTILE_DATA_LEVEL_NONE,
     TACTILE_DATA_LEVEL_SUMMARY,
     TACTILE_SOURCE_P4_CAN_RELAY,
     TACTILE_SOURCE_S3_SERIAL,
@@ -106,6 +107,7 @@ from .protocol import (
     parse_tactile_full_fragment,
     parse_tactile_packet,
     split_p4_timestamp,
+    split_sample_timing,
     TACTILE_GROUP_COUNT,
     TACTILE_FULL_BYTES,
     TACTILE_SENSOR_PER_GROUP,
@@ -398,6 +400,15 @@ class _SerialSessionBase:
     只依赖子类 __init__ 定义的同名字段，不封装 transport 或协议语义。
     """
 
+    def _check_tactile_epoch(self, model, timing):
+        previous = model.tactile_summary_timing
+        if previous and (not timing or not timing.s3_us or
+                         timing.s3_us < (previous.s3_us or 0) or
+                         (previous.p4_us and (timing.p4_us or 0) < previous.p4_us)):
+            self._reset_tactile_full_reassembly()
+            self._last_tactile_full_ts = 0.0
+            model.clear_tactile_samples()
+
     def _accept_tactile_full_fragment(
         self,
         seq: int,
@@ -406,8 +417,15 @@ class _SerialSessionBase:
         chunk: bytes,
         summary_seq: Optional[int] = None,
         full_crc: Optional[int] = None,
+        timing=None,
+        summary_timing=None,
     ) -> Optional[tuple]:
-        now = time.time()
+        now = time.monotonic()
+        key = sample_key(timing)
+        if key != sample_key(summary_timing):
+            self._tactile_full_dropped += 1
+            self._reset_tactile_full_reassembly()
+            return None
         if self._tactile_full_started_ts and (now - self._tactile_full_started_ts) > 0.5:
             self._tactile_full_dropped += 1
             self._reset_tactile_full_reassembly()
@@ -421,13 +439,17 @@ class _SerialSessionBase:
             self._tactile_full_count != frag_count or
             self._tactile_full_summary_seq != summary_seq or
             self._tactile_full_crc16 != full_crc or
+            self._tactile_full_key != key or
             (frag_idx == 0 and self._tactile_full_fragments)
         ):
+            if self._tactile_full_fragments:
+                self._tactile_full_dropped += 1
             self._tactile_full_seq = seq
             self._tactile_full_count = frag_count
             self._tactile_full_fragments = {}
             self._tactile_full_summary_seq = summary_seq
             self._tactile_full_crc16 = full_crc
+            self._tactile_full_key = key
             self._tactile_full_started_ts = now
 
         chunk_bytes = bytes(chunk)
@@ -476,6 +498,7 @@ class _SerialSessionBase:
         self._tactile_full_fragments = {}
         self._tactile_full_summary_seq = None
         self._tactile_full_crc16 = None
+        self._tactile_full_key = None
         self._tactile_full_started_ts = 0.0
 
     def is_connected(self) -> bool:
@@ -487,6 +510,8 @@ class TactileSerialComm(_SerialSessionBase):
 
     def __init__(self, port: str, baudrate: int = BAUDRATE):
         self.feedback_history = TimestampedFeedbackHistory(max_frames=256)
+        self._summary_window = TactileSummaryWindow()
+        self.paired_clock = None
         self._link_lock = threading.Lock()
         self._link = dict(last_valid_rx=0.0, opened_at=0.0, bytes=0, frames=0)
         self.port = (port or "").strip()
@@ -511,12 +536,7 @@ class TactileSerialComm(_SerialSessionBase):
         self._last_model: Optional[HandModel] = None
         self._last_tactile_summary_groups: Optional[List[List[List[int]]]] = None
         self._last_tactile_summary_seq: Optional[int] = None
-        self._tactile_full_seq: Optional[int] = None
-        self._tactile_full_count = 0
-        self._tactile_full_fragments: Dict[int, bytes] = {}
-        self._tactile_full_summary_seq: Optional[int] = None
-        self._tactile_full_crc16: Optional[int] = None
-        self._tactile_full_started_ts = 0.0
+        self._reset_tactile_full_reassembly()
         self._tactile_full_crc_errors = 0
         self._tactile_full_seq_mismatches = 0
         self._tactile_full_dropped = 0
@@ -557,13 +577,7 @@ class TactileSerialComm(_SerialSessionBase):
                 self._link = dict(last_valid_rx=0.0, opened_at=time.time(), bytes=0, frames=0)
             self._frame_decoder.reset()
             self._firmware_text_buffer = bytearray()
-            self._last_model = None
-            self._clear_queue(self.rx_queue)
-            self.feedback_history.reset()
-            self._reset_tactile_full_reassembly()
-            self._last_tactile_summary_groups = None
-            self._last_tactile_summary_seq = None
-            self._last_tactile_full_ts = 0.0
+            self._reset_direct_tactile_session()
             self._last_tactile_rx_ts = 0.0
             self._last_tactile_module_valid_mask = 0
             self._tactile_module_last_rx_ts = [0.0] * (TACTILE_GROUP_COUNT * TACTILE_SENSOR_PER_GROUP)
@@ -595,6 +609,17 @@ class TactileSerialComm(_SerialSessionBase):
         if thread and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=1.0)
         self._rx_thread = None
+        self._reset_direct_tactile_session()
+
+    def _reset_direct_tactile_session(self):
+        self._summary_window = TactileSummaryWindow()
+        self._reset_tactile_full_reassembly()
+        self.feedback_history.reset()
+        self._last_model = None
+        self._last_tactile_summary_seq = None
+        self._last_tactile_summary_groups = None
+        self._last_tactile_full_ts = 0.0
+        self._clear_queue(self.rx_queue)
 
     def get_latest_model(self) -> Optional[HandModel]:
         latest = None
@@ -611,6 +636,7 @@ class TactileSerialComm(_SerialSessionBase):
 
     def _mark_serial_offline(self) -> None:
         self.running = False
+        self._reset_direct_tactile_session()
         try:
             self._transport.close()
         except Exception:
@@ -626,22 +652,17 @@ class TactileSerialComm(_SerialSessionBase):
         model = HandModel()
         if self._last_model is not None:
             model.copy_state_from(self._last_model)
-        model.tactile_data = []
+        model.clear_tactile_samples()
         model.tactile_source = TACTILE_SOURCE_S3_SERIAL
-        model.tactile_data_level = TACTILE_DATA_LEVEL_NONE
-        model.tactile_module_valid_mask = 0
-        model.tactile_online = False
         model.tactile_last_rx_ts = self._last_tactile_rx_ts
-        model.tactile_module_online = [False] * (TACTILE_GROUP_COUNT * TACTILE_SENSOR_PER_GROUP)
         model.tactile_module_last_rx_ts = list(self._tactile_module_last_rx_ts)
         model.host_rx_time = time.time()
         self._last_model = model
         self._tactile_offline_emitted = True
         return model
 
-    def _mark_tactile_summary_received(self, module_valid_mask: int) -> None:
+    def _mark_tactile_summary_received(self, module_valid_mask: int, now: float) -> None:
         """记录S3摘要链路和模块有效性；零受力不再被当成模块离线。"""
-        now = time.time()
         self._last_tactile_rx_ts = now
         self._tactile_offline_emitted = False
         valid_mask = int(module_valid_mask) & ((1 << (TACTILE_GROUP_COUNT * TACTILE_SENSOR_PER_GROUP)) - 1)
@@ -735,25 +756,30 @@ class TactileSerialComm(_SerialSessionBase):
     def _process_tactile_packets(self, packets: List[tuple]) -> Optional[HandModel]:
         if not packets:
             return None
-        sink = getattr(self, "recording_packet_sink", None)
-        if sink is not None:
-            sink("s3", packets)
+        received_at = time.time()
+        for kind, payload in packets:
+            if kind == PACKET_TYPE_TACTILE:
+                self._summary_window.add(*split_sample_timing(kind, payload))
+        clock = self.paired_clock(self._summary_window) if self.paired_clock else None
+        full_records = []
         model = HandModel()
         if self._last_model is not None:
             model.copy_state_from(self._last_model)
-        model.host_rx_time = time.time()
+        model.host_rx_time = received_at
         emitted = False
 
         for pkt_type, payload in packets:
             if pkt_type == PACKET_TYPE_TACTILE:
+                payload, timing = split_sample_timing(pkt_type, payload, clock=clock)
                 parsed = parse_tactile_packet(payload)
                 if parsed is None:
                     continue
                 seq, groups, module_valid_mask = parsed
+                self._check_tactile_epoch(model, timing)
                 self._mark_valid_link_frame()
                 stable_groups = self._stabilize_tactile_groups(groups)
                 first_summary = self._last_tactile_rx_ts <= 0.0
-                self._mark_tactile_summary_received(module_valid_mask)
+                self._mark_tactile_summary_received(module_valid_mask, received_at)
                 if first_summary:
                     log_session(
                         "TACTILE",
@@ -763,6 +789,14 @@ class TactileSerialComm(_SerialSessionBase):
                 self._last_tactile_summary_groups = stable_groups
                 self._last_tactile_summary_seq = int(seq)
                 model.tactile_summary_seq = int(seq)
+                model.tactile_summary_timing = timing
+                model.monotonic_received['tactile_summary_last_rx_ts'] = time.monotonic()
+                if timing is not None:
+                    stamp = (timing.p4_us // 1000) & 0xFFFFFFFF if timing.p4_us else None
+                    self.feedback_history.record(
+                        "tactile_summary", stamp,
+                        (axis for finger in groups for module in finger for axis in module),
+                        module_valid_mask, received_at, batch=seq, timing=timing)
                 model.tactile_source = TACTILE_SOURCE_S3_SERIAL
                 model.tactile_module_valid_mask = int(module_valid_mask)
                 model.tactile_full_crc_errors = self._tactile_full_crc_errors
@@ -780,6 +814,7 @@ class TactileSerialComm(_SerialSessionBase):
                 emitted = True
 
             elif pkt_type in TACTILE_SERIAL_FULL_PACKET_TYPES:
+                payload, timing = split_sample_timing(PACKET_TYPE_TACTILE_FULL, payload, clock=clock)
                 parsed = parse_tactile_full_fragment(payload)
                 if parsed is None:
                     continue
@@ -792,6 +827,8 @@ class TactileSerialComm(_SerialSessionBase):
                     chunk,
                     summary_seq,
                     full_crc,
+                    timing,
+                    model.tactile_summary_timing,
                 )
                 if accepted is None:
                     continue
@@ -807,10 +844,13 @@ class TactileSerialComm(_SerialSessionBase):
                 if accepted_crc is not None and accepted_summary_seq is not None:
                     forces = tuple(axis for group in self._last_tactile_summary_groups
                                    for module in group for axis in module)
+                    stamp = (timing.p4_us // 1000) & 0xFFFFFFFF if timing and timing.p4_us else None
                     self.feedback_history.record(
-                        "tactile_pressure", None, forces + tuple(raw[2::3]),
-                        self._last_tactile_module_valid_mask, time.time(), batch=accepted_summary_seq,
-                    )
+                        "tactile_pressure", stamp, forces + tuple(raw[2::3]),
+                        self._last_tactile_module_valid_mask, received_at, batch=accepted_summary_seq,
+                        timing=timing)
+                    full_records.append((accepted_summary_seq, timing, raw,
+                                         self._last_tactile_module_valid_mask, accepted_crc))
                 model.tactile_data = _build_tactile_fingers_from_full(
                     raw,
                     self._last_tactile_summary_groups,
@@ -818,6 +858,8 @@ class TactileSerialComm(_SerialSessionBase):
                 model.tactile_source = TACTILE_SOURCE_S3_SERIAL
                 model.tactile_data_level = TACTILE_DATA_LEVEL_FULL
                 model.tactile_full_seq = int(seq)
+                model.tactile_full_timing = timing
+                model.monotonic_received['tactile_full_last_rx_ts'] = time.monotonic()
                 model.tactile_full_summary_seq = (
                     int(accepted_summary_seq)
                     if accepted_summary_seq is not None
@@ -886,6 +928,9 @@ class TactileSerialComm(_SerialSessionBase):
                     self._last_tactile_diag_log_at = now
                 emitted = True
 
+        sink = getattr(self, "recording_packet_sink", None)
+        if sink is not None:
+            sink("s3", packets, clock=clock, received_at=received_at, tactile_full=full_records)
         if emitted:
             self._apply_tactile_status(model)
             self._last_model = model
@@ -996,12 +1041,7 @@ class LowerComputerComm(_SerialSessionBase):
         ]
         self._last_tactile_summary_groups: Optional[List[List[List[int]]]] = None
         self._last_tactile_summary_seq: Optional[int] = None
-        self._tactile_full_seq: Optional[int] = None
-        self._tactile_full_count = 0
-        self._tactile_full_fragments: Dict[int, bytes] = {}
-        self._tactile_full_summary_seq: Optional[int] = None
-        self._tactile_full_crc16: Optional[int] = None
-        self._tactile_full_started_ts = 0.0
+        self._reset_tactile_full_reassembly()
         self._tactile_full_crc_errors = 0
         self._tactile_full_seq_mismatches = 0
         self._tactile_full_dropped = 0
@@ -1093,8 +1133,19 @@ class LowerComputerComm(_SerialSessionBase):
             tx_thread.join(timeout=1.0)
         self._rx_thread = None
         self._tx_thread = None
+        self._state_reducer.clock.reset()
         self.feedback_history.reset()
         log_session("COMM", "serial disconnected")
+
+    @property
+    def clock_mapping(self) -> ClockMapping | None:
+        """当前有效的 P4 微秒到上位机时间映射，重连或超过有效期返回空。"""
+        return self._state_reducer.clock.mapping(time.perf_counter_ns() // 1000)
+
+    def paired_tactile_clock(self, direct_window):
+        if self.is_connected() and self._state_reducer.tactile_window.matches(direct_window):
+            return self.clock_mapping
+        return None
 
     @property
     def feedback_history(self) -> TimestampedFeedbackHistory:
@@ -1106,6 +1157,8 @@ class LowerComputerComm(_SerialSessionBase):
         previous = self._state_reducer.last_model
         if previous is not None:
             model.copy_state_from(previous)
+        self._state_reducer.clock.reset()
+        model.clear_sample_times()
         model.host_rx_time = time.time()
         model.calib_status = "DISCONNECTED"
         model.protocol_compatible = False
@@ -1260,12 +1313,14 @@ class LowerComputerComm(_SerialSessionBase):
             try:
                 chunk = self._transport.read_available()
                 if chunk:
+                    received_us = time.perf_counter_ns() // 1000
+                    received_at = unix_ns() / 1e9
                     packets = self._frame_decoder.feed(chunk)
                     self._connection_rx_bytes += len(chunk)
                     self._connection_rx_packets += len(packets)
-                    self._connection_last_rx = time.time()
+                    self._connection_last_rx = received_at
                     self._update_rx_diag(packets, len(chunk))
-                    model = self._process_packets(packets)
+                    model = self._process_packets(packets, received_us=received_us, received_at=received_at)
                     if model:
                         self._push_rx_model(model)
                 else:
@@ -1351,17 +1406,22 @@ class LowerComputerComm(_SerialSessionBase):
             stable.append(group_out)
         return stable
 
-    def _process_packets(self, packets: List[tuple]) -> Optional[HandModel]:
-        """???????????????? StateReducer ???"""
-        sink = getattr(self, "recording_packet_sink", None)
-        if sink is not None:
-            sink("p4", packets)
+    def _process_packets(self, packets: List[tuple], *, received_us=None, received_at=None) -> Optional[HandModel]:
+        """同次 USB 读取共用一个接收时刻和时钟映射，保留逐帧采样时刻。"""
+        if received_us is None:
+            received_us = time.perf_counter_ns() // 1000
+        if received_at is None:
+            received_at = time.time()
         normal = []
         from .id_protocol import MaintenanceChannel
         if not hasattr(self, '_maintenance'):
             self._maintenance = MaintenanceChannel()
         for kind, payload in packets:
-            if kind == protocol_codec.PACKET_TYPE_SERVO_MAINTENANCE:
+            if kind == protocol_codec.PACKET_TYPE_CLOCK_SYNC:
+                reply = protocol_codec.parse_clock_sync_packet(payload)
+                if reply is not None:
+                    self._state_reducer.clock.accept(*reply, received_us, round(received_at * 1_000_000))
+            elif kind == protocol_codec.PACKET_TYPE_SERVO_MAINTENANCE:
                 self._maintenance.feed(payload)
             elif kind == protocol_codec.PACKET_TYPE_CONTROL_PARAMETERS:
                 if len(payload) == 11 and payload[0] == 1:
@@ -1375,7 +1435,13 @@ class LowerComputerComm(_SerialSessionBase):
                         self._control_parameter_condition.notify_all()
             else:
                 normal.append((kind, payload))
-        return self._state_reducer.process_packets(self, normal)
+        model = self._state_reducer.process_packets(
+            self, normal, received_at=received_at, received_us=received_us)
+        sink = getattr(self, "recording_packet_sink", None)
+        if sink is not None:
+            sink("p4", packets, clock=self._state_reducer.clock_mapping, received_at=received_at,
+                 tactile_full=self._state_reducer.tactile_full_records)
+        return model
 
     def _sync_parameter_block(self, *, block: int, frame: bytes, wanted, attribute: str,
                               label: str, cancelled, timeout):
@@ -1502,9 +1568,7 @@ class LowerComputerComm(_SerialSessionBase):
         ):
             last_rx = float(getattr(model, "tactile_last_rx_ts", 0.0) or 0.0)
             if last_rx <= 0.0 or (time.time() - last_rx) > TACTILE_P4_RELAY_OFFLINE_AFTER_S:
-                model.tactile_online = False
-                model.tactile_module_valid_mask = 0
-                model.tactile_module_online = [False] * 15
+                model.clear_tactile_samples()
 
         if bool(getattr(model, "has_connectivity_status", False)):
             servo_mask = int(getattr(model, "servo_online_bitmap", 0) or 0)
@@ -1724,7 +1788,7 @@ class LowerComputerComm(_SerialSessionBase):
 
     def _maybe_send_host_heartbeat(self) -> None:
         """Send a lightweight online heartbeat without using the normal command queue."""
-        now = time.time()
+        now = time.monotonic()
         if now - self._last_heartbeat_tx < HOST_HEARTBEAT_INTERVAL_S:
             return
         if not self._transport.is_open:
@@ -1732,12 +1796,19 @@ class LowerComputerComm(_SerialSessionBase):
         if not self._protocol_compatible:
             self._transport.write(protocol_codec.build_protocol_hello_cmd())
             self._last_heartbeat_tx = now
+            return
         if not self._heartbeat_enabled:
             return
         data = build_host_heartbeat_cmd()
         self._transport.write(data)
         self._last_heartbeat_tx = now
         self._update_tx_diag("host_heartbeat", len(data))
+        # RX 线程可能在心跳写出期间撤销握手状态。
+        if self._protocol_compatible:
+            token = self._state_reducer.clock.probe(time.perf_counter_ns() // 1000)
+            probe = protocol_codec.build_clock_sync_cmd(token)
+            self._transport.write(probe)
+            self._update_tx_diag("clock_sync", len(probe))
 
     def _encode_command(self, cmd: SendCmd) -> Optional[bytes]:
         if isinstance(cmd, tuple) and cmd and cmd[0] == 'maintenance_frame':

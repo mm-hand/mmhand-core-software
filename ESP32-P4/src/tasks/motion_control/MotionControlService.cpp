@@ -470,6 +470,7 @@ bool stepMotionControlService(SystemRuntimeContext* sharedData,
 
         if (canBusOnline)
         {
+            mappedData.sampleTime = sensorData.sampleTime;
             // 将 raw 磁编码器读数转换为已标定 URDF 角度，
             // 同时发布紧凑协议计数和 float 调试角度。
             uint32_t encoderOnlineMask = 0;
@@ -938,6 +939,7 @@ bool stepMotionControlService(SystemRuntimeContext* sharedData,
             trace.sampleDivisor = divisor;
             trace.droppedFrames = runtime.controlTraceDropped;
             trace.servoTimestamp = servoData.timestamp;
+            trace.servoSampleUs = servoData.cycle.cycleCompletedUs;
             for (uint8_t motor = 0; motor < SERVO_TOTAL_NUM; ++motor) {
                 trace.motorActualAbs[motor] = servoData.servoAngles[motor];
                 if (servoData.onlineStatus[motor]) trace.servoValidMask |= 1UL << motor;
@@ -945,6 +947,7 @@ bool stepMotionControlService(SystemRuntimeContext* sharedData,
             trace.targetToken = commandSnapshot.jointCommandToken;
             trace.targetAcceptedTimestamp = commandSnapshot.jointCommandAcceptedMs;
             trace.encoderTimestamp = sensorData.timestamp;
+            trace.encoderSampleTime = mappedData.sampleTime;
             trace.activeJointMask = feedbackCommandJointMask;
             trace.timestamp = nowMs;
             for (uint8_t jointIndex = 0; jointIndex < ENCODER_TOTAL_NUM; ++jointIndex) {

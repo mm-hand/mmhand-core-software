@@ -51,13 +51,13 @@ def test_hello_retry_is_two_hz_even_when_motion_heartbeat_is_disabled(monkeypatc
     comm = _comm()
     sent = []
     comm._transport = SimpleNamespace(is_open=True, write=sent.append)
-    monkeypatch.setattr(comm_layer.time, "time", lambda: 100.0)
+    monkeypatch.setattr(comm_layer.time, "monotonic", lambda: 100.0)
     comm._maybe_send_host_heartbeat()
     comm._maybe_send_host_heartbeat()
     assert len(sent) == 1
     assert sent[0][2] == protocol.CMD_PROTOCOL_HELLO
-    assert sent[0][3] == 11
-    monkeypatch.setattr(comm_layer.time, "time", lambda: 100.5)
+    assert sent[0][3] == protocol.HOST_PROTOCOL_VERSION == 12
+    monkeypatch.setattr(comm_layer.time, "monotonic", lambda: 100.5)
     comm._maybe_send_host_heartbeat()
     assert len(sent) == 2
 

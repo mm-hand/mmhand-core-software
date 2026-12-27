@@ -11,7 +11,7 @@
 #include "../config/DimensionsConfig.h"
 
 inline constexpr uint8_t PROTOCOL_HEADER = 0xFE;
-inline constexpr uint8_t kHostProtocolVersion = 11;
+inline constexpr uint8_t kHostProtocolVersion = 12;
 inline constexpr uint8_t PROTOCOL_TAIL = 0xFF;
 inline constexpr int16_t PROTOCOL_DISCONNECT_SENTINEL = 32767;
 inline constexpr size_t kP4TimestampBytes = 4;
@@ -35,17 +35,17 @@ static_assert(TACTILE_SENSOR1_TAXELS == TACTILE_SENSOR1_TAXELS_PROTOCOL, "Tactil
 static_assert(TACTILE_SENSOR2_TAXELS == TACTILE_SENSOR2_TAXELS_PROTOCOL, "Tactile sensor 2 taxels drift");
 // P4 -> Desktop 包类型。
 inline constexpr uint8_t PACKET_TYPE_SERVO_MAINTENANCE = 0x1B; ///< 舵机维护事务结果
-inline constexpr uint8_t PACKET_TYPE_SENSOR = 0x01; ///< 21 关节映射角
-inline constexpr uint8_t PACKET_TYPE_SERVO_POSITION = 0x03; ///< 27路原生有符号ABS，不携带独立单圈数组
-inline constexpr uint8_t PACKET_TYPE_SERVO_TELEM = 0x05; ///< 舵机遥测
+inline constexpr uint8_t PACKET_TYPE_SENSOR = 0x01; ///< 21 关节映射角与原始磁编采样时刻（S3、P4、CAN RTT）
+inline constexpr uint8_t PACKET_TYPE_SERVO_POSITION = 0x03; ///< 27路原生有符号ABS与四总线采样时刻、轮次及状态
+inline constexpr uint8_t PACKET_TYPE_SERVO_TELEM = 0x05; ///< 舵机遥测与四总线采样时刻、轮次及状态
 inline constexpr uint8_t PACKET_TYPE_PROTO_ACK = 0x06; ///< 命令 ACK
 inline constexpr uint8_t PACKET_TYPE_FAULT_STATUS = 0x07; ///< 过载位图、触发负载与每路 ERROR 字节
-inline constexpr uint8_t PACKET_TYPE_TACTILE = 0x0A; ///< 五指触觉摘要
-inline constexpr uint8_t PACKET_TYPE_ENCODER_RAW = 0x0B; ///< 21 路磁编 raw
+inline constexpr uint8_t PACKET_TYPE_TACTILE = 0x0A; ///< 五指触觉摘要及本轮采样时刻（S3、P4、CAN RTT）
+inline constexpr uint8_t PACKET_TYPE_ENCODER_RAW = 0x0B; ///< 21 路磁编 raw 与采样时刻（S3、P4、CAN RTT）
 inline constexpr uint8_t PACKET_TYPE_SYSTEM_STATUS = 0x0C; ///< 状态机与 owner
 inline constexpr uint8_t PACKET_TYPE_MOTOR_ABS_LIMIT = 0x0D; ///< 标定 ABS 边界
 inline constexpr uint8_t PACKET_TYPE_JOINT_CALIB_SNAPSHOT = 0x0E; ///< Auto/LUT 快照
-inline constexpr uint8_t PACKET_TYPE_TACTILE_FULL = 0x0F; ///< 全量触觉阵列
+inline constexpr uint8_t PACKET_TYPE_TACTILE_FULL = 0x0F; ///< 全量触觉阵列，T2 各分片携带同一批次采样时刻
 inline constexpr uint8_t PACKET_TYPE_TASK_DIAG = 0x11; ///< RTOS 任务诊断
 inline constexpr uint8_t PACKET_TYPE_MANUAL_ENCODER_REFERENCE = 0x12; ///< 21 路 Manual Min/Max
 inline constexpr uint8_t PACKET_TYPE_SERVO_LOGICAL_RANGE = 0x13; ///< 27 路会话 logical range
@@ -60,8 +60,10 @@ inline constexpr uint8_t PACKET_TYPE_CONTROL_COMPONENTS = 0x1D; ///< 同周期PI
 inline constexpr uint8_t PACKET_TYPE_ADAPTIVE_KP = 0x1F; ///< 21 路自适应 Kp 倍率与实际值
 inline constexpr uint8_t PACKET_TYPE_SERVO_ONLINE_STATUS = 0x20; ///< 27路上线会话、固件主次版本和配置检查结果
 inline constexpr uint8_t PACKET_TYPE_TACTILE_ZERO_RESULT = 0x21; ///< 触觉力标零结果：事务号、写入目标位图及回读通过位图
+inline constexpr uint8_t PACKET_TYPE_CLOCK_SYNC = 0x22; ///< 校时回包，含请求序号及 P4 收发微秒时刻
 
 // Desktop -> P4 命令及 ACK 状态。
+inline constexpr uint8_t CMD_CLOCK_SYNC = 0xE3; ///< 只读校时请求，回显序号，不续期控制租约
 inline constexpr uint8_t CMD_SERVO_MAINTENANCE = 0xF4; ///< 舵机维护会话、探测及单步改号
 inline constexpr uint8_t CMD_ANGLE_CTRL = 0xCB; ///< 下发 21 路关节目标角（小端掩码+小端 float），mask=all 即全量
 inline constexpr uint8_t CMD_START = 0xCC; ///< 申请当前活动范围的就绪状态，供上位机标定流程使用
@@ -133,6 +135,7 @@ inline constexpr int32_t kEncoderModulo = 16384;
 inline constexpr size_t generatedCommandPayloadLength(uint8_t command)
 {
     switch (command) {
+        case CMD_CLOCK_SYNC: return 4;
         case CMD_SERVO_MAINTENANCE: return 12;
         case CMD_ANGLE_CTRL: return kFloatPayloadBytes;
         case CMD_START: return 0;

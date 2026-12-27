@@ -161,6 +161,19 @@ void dispatchHostCommand(SystemRuntimeContext* sharedData, const uint8_t* frame,
     }
 
     const uint8_t cmd = frame[0];
+    if (cmd == CMD_CLOCK_SYNC) {
+        // 只读探测不刷新控制心跳。丢失响应由上位机丢弃，不能重发过时的发送时刻。
+        const uint64_t rxUs = p4::platform::time::monotonicMicros();
+        if (frameLen != 5) return;
+        uint8_t response[24] = {PROTOCOL_HEADER, 22, PACKET_TYPE_CLOCK_SYNC};
+        size_t idx = 3;
+        appendU32BigEndian(response, &idx, readU32BigEndian(frame + 1));
+        appendU64BigEndian(response, &idx, rxUs);
+        appendU64BigEndian(response, &idx, p4::platform::time::monotonicMicros());
+        response[idx++] = PROTOCOL_TAIL;
+        FW_SERIAL_WRITE(response, idx);
+        return;
+    }
     const uint32_t nowMs = p4::platform::time::monotonicMillis();
     HostSerialPort::markCommand(nowMs);
     const uint32_t previousHeartbeat = sharedAtomicLoad(&sharedData->host_rx_heartbeat_ms);

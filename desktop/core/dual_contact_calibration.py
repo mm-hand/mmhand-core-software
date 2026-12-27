@@ -53,6 +53,16 @@ def _counts(raw, endpoints):
     return [contact.signed_counts(value, low, high) for value, low, high in zip(raw, *endpoints)]
 
 
+def _same_batch(summary, full):
+    if summary.batch != full.batch:
+        return False
+    a, b = summary.timing, full.timing
+    if a is None or b is None:
+        return a is b and abs(summary.received_at - full.received_at) <= HOST_MATCH_S
+    return (a.s3_us is not None and a.s3_us == b.s3_us and a.p4_us is not None
+            and b.p4_us is not None and abs(a.p4_us - b.p4_us) <= 10_000)
+
+
 class DualContactCapture:
     def __init__(self, endpoints=None):
         self.endpoints = endpoints
@@ -78,13 +88,19 @@ class DualContactCapture:
             if frame.kind == 'encoder_raw' and frame.valid_mask == contact._ALL_ENCODERS:
                 self.encoders.append(frame)
             elif frame.kind == 'tactile_summary' and frame.batch is not None:
+                if frame.timing is not None and frame.timing.p4_us is None:
+                    self._reset_slide()
+                    self.idle.clear()
+                    self.summaries.clear()
+                    self.pressure.clear()
+                    self.latest = None
+                    continue
                 self.summaries.append(frame)
-        self.pressure.extend(pressure)
+        self.pressure.extend(frame for frame in pressure if frame.kind == 'tactile_pressure')
         completed = []
         for _ in range(len(self.pressure)):
             full = self.pressure.popleft()
-            summaries = [frame for frame in self.summaries if frame.batch == full.batch and
-                         abs(frame.received_at - full.received_at) <= HOST_MATCH_S]
+            summaries = [frame for frame in self.summaries if _same_batch(frame, full)]
             if not summaries and now - full.received_at < HOST_MATCH_S:
                 self.pressure.append(full)
             if len(summaries) != 1:
@@ -93,14 +109,12 @@ class DualContactCapture:
             axes = len(summary.values)
             if summary.valid_mask != full.valid_mask or full.values[:axes] != summary.values:
                 continue
-            timestamp = summary.p4_time_ms
             if (now - summary.received_at < contact.CONTACT_MATCH_MS / 1000 and
-                    (not self.encoders or contact._elapsed_ms(self.encoders[-1].p4_time_ms, timestamp) < 0)):
+                    (not self.encoders or contact._sample_delta_us(self.encoders[-1], summary) < 0)):
                 self.pressure.append(full)
                 continue
-            encoder = min(reversed(self.encoders), key=lambda frame: abs(
-                contact._elapsed_ms(frame.p4_time_ms, timestamp)), default=None)
-            if encoder and abs(contact._elapsed_ms(encoder.p4_time_ms, timestamp)) <= contact.CONTACT_MATCH_MS:
+            encoder = contact._closest_encoder(self.encoders, summary)
+            if encoder:
                 slide = self._observe_frame(summary, full.values[axes:], encoder.values)
                 if slide is not None:
                     completed.append(slide)

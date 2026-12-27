@@ -1,11 +1,16 @@
 #include "HalTWAI.h"
 #include "Crc16.h"
+#include "P4ClockSync.h"
 #include <cstring>
+#include <esp_timer.h>
 
 // 全局唯一TWAI对象，任务层直接调用。
 HalTWAI twaiBus;
 
 namespace {
+portMUX_TYPE clockMux = portMUX_INITIALIZER_UNLOCKED;
+P4ClockSync p4Clock{};
+
 // 错误详情每帧最多7路，21路恰好拆成3帧。
 constexpr uint8_t kErrorCodesPerFrame = 7;
 constexpr uint8_t kErrorFrameCount =
@@ -14,6 +19,13 @@ constexpr uint8_t kErrorFrameCount =
 // DIAAGC bit11=MAGL、bit10=MAGH；命名与AS5047P手册一致。
 constexpr uint16_t kDiagMagLowBit = 0x0800;
 constexpr uint16_t kDiagMagHighBit = 0x0400;
+
+void writeTimeUs(uint8_t* dst, uint64_t us) {
+    for (int i = CAN_ENC_TIME_BYTES - 1; i >= 0; --i) {
+        dst[i] = uint8_t(us);
+        us >>= 8;
+    }
+}
 
 /** @brief 取触觉三轴最大幅值，用于摘要噪声门限。 */
 uint8_t tactileAxisMagnitude(const uint8_t* axes) {
@@ -51,6 +63,8 @@ static_assert(
     CAN_ENC_FRAME_COUNT == (CAN_ID_ENC_LAST - CAN_ID_ENC_BASE + 1),
     "Encoder frame ID range does not match frame count.");
 static_assert(CAN_ID_ENC_CRC <= 0x7FF, "Encoder CRC CAN ID must fit standard CAN.");
+static_assert(CAN_ENC_FRAME_COUNT * 8 == CAN_ENC_PAYLOAD_BYTES + CAN_ENC_TIME_BYTES);
+static_assert(CAN_ID_ENC_CRC < CAN_ID_CLOCK_REQUEST);
 static_assert(
     CAN_TAC_SUMMARY_PACKET_BYTES <=
         (CAN_TAC_SUMMARY_FRAME_COUNT * CAN_TAC_SUMMARY_PAYLOAD_PER_FRAME),
@@ -107,20 +121,38 @@ bool HalTWAI::sendFrame(uint32_t id, const uint8_t *data, uint8_t len) {
     return (twai_transmit(&message, pdMS_TO_TICKS(5)) == ESP_OK);
 }
 
-/**
- * @brief 将21个uint16按大端序拆成6个数据帧，再发送CRC元数据帧。
- * @note 数据帧本身不带序号；P4依赖完整帧集合和末尾CRC拒绝跨批混帧。
- */
-uint32_t HalTWAI::receiveTactileZeroRequest() {
+uint32_t HalTWAI::receiveRequests() {
     twai_message_t message{};
     while (twai_receive(&message, 0) == ESP_OK) {
-        if (!message.extd && !message.rtr && message.identifier == CAN_ID_TAC_ZERO_REQUEST &&
-            message.data_length_code == 4) {
+        if (message.extd || message.rtr) continue;
+        if (message.identifier == CAN_ID_CLOCK_REQUEST && message.data_length_code == 8) {
+            // 保留请求令牌，立即回送本地时间。队列满时放弃本次，不能拖慢采样。
+            const uint64_t replyUs = esp_timer_get_time();
+            portENTER_CRITICAL(&clockMux);
+            p4Clock.request(message.data, replyUs);
+            portEXIT_CRITICAL(&clockMux);
+            message.identifier = CAN_ID_CLOCK_REPLY;
+            writeTimeUs(message.data + 2, replyUs);
+            twai_transmit(&message, 0);
+        } else if (message.identifier == CAN_ID_CLOCK_UPDATE && message.data_length_code == 8) {
+            const uint64_t nowUs = esp_timer_get_time();
+            portENTER_CRITICAL(&clockMux);
+            p4Clock.update(message.data, nowUs);
+            portEXIT_CRITICAL(&clockMux);
+        } else if (message.identifier == CAN_ID_TAC_ZERO_REQUEST && message.data_length_code == 4) {
             return (uint32_t(message.data[0]) << 24) | (uint32_t(message.data[1]) << 16) |
                    (uint32_t(message.data[2]) << 8) | message.data[3];
         }
     }
     return 0;
+}
+
+void HalTWAI::alignTactile(TactileData& data) {
+    const uint64_t nowUs = esp_timer_get_time();
+    portENTER_CRITICAL(&clockMux);
+    data.sampleP4Us = p4Clock.alignedUs(data.sampleUs, nowUs);
+    data.rttUs = data.sampleP4Us ? p4Clock.rttUs : 0;
+    portEXIT_CRITICAL(&clockMux);
 }
 
 void HalTWAI::sendTactileZeroResult(uint32_t token, uint16_t attempted, uint16_t verified) {
@@ -132,41 +164,31 @@ void HalTWAI::sendTactileZeroResult(uint32_t token, uint16_t attempted, uint16_t
 }
 
 uint8_t HalTWAI::sendEncoderData(const EncoderData &encData) {
-    uint8_t packet[CAN_ENC_PAYLOAD_BYTES] = {0};
+    // 前 42 字节和原 CRC 不变。时间填入第六帧空位，扩展 CRC 覆盖六帧和序号。
+    uint8_t packet[CAN_ENC_PAYLOAD_BYTES + CAN_ENC_TIME_BYTES + 1];
     for (int i = 0; i < ENCODER_TOTAL_NUM; i++) {
         const uint16_t val = encData.rawAngles[i];
         packet[i * 2] = (uint8_t)(val >> 8);
         packet[i * 2 + 1] = (uint8_t)(val & 0xFF);
     }
 
-    uint8_t buffer[8];
+    writeTimeUs(packet + CAN_ENC_PAYLOAD_BYTES, encData.sampleUs);
     uint8_t sent = 0;
-
     for (int frame = 0; frame < CAN_ENC_FRAME_COUNT; frame++) {
-        memset(buffer, 0, sizeof(buffer));
-        for (int i = 0; i < 4; i++) {
-            const int realIdx = frame * 4 + i;
-            if (realIdx >= ENCODER_TOTAL_NUM) {
-                break;
-            }
-            buffer[i * 2] = packet[realIdx * 2];
-            buffer[i * 2 + 1] = packet[realIdx * 2 + 1];
-        }
-
-        if (sendFrame(CAN_ID_ENC_BASE + frame, buffer, 8)) {
+        if (sendFrame(CAN_ID_ENC_BASE + frame, packet + 8 * frame, 8)) {
             sent++;
         }
     }
 
     // 序号放在CRC帧中，uint8自然回绕。
     static uint8_t seq = 0;
-    const uint16_t crc = crc16Ccitt(packet, sizeof(packet));
-    memset(buffer, 0, 8);
-    buffer[0] = seq++;
-    buffer[1] = (uint8_t)(crc >> 8);
-    buffer[2] = (uint8_t)(crc & 0xFF);
-    buffer[3] = CAN_ENC_FRAME_COUNT;
-    buffer[4] = CAN_ENC_PAYLOAD_BYTES;
+    packet[sizeof(packet) - 1] = seq;
+    const uint16_t crc = crc16Ccitt(packet, CAN_ENC_PAYLOAD_BYTES);
+    const uint16_t timeCrc = crc16Ccitt(packet, sizeof(packet));
+    const uint8_t buffer[] = {
+        seq++, uint8_t(crc >> 8), uint8_t(crc), CAN_ENC_FRAME_COUNT, CAN_ENC_PAYLOAD_BYTES,
+        CAN_ENC_TIME_VERSION, uint8_t(timeCrc >> 8), uint8_t(timeCrc)
+    };
     if (sendFrame(CAN_ID_ENC_CRC, buffer, CAN_ENC_CRC_DLC)) {
         sent++;
     }
@@ -201,6 +223,17 @@ uint8_t HalTWAI::sendTactileSummary(const TactileData &tacData, uint16_t moduleV
 
     static uint8_t seq = 0;
     const uint8_t thisSeq = seq++;
+    // 旧七帧不变，时间扩展先入队。CRC 同时绑定摘要、模块位图、序号和时间。
+    twai_message_t stamp{};
+    stamp.identifier = CAN_ID_TAC_TIME;
+    stamp.data_length_code = 8;
+    stamp.data[0] = thisSeq;
+    writeTimeUs(stamp.data + 1, tacData.sampleUs);
+    uint8_t input[CAN_TAC_SUMMARY_CRC_INPUT_BYTES + 7];
+    memcpy(input, packet, CAN_TAC_SUMMARY_CRC_INPUT_BYTES);
+    memcpy(input + CAN_TAC_SUMMARY_CRC_INPUT_BYTES, stamp.data, 7);
+    stamp.data[7] = uint8_t(crc16Ccitt(input, sizeof(input)));
+    if (_is_initialized) twai_transmit(&stamp, 0);
     uint8_t buffer[CAN_TAC_SUMMARY_DLC] = {0};
     for (uint8_t frame = 0; frame < CAN_TAC_SUMMARY_FRAME_COUNT; frame++) {
         buffer[0] = thisSeq;
@@ -409,6 +442,11 @@ void HalTWAI::sendErrorStatus(const EncoderData &data) {
 /** @brief 维护TWAI状态机：bus-off发起恢复、STOPPED尝试重新启动。 */
 bool HalTWAI::maintain(twai_status_info_t& status_info, bool& statusValid) {
     statusValid = twai_get_status_info(&status_info) == ESP_OK;
+    if (!statusValid || status_info.state != TWAI_STATE_RUNNING) {
+        portENTER_CRITICAL(&clockMux);
+        p4Clock = {};
+        portEXIT_CRITICAL(&clockMux);
+    }
     if (!statusValid) {
         return false;
     }

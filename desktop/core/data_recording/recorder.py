@@ -165,11 +165,13 @@ class DataSessionRecorder:
         if overflow:
             self._mark_failed(RuntimeError("Recording queue overflow: session incomplete; no silent downsampling"))
 
-    def record_packets(self, source: str, packets) -> None:
-        """RX 线程只复制不可变载荷入队；解码和 CSV 写入均在 writer 中。"""
+    def record_packets(self, source: str, packets, *, clock=None, received_at=None, tactile_full=()) -> None:
+        """把本次接收的时钟映射与载荷一起入队，避免写盘延迟改变换算结果。"""
         if packets and self.is_running():
             self.write("_packets", {"source": source, "packets": tuple(
-                (int(kind), bytes(payload)) for kind, payload in packets), "received_at": time.time()})
+                (int(kind), bytes(payload)) for kind, payload in packets),
+                "tactile_full": tuple(tactile_full) if "tactile_full" in self._selected_topics else (),
+                "clock": clock, "received_at": time.time() if received_at is None else received_at})
 
     def event(self, event_type: str, **kwargs) -> None:
         if not self.is_running():
@@ -210,13 +212,13 @@ class DataSessionRecorder:
 
     def _write_now(self, topic: str, row: Dict[str, object]) -> None:
         if topic == "_packets":
-            self._packet_recorder.consume(row["source"], row["packets"], row["received_at"])
+            self._packet_recorder.consume(**row)
             return
         row = self._normalize_time_fields(topic, row)
         self._csv.write_row(topic, row)
 
     def _normalize_time_fields(self, topic: str, row: Dict[str, object]) -> Dict[str, object]:
-        """统一生成上位机/P4两条时间轴，并彻底移除旧的伪设备时间与 elapsed 字段。"""
+        """保留原有接收时间和 P4 包尾时间列，采样列按原始整数微秒写入。"""
         out = dict(row)
         host_time = _to_float_or_none(out.get("host_time"))
         if host_time is None:

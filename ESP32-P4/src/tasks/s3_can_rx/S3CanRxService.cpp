@@ -4,12 +4,14 @@
  */
 #include "S3CanRxService.h"
 #include "EncoderHealthMonitor.h"
+#include "S3ClockSync.h"
 #include "../../config/protocol/S3SensorCanProtocol.h"
 #include "../../config/protocol/Crc16Ccitt.h"
 #include "../../hal/can/TwaiCanDriver.h"
 #include "../../system/rtos/SharedSafetyState.h"
 #include "../../system/log/FirmwareLog.h"
 #include "../../system/TaskRuntimeMetrics.h"
+#include "../../system/time/Clock.h"
 #include "../../system/rtos/AtomicValue.h"
 #include "../../safety/SafetyEventReporter.h"
 #include "../../safety/policies/CommunicationSafetyPolicy.h"
@@ -57,7 +59,7 @@ constexpr uint32_t CAN_FAULT_REPORT_MS = 10000;
 typedef struct {
     uint8_t active;                       ///< 1 表示正在等待同一批编码器分帧。
     uint8_t frameMask;                    ///< 已收到的 0x100 起始数据帧位图。
-    uint8_t bytes[CAN_ENC_PAYLOAD_BYTES]; ///< 21 路 uint16 raw 的连续字节。
+    uint8_t bytes[CAN_ENC_PAYLOAD_BYTES + CAN_ENC_TIME_BYTES + 1]; ///< raw、时间及序号。
     uint32_t firstFrameTimeMs;            ///< 首帧 P4 单调毫秒时间，用于超时丢包。
 } EncoderReassemblyState;
 
@@ -176,11 +178,15 @@ static uint32_t buildErrorBitmap(const uint8_t* codes) {
 struct SensorIngressRuntimeContext {
     bool initialized;
     TwaiCanDriver canDriver;
+    S3ClockSync clockSync;
+    uint32_t lastClockProbeMs;
     RemoteSensorData_t rxBuffer;
     EncoderHealthState encoderHealth[ENCODER_TOTAL_NUM];
     EncoderReassemblyState encoderState;
     ErrorDetailReassemblyState errorState;
     TactileReassemblyState tactileState;
+    uint8_t tactileStamp[8];
+    uint32_t tactileStampMs;
     TactileFullReassemblyState tactileFullState;
     RemoteTactileData_t latestTactileData;
     uint8_t pendingFullBytes[TACTILE_FULL_BYTES];
@@ -362,11 +368,36 @@ bool stepS3CanRxService(SystemRuntimeContext* sharedData, uint32_t nowMs)
         runtime.zeroToken = 0;
     }
 
+    // 避免长时间掉线后复用上一批次甚至上一轮序号的触觉数据。
+    if (pendingFullValid && nowMs - pendingFullTimestamp > CAN_TAC_FULL_REASSEMBLY_TIMEOUT_MS) {
+        pendingFullValid = false;
+    }
+    if (latestTactileData.isValid &&
+        nowMs - latestTactileData.timestamp > CAN_TAC_FULL_REASSEMBLY_TIMEOUT_MS) {
+        latestTactileData.isValid = false;
+    }
+
+    // 只向最近有时间扩展的 S3 探测，避免旧固件或离线时占用 TX 队列。
+    if (rxBuffer.isValid && rxBuffer.sampleTime.s3Us &&
+        nowMs - rxBuffer.timestamp < S3ClockSync::maxAgeUs / 1000 &&
+        (!runtime.lastClockProbeMs || nowMs - runtime.lastClockProbeMs >= S3ClockSync::probePeriodMs)) {
+        runtime.lastClockProbeMs = nowMs;
+        CanFrame probe{CAN_ID_CLOCK_REQUEST, 8, {}};
+        runtime.clockSync.startProbe(probe.data, p4::platform::time::monotonicMicros());
+        if (!canDriver.trySend(probe)) runtime.clockSync.sentUs = 0;
+    }
+
         while (canDriver.tryReceive(&rxMsg)) {
             lastCanId = rxMsg.identifier;
             runtime.lastRawFrameMs = nowMs;
 
-            if (rxMsg.identifier >= CAN_ID_ENC_BASE && rxMsg.identifier <= CAN_ID_ENC_LAST) {
+            if (rxMsg.identifier == CAN_ID_CLOCK_REPLY && rxMsg.dataLength == 8) {
+                CanFrame update{CAN_ID_CLOCK_UPDATE, 8, {}};
+                if (runtime.clockSync.receiveReply(rxMsg.data, p4::platform::time::monotonicMicros(),
+                                                   update.data)) {
+                    canDriver.trySend(update);
+                }
+            } else if (rxMsg.identifier >= CAN_ID_ENC_BASE && rxMsg.identifier <= CAN_ID_ENC_LAST) {
                 encFrameCount++;
                 if (!p4::safety::communicationLengthValid(
                         rxMsg.dataLength, 8)) {
@@ -392,17 +423,7 @@ bool stepS3CanRxService(SystemRuntimeContext* sharedData, uint32_t nowMs)
                     memset(encoderState.bytes, 0, sizeof(encoderState.bytes));
                 }
 
-                const int baseIdx = (int)frameIdx * 4;
-                for (int i = 0; i < 4; i++) {
-                    const int realIdx = baseIdx + i;
-                    const int dataOffset = i * 2;
-                    if (realIdx >= ENCODER_TOTAL_NUM) {
-                        break;
-                    }
-                    encoderState.bytes[realIdx * 2] = rxMsg.data[dataOffset];
-                    encoderState.bytes[realIdx * 2 + 1] = rxMsg.data[dataOffset + 1];
-                }
-
+                memcpy(encoderState.bytes + 8 * frameIdx, rxMsg.data, 8);
                 encoderState.frameMask |= (uint8_t)(1U << frameIdx);
             } else if (rxMsg.identifier == CAN_ID_ENC_CRC) {
                 if (!p4::safety::communicationLengthValid(
@@ -445,7 +466,7 @@ bool stepS3CanRxService(SystemRuntimeContext* sharedData, uint32_t nowMs)
                 const uint16_t actualCrc =
                     p4::integrity::crc16CcittFalse(
                         encoderState.bytes,
-                        sizeof(encoderState.bytes));
+                        CAN_ENC_PAYLOAD_BYTES);
                 const bool metadataOk =
                     rxMsg.data[3] == CAN_ENC_FRAME_COUNT &&
                     rxMsg.data[4] == CAN_ENC_PAYLOAD_BYTES;
@@ -467,6 +488,8 @@ bool stepS3CanRxService(SystemRuntimeContext* sharedData, uint32_t nowMs)
                         }
                     }
                     rxBuffer.timestamp = nowMs;
+                    const uint64_t sampleUs = S3ClockSync::sampleTime(encoderState.bytes, rxMsg.data);
+                    rxBuffer.sampleTime = runtime.clockSync.align(sampleUs, p4::platform::time::monotonicMicros());
                     runtime.lastValidSnapshotMs = nowMs;
                     rxBuffer.isValid = true;
                     updateEncoderHealthFromSnapshot(sharedData,
@@ -537,6 +560,9 @@ bool stepS3CanRxService(SystemRuntimeContext* sharedData, uint32_t nowMs)
                     lastCompleteErrorBatchTime = nowMs;
                     resetErrorDetailReassembly(&errorState);
                 }
+            } else if (rxMsg.identifier == CAN_ID_TAC_TIME && rxMsg.dataLength == 8) {
+                memcpy(runtime.tactileStamp, rxMsg.data, sizeof(runtime.tactileStamp));
+                runtime.tactileStampMs = nowMs;
             } else if (rxMsg.identifier >= CAN_ID_TAC_SUMMARY_BASE &&
                        rxMsg.identifier <= CAN_ID_TAC_SUMMARY_LAST) {
                 tactileFrameCount++;
@@ -617,6 +643,13 @@ bool stepS3CanRxService(SystemRuntimeContext* sharedData, uint32_t nowMs)
                         tactileState.packet[TACTILE_SUMMARY_BYTES + 1];
                     latestTactileData.seq = tactileState.seq;
                     latestTactileData.timestamp = nowMs;
+                    // 扩展帧可缺失。序号、时限或校验不匹配时只清时间，不改变原摘要有效性。
+                    const uint64_t sampleUs = nowMs - runtime.tactileStampMs <= CAN_TAC_REASSEMBLY_TIMEOUT_MS
+                        ? S3ClockSync::tactileTime(tactileState.packet, tactileState.seq, runtime.tactileStamp)
+                        : 0;
+                    memset(runtime.tactileStamp, 0, sizeof(runtime.tactileStamp));
+                    latestTactileData.sampleTime = runtime.clockSync.convert(
+                        sampleUs, p4::platform::time::monotonicMicros());
                     latestTactileData.isValid = true;
                     latestTactileData.fullValid = false;
 
@@ -632,7 +665,6 @@ bool stepS3CanRxService(SystemRuntimeContext* sharedData, uint32_t nowMs)
                         latestTactileData.fullSeq = pendingFullSeq;
                         latestTactileData.fullTimestamp = pendingFullTimestamp;
                         latestTactileData.fullValid = true;
-                        latestTactileData.timestamp = nowMs;
                         // 全量帧作为独立事件入队；isValid=false 明确禁止上行层
                         // 再次发送同一 seq 的摘要。
                         tactileData = latestTactileData;
@@ -733,7 +765,6 @@ bool stepS3CanRxService(SystemRuntimeContext* sharedData, uint32_t nowMs)
                                sizeof(latestTactileData.fullValues));
                         latestTactileData.fullSeq = tactileFullState.seq;
                         latestTactileData.fullTimestamp = nowMs;
-                        latestTactileData.timestamp = nowMs;
                         latestTactileData.fullValid = true;
                         fullEvent = latestTactileData;
                         fullEvent.isValid = false;
@@ -845,6 +876,8 @@ bool stepS3CanRxService(SystemRuntimeContext* sharedData, uint32_t nowMs)
         if (p4::safety::communicationStreamStale(
                 rxBuffer.isValid, nowMs, rxBuffer.timestamp, CAN_SNAPSHOT_TIMEOUT_MS)) {
             rxBuffer.isValid = false;
+            rxBuffer.sampleTime = {};
+            runtime.clockSync.reset();
             clearEncoderHealth(sharedData, encoderHealth);
             sharedData->canRxQueue.overwrite(rxBuffer);
             resetEncoderReassembly(&encoderState);
@@ -872,6 +905,11 @@ bool stepS3CanRxService(SystemRuntimeContext* sharedData, uint32_t nowMs)
                 (unsigned long)statusInfo.rxOverrunCount);
 
             rxBuffer.isValid = false;
+            rxBuffer.sampleTime = {};
+            runtime.clockSync.reset();
+            memset(runtime.tactileStamp, 0, sizeof(runtime.tactileStamp));
+            pendingFullValid = false;
+            latestTactileData.isValid = false;
             clearEncoderHealth(sharedData, encoderHealth);
             sharedData->canRxQueue.overwrite(rxBuffer);
             if (statusInfo.busOff) {

@@ -89,6 +89,19 @@ def _elapsed_ms(new, old):
     return ((new - old + 0x80000000) & 0xFFFFFFFF) - 0x80000000
 
 
+def _sample_delta_us(new, old):
+    if new.timing is not None and old.timing is not None:
+        return new.timing.p4_us - old.timing.p4_us
+    return _elapsed_ms(new.p4_time_ms, old.p4_time_ms) * 1000
+
+
+def _closest_encoder(encoders, summary):
+    closest = min(reversed(encoders), key=lambda frame: abs(_sample_delta_us(frame, summary)), default=None)
+    if closest and abs(_sample_delta_us(closest, summary)) <= CONTACT_MATCH_MS * 1000:
+        return closest
+    return None
+
+
 class ContactCapture:
     """Debounce raw fingertip resultants and close one slide on release."""
 
@@ -116,8 +129,12 @@ class ContactCapture:
             if frame.kind == 'encoder_raw' and frame.valid_mask == _ALL_ENCODERS:
                 self._encoders.append(frame)
             elif frame.kind == 'tactile_summary':
-                if self.latest is not None and _elapsed_ms(
-                        frame.p4_time_ms, self.latest.p4_time_ms) <= 0:
+                if frame.timing is not None and frame.timing.p4_us is None:
+                    self._pending.clear()
+                    self._discard_slide()
+                    self.latest = None
+                    continue
+                if self.latest is not None and _sample_delta_us(frame, self.latest) <= 0:
                     continue
                 self.latest = frame
                 self._pending.append(frame)
@@ -133,8 +150,7 @@ class ContactCapture:
             frame = self._pending[0]
             # A later encoder frame may be closer than the one already seen.
             if (now - frame.received_at < CONTACT_MATCH_MS / 1000 and
-                    (not self._encoders or _elapsed_ms(
-                        self._encoders[-1].p4_time_ms, frame.p4_time_ms) < 0)):
+                    (not self._encoders or _sample_delta_us(self._encoders[-1], frame) < 0)):
                 break
             self._pending.popleft()
             self._observe_summary(frame, completed)
@@ -155,13 +171,8 @@ class ContactCapture:
         }
         candidate = (4 if 4 in self._loaded else next(iter(self._loaded))
                      if len(self._loaded) == 1 else None)
-        nearest = min(
-            reversed(self._encoders),
-            key=lambda encoder: abs(_elapsed_ms(timestamp, encoder.p4_time_ms)),
-            default=None,
-        )
-        row = ((timestamp, nearest.values) if nearest is not None
-               and abs(_elapsed_ms(timestamp, nearest.p4_time_ms)) <= CONTACT_MATCH_MS else None)
+        nearest = _closest_encoder(self._encoders, frame)
+        row = (timestamp, nearest.values) if nearest is not None else None
 
         if candidate != self._candidate:
             self._candidate, self._first = candidate, row
