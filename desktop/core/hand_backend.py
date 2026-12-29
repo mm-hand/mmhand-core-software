@@ -8,12 +8,13 @@
 禁止依赖：禁止依赖 NiceGUI/UI、app、ROS2 或 Replay 页面，禁止把控件和展示规则带入核心层。
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import threading
 import time
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 from .application_actions import ApplicationActions
+from .joint_order import remap_mask
 from .calibration_workflow import (
     CalibrationWorkflowEvent,
 )
@@ -199,6 +200,12 @@ class HandBackend(ApplicationActions):
         if new_frames:
             last = new_frames[-1]
             cursor = FeedbackCursor(cursor.generation, last.sequence, ())
+            if self.hand_side == 'right' and not tactile:
+                order = self._joint_order
+                new_frames = tuple(
+                    replace(frame, values=tuple(frame.values[j] for j in order),
+                            valid_mask=remap_mask(frame.valid_mask, order))
+                    if frame.kind == 'encoder_raw' else frame for frame in new_frames)
         return (history, cursor), new_frames
 
     def _ensure_controller_callback_registered(self) -> None:

@@ -355,8 +355,10 @@ class HostCalibrationIO:
                 self._contact_kb = contact_mappings(self.snapshot_store.load())
             except (OSError, ValueError):
                 self._contact_kb = {}
+        from ..joint_order import joint_order
         from ..kinematics import JOINT_NAMES, control_mapping
-        fitted = self._contact_kb.get(JOINT_NAMES[joint])
+        logical = joint_order(getattr(self, 'hand_side', 'left'))[joint]
+        fitted = self._contact_kb.get(JOINT_NAMES[logical])
         return control_mapping(joint, *fitted) if fitted else None
 
     def _aa_midpoint_tolerance(self, aa):

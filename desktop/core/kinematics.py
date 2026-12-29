@@ -19,9 +19,10 @@ import numpy as np
 
 from desktop.paths import DEFAULT_URDF_PATH
 from .angle_mapping import get_spec
+from .joint_order import joint_order
 from .tactile_geometry import SENSOR_LINKS, SENSOR_ORDER, URDF_FINGERS
 
-# P4 channel order, independent of XML joint order. CMC is J20.
+# Desktop finger order, independent of XML joint order. CMC is J20.
 JOINT_NAMES = tuple(f"{finger}_{suffix}" for finger in URDF_FINGERS
                     for suffix in ("aa", "fe", "pip", "dip")) + ("thumb_cmc",)
 
@@ -56,10 +57,11 @@ def _control_to_model(index):
     return scale, start - scale * low
 
 
-def model_angles_from_control(angles):
+def model_angles_from_control(angles, hand_side='left'):
+    # 快照已按手指排列，控制角量程仍属于原来的 P4 通道。
     result = []
-    for i, value in zip(range(len(JOINT_NAMES)), angles):
-        scale, bias = _control_to_model(i)
+    for channel, value in zip(joint_order(hand_side), angles):
+        scale, bias = _control_to_model(channel)
         try:
             angle = float(value) * scale + bias
         except (TypeError, ValueError):

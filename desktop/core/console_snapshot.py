@@ -17,6 +17,7 @@ import time
 from .electrical_status import can_state, joint_states
 from .host_calibration.math import forward_encoder_delta, deg_to_encoder_count
 from .host_calibration.config import joint_motors
+from .joint_order import LEFT_ORDER, remap_mask
 from .kinematics import joint_limits
 from .motor_mapping import MOTOR_TO_JOINT_INDEX
 from .calibration_snapshot import parse_mask
@@ -66,6 +67,7 @@ def p4_state_badge(state, hand, fresh=True):
         return label
     mapping_version = getattr(hand, '_workspace_mapping_version', 0)
     urdf_crc = getattr(hand, '_workspace_urdf_crc', 0)
+    order = getattr(hand, '_joint_order', LEFT_ORDER)
     violation = ''
     for joint in range(ENCODER_COUNT):
         encoder = state.encoders[joint]
@@ -76,13 +78,13 @@ def p4_state_badge(state, hand, fresh=True):
         lo, hi = spec.urdf_range_deg
         workspace = resolve_joint_workspace_range(state, joint, lo, hi, mapping_version, urdf_crc)
         if not workspace.ready:
-            return f'{label}: J{joint:02d} {workspace.reason}'
+            return f'{label}: J{order[joint]:02d} {workspace.reason}'
         lo, hi = workspace.urdf_min_deg, workspace.urdf_max_deg
         if value < lo:
-            violation = f'J{joint:02d} low by {lo - value:.2f}°'
+            violation = f'J{order[joint]:02d} low by {lo - value:.2f}°'
             break
         if value > hi:
-            violation = f'J{joint:02d} high by {value - hi:.2f}°'
+            violation = f'J{order[joint]:02d} high by {value - hi:.2f}°'
             break
     return f'{label}: {violation}' if violation else label
 
@@ -173,7 +175,7 @@ def enrich_snapshot(hand, state, snapshot, now, fresh):
                                 'FEEDBACK' if feedback_active else
                                 'DIRECT' if direct_active else 'IDLE')
     for row in snapshot['joints']:
-        j, draft = row['joint'], row['draft']
+        j, draft = row['channel'], row['draft']
         row['feedback_control_status'] = ('UNKNOWN' if not control_known else
             'ENABLED' if feedback_active and state.active_joint_mask & (1 << j) else 'DISABLED')
         row['collision_detected'] = bool(fresh and state.feedback_collision_hold_bitmap & (1 << j))
@@ -189,7 +191,7 @@ def enrich_snapshot(hand, state, snapshot, now, fresh):
         minimum, maximum = draft.get('min', row['manual_min']), draft.get('max', row['manual_max'])
         span = forward_encoder_delta(minimum, maximum) if row['manual_valid'] or {'min', 'max'} <= draft.keys() else None
         # 手动标定用桌面 URDF 的标称行程，不用 P4 控制范围或拟合后的工作区。
-        urdf_min, urdf_max = joint_limits()[j]
+        urdf_min, urdf_max = joint_limits()[row['joint']]
         urdf_span = deg_to_encoder_count(urdf_max - urdf_min)
         quality = joint_quality(row['manual_valid'] or draft.get('status') == 'SAVED', span, urdf_span, hand._joint_transactions.get(j, draft.get('status', '')), fresh)
         saved_pair = hand._manual_saved_pairs.get(j)
@@ -232,7 +234,7 @@ def enrich_snapshot(hand, state, snapshot, now, fresh):
                 lo, hi = max(lo, state.motor_abs_limit_min[m]), min(hi, state.motor_abs_limit_max[m])
             if lo <= hi:
                 limits = [lo, hi]
-        row.update(joint=MOTOR_TO_JOINT_INDEX[m], limits=limits,
+        row.update(joint=hand._joint_order[MOTOR_TO_JOINT_INDEX[m]], limits=limits,
                    motor_limit_reach=bool(
                        fresh and limits is not None and row.get('abs') is not None
                        and (row['abs'] <= limits[0] + MOTOR_LIMIT_REACH_COUNTS
@@ -278,7 +280,7 @@ def enrich_snapshot(hand, state, snapshot, now, fresh):
                           faults=[encoder.raw_fault for encoder in state.encoders],
                           invalid_joints=invalid)
     for row in snapshot['joints']:
-        row['encoder_state'] = states[int(row['joint'])]
+        row['encoder_state'] = states[row['channel']]
     snapshot['recording'].update(enabled=hand._save_data, topics=list(hand._recording_topics),
         duration_s=max(0, now - hand._recording_started_at) if hand._recorder.is_running() else 0,
         error=hand._recording_error, finalizing=bool(hand._recording_thread and hand._recording_thread.is_alive()))
@@ -311,8 +313,9 @@ def enrich_snapshot(hand, state, snapshot, now, fresh):
     for token, preview in hand._import_previews.items():
         payload = preview['payload']
         snapshot['import_preview'] = dict(token=token, name=preview['name'], saved_at=payload.get('saved_at_host_time', 'Unknown'),
-            profile=payload.get('hand_profile', 'Unknown'), joints=parse_mask(payload.get('active_joint_mask')),
-            manual_joints=parse_mask(payload.get('manual_reference_valid_bitmap')),
+            profile=payload.get('hand_profile', 'Unknown'),
+            joints=remap_mask(parse_mask(payload.get('active_joint_mask')), hand._joint_order),
+            manual_joints=remap_mask(parse_mask(payload.get('manual_reference_valid_bitmap')), hand._joint_order),
             motors=parse_mask(payload.get('active_motor_mask')))
     tactile = snapshot['tactile']
     tactile.update(level=state.tactile_data_level, modules=[])
@@ -360,7 +363,7 @@ def enrich_snapshot(hand, state, snapshot, now, fresh):
         or snapshot['p4_state_code'] == 0)
     from .user_issues import snapshot_issues
     snapshot['servo_config_errors'] = dict(getattr(hand.comm, 'servo_config_errors', {}))
-    snapshot['user_issues'] = snapshot_issues(state, snapshot, fresh=fresh)
+    snapshot['user_issues'] = snapshot_issues(state, snapshot, fresh=fresh, order=hand._joint_order)
     config = servo_configuration(state, fresh, getattr(hand.comm, 'servo_config_changes', {}))
     for issue in snapshot['user_issues']:
         if issue['code'] == 'HOST_SERVO_CONFIG' and issue['scope'] in config['motors']:

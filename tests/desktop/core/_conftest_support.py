@@ -17,9 +17,9 @@ from desktop.core.hand_backend import HandBackend
 from desktop.core.protocol import SYSTEM_STATE_READY
 
 
-def make_hand(monkeypatch, tmp_path) -> HandBackend:
+def make_hand(monkeypatch, tmp_path, *, hand_side='left') -> HandBackend:
     """构造一个系统状态已就绪、但未接硬件的后端。"""
-    hand = HandBackend()
+    hand = HandBackend(hand_side=hand_side)
     from desktop.core.generated_control_parameters import DEFAULT_OUTPUT_MARGINS
     hand._controller._applied_output_margins = DEFAULT_OUTPUT_MARGINS
     from desktop.core.calibration_workflow import CalibrationWorkflowService

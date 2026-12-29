@@ -1,13 +1,16 @@
-"""Each page keeps its own display transform and calibration source after a hand switch."""
+"""Each page keeps its own native hand model and calibration source after a switch."""
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
+import numpy as np
 import pytest
 from nicegui import Client, ui
 
 from desktop.core import contact_calibration
+from desktop.core.kinematics import JOINT_NAMES
+from desktop.paths import DEFAULT_URDF_PATH, hand_urdf_path
 from desktop.ui.web import contact_calibration as contact_view, hand, visual_calibration
-from desktop.ui.web.hand_scene import CAMERA
+from desktop.ui.web.hand_scene import CAMERA, HandScene
 from test_native_pages import button, click, click_async, run_ui_action
 
 
@@ -19,7 +22,26 @@ def client():
     page.delete()
 
 
-def test_hand_switch_mirrors_only_display_roots_and_camera(client, tmp_path, monkeypatch):
+def test_native_right_hand_drives_each_joint_in_logical_order(client):
+    assert hand_urdf_path('left') == DEFAULT_URDF_PATH
+    right = hand_urdf_path('right')
+    assert right.name == 'assembly_mmhand_right.urdf'
+    view = HandScene(ui.scene(), 'right')
+    view.add_model('pose', '#808080', 1)
+    model = view.models['pose']
+    origins = model['origin_groups']
+    assert origins['f1_aa'][1][1] == pytest.approx(0.066849704)
+    assert origins['f4_aa'][1][1] == pytest.approx(-0.002629372)
+    assert len(model['motors']) == 21
+    view.apply('pose', range(1, 22))
+    for index, axis, rotation in model['motors']:
+        assert rotation.parent is origins[JOINT_NAMES[index]][0]
+        assert np.trace(rotation.R) == pytest.approx(1 + 2 * np.cos(np.radians(index + 1)))
+        if index == 20:
+            assert axis == (0, 0, -1)
+
+
+def test_hand_switch_uses_independent_meshes_and_camera(client, tmp_path, monkeypatch):
     store = Mock()
     store.return_value.load.return_value = {}
     monkeypatch.setattr(contact_calibration, 'CalibrationSnapshotStore', store)
@@ -31,16 +53,20 @@ def test_hand_switch_mirrors_only_display_roots_and_camera(client, tmp_path, mon
     reset = button(client, 'Reset view')
     hand.build(left)
     scenes = [e for e in client.elements.values() if isinstance(e, ui.scene)]
-    for scene, sign, count in zip(scenes, (-1, -1, -1, 1), (2, 2, 1, 2), strict=True):
+    right_pose = (0.067699704 - CAMERA['y'], 0.067699704 - CAMERA['look_at_y'])
+    for scene, side, count in zip(scenes, ('right', 'right', 'right', 'left'), (2, 2, 1, 2), strict=True):
         [e.handler for e in scene._event_listeners.values() if e.type == 'init'][-1]()
         roots = [obj for obj in scene.objects.values() if obj.parent.id == 'scene']
-        assert [(root.sx, root.sy, root.sz) for root in roots] == [(1, sign, 1)] * count
-        assert scene.camera.y == sign * CAMERA['y']
-        assert scene.camera.look_at_y == sign * CAMERA['look_at_y']
+        assert [(root.sx, root.sy, root.sz) for root in roots] == [(1, 1, 1)] * count
+        urls = {obj.args[0] for obj in scene.objects.values() if isinstance(obj, ui.scene.stl)}
+        meshes = hand_urdf_path(side).parent.parent / 'meshes'
+        assert len(urls) == 22
+        assert urls == {f'/hand-meshes/{side}/{path.name}' for path in meshes.glob('*.stl')}
+        pose = right_pose if side == 'right' else (CAMERA['y'], CAMERA['look_at_y'])
+        assert (scene.camera.y, scene.camera.look_at_y) == pytest.approx(pose)
     scenes[0].move_camera(y=0, look_at_y=0)
     click(reset)
-    assert scenes[0].camera.y == -CAMERA['y']
-    assert scenes[0].camera.look_at_y == -CAMERA['look_at_y']
+    assert (scenes[0].camera.y, scenes[0].camera.look_at_y) == pytest.approx(right_pose)
     refresh({'joints': [{} for _ in range(21)]})
     assert store.call_args_list == [call(right.calibration_snapshot_path),
                                     call(left.calibration_snapshot_path),

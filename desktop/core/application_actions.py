@@ -34,6 +34,7 @@ from .comm_layer import find_unique_usb_port
 from .communication.connection_diagnostics import describe_connection_failure
 from .console_snapshot import enrich_snapshot, motor_quality
 from .id_actions import IdResetActions
+from .joint_order import LEFT_ORDER, display_joint_labels, joint_order, remap_mask
 from .manual_tightening import ManualTightening
 from .user_issues import operation_issue, issue_text, host_issue, IssueMessage
 from .tactile_geometry import FINGER_NAMES, SEGMENT_NAMES, SENSOR_ORDER
@@ -128,7 +129,7 @@ def motor_readiness(state, mask):
     return blockers
 
 
-def direct_enable_issue(state, mask):
+def direct_enable_issue(state, mask, order=LEFT_ORDER):
     """把阻塞原因变成一条带具体电机/总线/关节的 IssueMessage；无阻塞返回 None。"""
     from .motor_mapping import MOTOR_TO_JOINT_INDEX
     blockers = motor_readiness(state, mask)
@@ -155,7 +156,7 @@ def direct_enable_issue(state, mask):
     if reasons['overflow']:
         detail.append('position outside range')
     if reasons['unknown']:
-        joints = sorted({MOTOR_TO_JOINT_INDEX[motor] for motor in reasons['unknown']})
+        joints = sorted({order[MOTOR_TO_JOINT_INDEX[motor]] for motor in reasons['unknown']})
         detail.append('position not recovered (' + ', '.join(f'J{joint:02d}' for joint in joints) + ')')
     return IssueMessage('; '.join(parts) + '.', codes[0], scope=scope, detail=f"{scope} · " + ' · '.join(detail))
 
@@ -185,6 +186,8 @@ class ApplicationActions(IdResetActions):
         self._manual_saved_pairs = {}
         self._manual_tightening = ManualTightening()
         self._tightening_reset_pending = True
+        # 选择、标定事务和设备状态均用 P4 编号，只在桌面输入和快照边界换序。
+        self._joint_order = joint_order(self.hand_side)
         self._selected_joints = ()
         self._devices = ()
         self._discovery_error = ''
@@ -555,10 +558,12 @@ class ApplicationActions(IdResetActions):
                     self._curve_history.append({'host_time': now - 0.001, 'p4_time_ms': state.p4_time_ms,
                         'angles': [None] * ENCODER_COUNT, 'targets': [None] * ENCODER_COUNT,
                         'loads': [None] * MOTOR_COUNT})
+                fresh = self._mapped_feedback_fresh(state)
+                encoders = [state.encoders[j] for j in self._joint_order]
                 self._curve_history.append({
                     'host_time': now, 'p4_time_ms': state.p4_time_ms,
-                    'angles': [e.current_angle_deg if not e.angle_error and self._mapped_feedback_fresh(state) else None for e in state.encoders],
-                    'targets': list(state.target_angles),
+                    'angles': [e.current_angle_deg if fresh and not e.angle_error else None for e in encoders],
+                    'targets': [e.target_angle_deg for e in encoders],
                     'loads': loads,
                 })
 
@@ -820,9 +825,10 @@ class ApplicationActions(IdResetActions):
         return self.submit_operation('Disconnect S3' if tactile else 'Disconnect P4', disconnect, requires_device=False, cleanup=True)
 
     def select_joints(self, joints):
-        chosen = tuple(sorted(set(int(j) for j in joints)))
+        chosen = {int(j) for j in joints}
         if any(j < 0 or j >= ENCODER_COUNT for j in chosen):
             return OperationResult(False, None, 'Joint selection is out of range')
+        chosen = tuple(sorted(self._joint_order[j] for j in chosen))
         with self._application_lock:
             changed = chosen != self._selected_joints
             busy = bool(self._application_busy or self._calibration_workflow.is_host_calibration_active())
@@ -983,7 +989,7 @@ class ApplicationActions(IdResetActions):
             for joint in joints:
                 encoder = state.encoders[joint]
                 if encoder.angle_error or not math.isfinite(encoder.current_angle_deg):
-                    return False, f'Enable blocked: J{joint:02d} current angle is invalid'
+                    return False, f'Enable blocked: J{self._joint_order[joint]:02d} current angle is invalid'
                 values[joint] = encoder.current_angle_deg
             result = self.send_joint_targets(values, source='Enable', live=True, command_joint_mask=mask)
         if not result.sent:
@@ -1129,20 +1135,22 @@ class ApplicationActions(IdResetActions):
         mask = int(joint_mask) if joint_mask is not None else sum(1 << j for j in self._selected_joints)
         if not mask or mask & ~((1 << ENCODER_COUNT) - 1):
             return OperationResult(False, None, 'Select a valid joint scope')
+        if joint_mask is not None:
+            mask = remap_mask(mask, self._joint_order)
+        values = [values[j] for j in self._joint_order]
         def send(epoch):
             with self._application_lock:
                 if epoch != self._application_epoch:
                     return False, 'Target cancelled'
                 result = self.send_joint_targets(values, source='GUI', live=True, command_joint_mask=mask)
             return result.sent, result.message or ('Joint targets sent. Check fresh feedback for actual movement.' if result.sent else 'Target rejected')
-        return self.submit_operation('Joint Targets', send, scope=f'Joints 0x{mask:06X}')
+        return self.submit_operation('Joint Targets', send, scope=f'Joints 0x{remap_mask(mask, self._joint_order):06X}')
 
     def request_targets(self, targets):
         if not targets or any(j not in range(ENCODER_COUNT) for j in targets):
             return OperationResult(False, None, 'Select valid joints')
-        values = list(self.get_state_snapshot().target_angles)
-        for j, value in targets.items():
-            values[j] = value
+        baseline = self.get_state_snapshot().target_angles
+        values = [targets.get(j, baseline[channel]) for j, channel in enumerate(self._joint_order)]
         return self.request_pose(values, joint_mask=sum(1 << j for j in targets))
 
     def request_ros_input(self, enabled):
@@ -1165,13 +1173,16 @@ class ApplicationActions(IdResetActions):
             if self._manual_tightening.is_locked(session.joint):
                 return OperationResult(False, None, 'Inspect both tendons before unlocking this joint')
             name = 'Manual tightening RESET' if self._tightening_reset_pending else 'Manual tightening'
-            return self.submit_operation(name, session.run, scope=f'J{session.joint:02d} M{motor:02d}')
+            return self.submit_operation(name, session.run, scope=f'J{self._joint_order[session.joint]:02d} M{motor:02d}')
 
     def confirm_tendon_inspection(self, joint):
+        if joint not in range(ENCODER_COUNT):
+            return OperationResult(False, None, 'Joint selection is out of range')
+        channel = self._joint_order[joint]
         with self._application_lock:
-            if self._application_busy or not self._manual_tightening.is_locked(joint):
+            if self._application_busy or not self._manual_tightening.is_locked(channel):
                 return OperationResult(False, None, 'Wait for tightening to finish and check the joint lock')
-            self._manual_tightening.reset_after_inspection(joint)
+            self._manual_tightening.reset_after_inspection(channel)
             message = f'J{joint:02d} tendon inspection confirmed; press again to tighten'
             log_session('MANUAL', message)
             return OperationResult(True, None, message)
@@ -1181,6 +1192,8 @@ class ApplicationActions(IdResetActions):
         if joint not in range(ENCODER_COUNT) or endpoint not in ('min', 'max'):
             return OperationResult(False, None, 'Invalid Manual capture arguments')
 
+        label = f'J{joint:02d}'
+        joint = self._joint_order[joint]
         clicked_state = self.get_state_snapshot()
         capture_connection = self._controller.get_servo_abs_zero_generation_state()[-1]
 
@@ -1225,7 +1238,7 @@ class ApplicationActions(IdResetActions):
                     or not state.encoder_online_bitmap & (1 << joint)
                     or (not valid_at_click and not 0 <= time.monotonic() - state.received_at('encoder_raw_last_rx_ts') <= 0.3)
                     or p4_age > 300 or not 0 <= encoder.raw_sensor < 16384):
-                return False, f'J{joint:02d} raw feedback is invalid or stale. Check the encoder before capturing.'
+                return False, f'{label} raw feedback is invalid or stale. Check the encoder before capturing.'
             current = self.get_state_snapshot()
             if (state.control_enabled or state.servo_target_owner or state.system_state == SYSTEM_STATE_PULL_JOINT_INTO_WORKSPACE_RUNNING
                     or current.control_enabled or current.servo_target_owner or current.system_state == SYSTEM_STATE_PULL_JOINT_INTO_WORKSPACE_RUNNING):
@@ -1240,7 +1253,7 @@ class ApplicationActions(IdResetActions):
                 pair = deepcopy(draft)
             if 'min' not in pair or 'max' not in pair:
                 status(f'{endpoint.title()} captured; other endpoint required')
-                return True, f'J{joint:02d} {endpoint} draft captured. The other endpoint is missing; nothing has been saved.'
+                return True, f'{label} {endpoint} draft captured. The other endpoint is missing; nothing has been saved.'
             status('Saving / verifying…')
             return self._save_manual_draft(joint, epoch)
 
@@ -1252,7 +1265,7 @@ class ApplicationActions(IdResetActions):
                 raise
             status(message)
             return ok, message
-        return self.submit_operation(f'J{joint:02d} Set {endpoint}', reported_capture, scope=f'J{joint:02d}')
+        return self.submit_operation(f'{label} Set {endpoint}', reported_capture, scope=label)
 
     def _save_manual_draft(self, joint, epoch):
         with self._application_lock:
@@ -1262,7 +1275,7 @@ class ApplicationActions(IdResetActions):
         except (ValueError, KeyError) as exc:
             with self._application_lock:
                 self._manual_drafts[joint]['status'] = 'VALIDATION_FAILED'
-            return False, f'J{joint:02d} not saved: {exc}'
+            return False, f'J{self._joint_order[joint]:02d} not saved: {exc}'
         if epoch != self._application_epoch:
             return False, 'Manual save cancelled'
         ok = self.set_manual_encoder_reference(joint, pair['min'], pair['max'],
@@ -1273,7 +1286,7 @@ class ApplicationActions(IdResetActions):
             if ok and epoch == self._application_epoch:
                 self._manual_saved_pairs[joint] = (pair['min'], pair['max'])
         return ok, ('' if ok else
-                    f'J{joint:02d} Manual was not fully saved ({stage}); draft retained. Retry explicitly.')
+                    f'J{self._joint_order[joint]:02d} Manual was not fully saved ({stage}); draft retained. Retry explicitly.')
 
 
     def request_clear_manual(self):
@@ -1317,11 +1330,11 @@ class ApplicationActions(IdResetActions):
                 return OperationResult(False, None, 'Control parameters are not applied. Wait for parameter synchronization before calibrating.')
             for j in joints:
                 if not state.manual_reference_valid_bitmap & (1 << j):
-                    return OperationResult(False, None, f'J{j:02d} is missing Manual Min / Max')
+                    return OperationResult(False, None, f'J{self._joint_order[j]:02d} is missing Manual Min / Max')
                 try:
                     validate_manual_pair(state.manual_reference_min_raw[j], state.manual_reference_max_raw[j])
                 except ValueError as exc:
-                    return OperationResult(False, None, f'J{j:02d}: {exc}')
+                    return OperationResult(False, None, f'J{self._joint_order[j]:02d}: {exc}')
             motors = sum(1 << m for j in joints for m in joint_motors(j))
             operation_id = uuid4().hex[:12]
             self._calibration_operation_id = operation_id
@@ -1330,7 +1343,7 @@ class ApplicationActions(IdResetActions):
                 self._motor_transactions[j] = 'PENDING'
             self._application_operations.append({
                 'operation_id': operation_id, 'name': 'Selected-joint Calibration',
-                'time': time.strftime('%H:%M:%S'), 'scope': f'Joints 0x{mask:06X}',
+                'time': time.strftime('%H:%M:%S'), 'scope': f'Joints 0x{remap_mask(mask, self._joint_order):06X}',
                 'status': 'PENDING', 'message': 'Preparing', 'phase': 'prepare',
                 'origin': origin, 'finished_at': None, 'alert_acknowledged': False,
             })
@@ -1364,6 +1377,7 @@ class ApplicationActions(IdResetActions):
     def _application_calibration_event(self, event):
         log_session('CALIB', f'{event.phase}: {event.message}')
         self._recorder.event('calibration_phase', source='CALIB', detail=f'{event.phase}: {event.message}')
+        message = display_joint_labels(event.message, self._joint_order)
         with self._application_lock:
             if self._import_operation_id and event.phase == 'import':
                 # 导入是整包操作。数据已安装但坐标恢复失败时，只报告恢复问题，
@@ -1379,7 +1393,7 @@ class ApplicationActions(IdResetActions):
                             self._manual_saved_pairs[j] = pair
                         else:
                             self._manual_saved_pairs.pop(j, None)
-                self._finish_application_operation(self._import_operation_id, event.ok, event.message, phase='import')
+                self._finish_application_operation(self._import_operation_id, event.ok, message, phase='import')
                 self._import_operation_id = None
                 return
             operation_id = self._calibration_operation_id
@@ -1422,19 +1436,19 @@ class ApplicationActions(IdResetActions):
                           or any(record.get('status') == 'WARN' for record in records))
                 if failed or warned:
                     # 只列真正失败过的关节；准备阶段失败时没有关节开始，不能再把整批列成 FAILED。
-                    messages = [event.message]
-                    joints = [f'J{j:02d}' for j in range(ENCODER_COUNT) if failed_mask & (1 << j)]
+                    messages = [message]
+                    joints = [f'J{j:02d}' for j, channel in enumerate(self._joint_order) if failed_mask & (1 << channel)]
                     if joints:
                         messages.append('Failed joints: ' + ', '.join(joints))
                     if summary['active']:
-                        messages.append(summary['message'])
+                        messages.append(display_joint_labels(summary['message'], self._joint_order))
                     elif warned:
                         messages.append('Calibration ended with warnings. Check Motor Calibration and Diagnostics for details.')
                     scope = ', '.join(joints) or 'Selected calibration'
                     if failed:
                         explanation = (host_issue('HOST_CANCELLED', scope=scope, details={
                             **event.details, 'original_message': str(event.message)}) if event.details.get('cancelled') else
-                            operation_issue(event.message, scope=scope, diagnostic_reason=event.details.get('diagnostic_reason'),
+                            operation_issue(message, scope=scope, diagnostic_reason=event.details.get('diagnostic_reason'),
                                             details=event.details)).to_dict()
                     else:
                         explanation = host_issue('HOST_CALIB_WARNING', scope=scope,
@@ -1448,14 +1462,14 @@ class ApplicationActions(IdResetActions):
                         if item['operation_id'] == operation_id:
                             item['calibration_alert'] = alert
                             item['alert_acknowledged'] = False
-                self._finish_application_operation(operation_id, not failed, event.message,
+                self._finish_application_operation(operation_id, not failed, message,
                     phase=terminal, user_issue=explanation if failed else None)
                 self._calibration_operation_id = None
             else:
                 for item in self._application_operations:
                     if item['operation_id'] == operation_id:
-                        item.update(status='RUNNING', message=event.message, phase=event.phase)
-                self._last_operation_message = event.message
+                        item.update(status='RUNNING', message=message, phase=event.phase)
+                self._last_operation_message = message
 
 
     def select_motors(self, motors):
@@ -1490,7 +1504,7 @@ class ApplicationActions(IdResetActions):
         if not state.has_servo_angle_data or not state.has_servo_route_status:
             return IssueMessage('Servo feedback is not available yet; wait for the next feedback frame.',
                                 'DIR-3101', scope=scope, detail=f'{scope} · waiting for servo feedback')
-        issue = direct_enable_issue(state, mask)
+        issue = direct_enable_issue(state, mask, self._joint_order)
         if issue is not None:
             return issue
         if not self._controller.direct_abs_feedback_ready(state, mask):
@@ -1695,7 +1709,7 @@ class ApplicationActions(IdResetActions):
                         self._motor_transactions[j] = 'PENDING'
             return bool(result.ok), result.message
         return self.submit_operation('Release Selected Tendons', release,
-                                     scope=' / '.join(f'J{j:02d}' for j in joints))
+                                     scope=' / '.join(f'J{self._joint_order[j]:02d}' for j in joints))
 
     def clear_calibration_preview(self):
         with self._application_lock:
@@ -1742,7 +1756,7 @@ class ApplicationActions(IdResetActions):
                 for j in range(ENCODER_COUNT) if valid & (1 << j)}
             self._import_operation_id = self._application_busy = operation_id
             self._application_operations.append({'operation_id': operation_id, 'name': 'Load Calibration',
-                'time': time.strftime('%H:%M:%S'), 'scope': f"File joints 0x{self._import_scope:06X}",
+                'time': time.strftime('%H:%M:%S'), 'scope': f"File joints 0x{remap_mask(self._import_scope, self._joint_order):06X}",
                 'status': 'RUNNING', 'phase': 'import', 'message': 'Restoring device calibration',
                 'origin': 'Joint Calibration', 'finished_at': None, 'alert_acknowledged': False})
 
@@ -1829,7 +1843,7 @@ class ApplicationActions(IdResetActions):
             return 'Replay lost P4 feedback control'
         for joint, encoder in enumerate(state.encoders):
             if mask & (1 << joint) and (encoder.angle_error or not math.isfinite(encoder.current_angle_deg)):
-                return f'Replay stopped: J{joint:02d} feedback is invalid'
+                return f'Replay stopped: J{self._joint_order[joint]:02d} feedback is invalid'
         return ''
 
     def request_replay_start(self, *, repeat_count=1, interval_s=0.0):
@@ -1993,7 +2007,7 @@ class ApplicationActions(IdResetActions):
                     problems.append(f'M{motor:02d}: motor online configuration check failed.')
         if self.tactile_port and not self.is_tactile_serial_connected():
             problems.append('S3: tactile serial offline. Check its independent connection; P4 status is evaluated separately.')
-        warning = (format_calibration_warning(state, state.calibration_warning_bitmap)
+        warning = (format_calibration_warning(state, state.calibration_warning_bitmap, self._joint_order)
                    if state.calibration_warning_bitmap else {'ready': False})
         if warning.get('ready'):
             problems.append(warning.get('body', warning.get('message', 'Assembly warning detected. Check calibration details.')))
@@ -2017,10 +2031,13 @@ class ApplicationActions(IdResetActions):
                          'Device protection fault is active' if state.system_fault_bitmap else
                          'Calibration or another operation is running' if busy else 'Replay owns the input' if self._replay_motion_active else '')
             joints = []
-            for j, encoder in enumerate(state.encoders):
+            order = self._joint_order
+            for logical, j in enumerate(order):
+                encoder = state.encoders[j]
                 spec = get_spec(j)
                 draft = deepcopy(self._manual_drafts.get(j, {}))
-                joints.append({'joint': j, 'name': spec.joint_name, 'angle': encoder.current_angle_deg if fresh and self._mapped_feedback_fresh(state) and not encoder.angle_error else None,
+                joints.append({'joint': logical, 'channel': j, 'name': get_spec(logical).joint_name,
+                               'angle': encoder.current_angle_deg if fresh and self._mapped_feedback_fresh(state) and not encoder.angle_error else None,
                                'raw': encoder.raw_sensor if fresh and state.has_encoder_raw_data and 0 <= now - state.encoder_raw_last_rx_ts <= 0.3 and not encoder.raw_error else None,
                                'target': encoder.target_angle_deg, 'min': spec.urdf_range_deg[0], 'max': spec.urdf_range_deg[1],
                                'manual_min': state.manual_reference_min_raw[j],
@@ -2043,12 +2060,13 @@ class ApplicationActions(IdResetActions):
                     'enabled': bool(state.adaptive_kp_enabled),
                     'valid': bool(state.has_adaptive_kp_data and state.adaptive_kp_last_rx_ts
                                   and 0 <= now - state.adaptive_kp_last_rx_ts <= 2.0),
-                    'scale': list(state.adaptive_kp_scale),
-                    'effective': list(state.adaptive_kp_effective),
+                    'scale': [state.adaptive_kp_scale[j] for j in order],
+                    'effective': [state.adaptive_kp_effective[j] for j in order],
                     'age_ms': (int((now - state.adaptive_kp_last_rx_ts) * 1000)
                                if state.adaptive_kp_last_rx_ts else None),
                 },
-                'message': self._last_operation_message, 'busy': busy, 'selected_joints': list(self._selected_joints),
+                'message': self._last_operation_message, 'busy': busy,
+                'selected_joints': sorted(order[j] for j in self._selected_joints),
                 'devices': [asdict(d) for d in self._devices], 'discovery_error': self._discovery_error,
                 'operations': deepcopy(list(self._application_operations)), 'joints': joints,
                 'tightening_reset_pending': self._tightening_reset_pending,
@@ -2067,9 +2085,9 @@ class ApplicationActions(IdResetActions):
                 'replay': dict(asdict(self._replay_service.status()), starting=bool(
                     self._application_busy and self._application_busy == self._replay_start_id)) if self._replay_service else {},
                 # ponytail: 'results' 目前无界面读取；确认没有外部使用者后再整键删除。
-                'calibration': {'status': state.calib_status, 'results': deepcopy(state.joint_calib_results),
+                'calibration': {'status': state.calib_status, 'results': deepcopy([state.joint_calib_results[j] for j in order]),
                                 'warning': warning,
-                                'diagnostic': format_calibration_diagnostic(self._calibration_workflow.last_diagnostic())},
+                                'diagnostic': format_calibration_diagnostic(self._calibration_workflow.last_diagnostic(), order)},
                 'diagnostics': {'state': state.system_state, 'owner': state.servo_target_owner, 'faults': state.system_fault_bitmap,
                                 'receive_age_ms': int((now - p4_received_at) * 1000) if p4_received_at and now >= p4_received_at else None,
                                 'status_age_ms': int((now - state.system_status_last_rx_ts) * 1000) if state.system_status_last_rx_ts else None,

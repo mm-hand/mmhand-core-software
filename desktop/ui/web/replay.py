@@ -67,7 +67,8 @@ def build(hand, act):
         rows = []
         for row in snapshot['joints']:
             j, angle = row['joint'], row['angle']
-            target = targets[j] if j < len(targets) and mask & (1 << j) else None
+            channel = row.get('channel', j)
+            target = targets[channel] if channel < len(targets) and mask & (1 << channel) else None
             rows.append(dict(joint=f'J{j:02d}', angle=show(angle), valid='Yes' if angle is not None else 'No', target=show(target), error=show(target - angle if target is not None and angle is not None else None)))
         set_rows(preview, rows)
         total, frame = replay.get('total_frames', 0), replay.get('frame_index', 0)

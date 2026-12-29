@@ -75,3 +75,11 @@ PRODUCT_FINGERPRINT_PATH = CONFIG_DIR / "product_fingerprint.json"
 DEFAULT_URDF_PATH = URDF_DIR / "urdf" / "assembly_mmhand.urdf"
 # The P4 firmware uses the original control limits and calibration CRC.
 CONTROL_URDF_PATH = RESOURCE_DIR / "mmhand_urdf" / "urdf" / "mmhand.urdf"
+
+
+def hand_urdf_path(hand_side: str) -> Path:
+    if hand_side == 'left':
+        return DEFAULT_URDF_PATH
+    if hand_side == 'right':
+        return RESOURCE_DIR / 'assembly_mmhand_right_sensor_description' / 'urdf' / 'assembly_mmhand_right.urdf'
+    raise ValueError(f'Unknown hand: {hand_side!r}')

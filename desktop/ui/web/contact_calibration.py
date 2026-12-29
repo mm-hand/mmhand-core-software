@@ -26,7 +26,7 @@ from desktop.core.dual_contact_calibration import (
     DualContactCapture, dual_events, joint_coverage, pair_joints, solve_dual_contact,
 )
 from desktop.core.tactile_geometry import FINGER_NAMES, SEGMENT_NAMES, SENSOR_LINKS, SENSOR_ORDER, module_points
-from desktop.paths import LOG_DIR, hand_dir
+from desktop.paths import LOG_DIR, hand_dir, hand_urdf_path
 
 from .common import calibration_table, label
 from .hand_scene import SCENE, HandScene, add_force_arrow, draw_force_arrow, make_camera
@@ -282,7 +282,8 @@ def build(hand, _act):
         status.set_text(f'Solving {len(events)} samples...')
         try:
             mappings = initial_mappings(*manual)
-            result = await run.cpu_bound(solve_dual_contact, events, mappings)
+            model = {'urdf_path': hand_urdf_path(hand_side)} if hand_side == 'right' else {}
+            result = await run.cpu_bound(solve_dual_contact, events, mappings, **model)
             if closed():
                 return
             if result:
@@ -306,7 +307,7 @@ def build(hand, _act):
             return
         try:
             save_contact(hand.calibration_snapshot_path, solution,
-                         device_id=device_id, endpoints=manual if device_id else None)
+                         device_id=device_id, endpoints=manual if device_id else None, hand_side=hand_side)
         except Exception as exc:  # noqa: BLE001
             status.set_text(f'Save failed: {exc}')
             return

@@ -1,6 +1,6 @@
 """hand_scene.py - shared read-only URDF hand scene for the Hand and Contact pages.
 
-职责：解析 assembly_mmhand.urdf、注册网格静态路由、按模型规格建手、更新关节原点和角度。
+职责：解析左右手 URDF、注册网格静态路由、按模型规格建手、更新关节原点和角度。
 线程：NiceGUI 页面事件循环；只读 URDF 资源和场景对象。
 输入：scene 元素、每个模型的颜色/透明度/原点修正/可选 link 回调。
 输出：可直接 apply 角度的模型组。
@@ -18,10 +18,11 @@ import numpy as np
 from nicegui import app, ui
 
 from desktop.core.kinematics import JOINT_NAMES
-from desktop.paths import DEFAULT_URDF_PATH, URDF_DIR
+from desktop.paths import hand_urdf_path
 
-MESH_ROUTE = '/hand-meshes'
-# URDF_L_1 extends along +X. A 30-degree side view separates the thumb from the palm.
+# Matching finger bases in the two URDFs satisfy y_right = 0.067699704 - y_left.
+PALM_Y_SUM = 0.067699704
+# Fingers extend along +X. A 30-degree side view separates the thumb from the palm.
 CAMERA = dict(x=-0.02225, y=0.201, z=-0.363, look_at_x=-0.02225,
               look_at_y=0.011, look_at_z=-0.0339,
               up_x=1.0, up_y=0.0, up_z=0.0)
@@ -34,13 +35,15 @@ def _vec(text, default):
 
 
 @cache
-def _register_meshes():
-    app.add_static_files(MESH_ROUTE, URDF_DIR / 'meshes')
+def _register_meshes(hand_side):
+    route = f'/hand-meshes/{hand_side}'
+    app.add_static_files(route, hand_urdf_path(hand_side).parent.parent / 'meshes')
+    return route
 
 
 def camera_pose(hand_side='left'):
     if hand_side == 'right':
-        return dict(CAMERA, y=-CAMERA['y'], look_at_y=-CAMERA['look_at_y'])
+        return dict(CAMERA, y=PALM_Y_SUM - CAMERA['y'], look_at_y=PALM_Y_SUM - CAMERA['look_at_y'])
     return CAMERA.copy()
 
 
@@ -51,8 +54,9 @@ def make_camera(hand_side='left'):
     return camera
 
 
-def _tree():
-    urdf = ET.parse(DEFAULT_URDF_PATH).getroot()
+@cache
+def _tree(hand_side):
+    urdf = ET.parse(hand_urdf_path(hand_side)).getroot()
     indices = {name: i for i, name in enumerate(JOINT_NAMES)}
     links = {element.attrib['name']: element for element in urdf.findall('link')}
     joints = urdf.findall('joint')
@@ -98,19 +102,15 @@ class HandScene:
     """One scene, any number of hand models that share the same URDF tree."""
 
     def __init__(self, scene, hand_side='left'):
-        _register_meshes()
         self.scene = scene
-        self.hand_side = hand_side
-        self.links, self.roots, self.by_parent, self.indices = _tree()
+        self.mesh_route = _register_meshes(hand_side)
+        self.links, self.roots, self.by_parent, self.indices = _tree(hand_side)
         self.models = {}
 
     def add_model(self, name, color, opacity, origins=None, on_link=None):
         motors, origin_groups, meshes = [], {}, {}
         with self.scene:
             with self.scene.group() as group:
-                # Mirror only the display root, including all link-attached overlays.
-                if self.hand_side == 'right':
-                    group.scale(1, -1, 1)
                 for root in self.roots:
                     self._add_link(root, color, opacity, origins or {},
                                    motors, origin_groups, meshes, on_link)
@@ -130,7 +130,7 @@ class HandScene:
             xyz = _vec(origin.get('xyz') if origin is not None else None, '0 0 0')
             rpy = _vec(origin.get('rpy') if origin is not None else None, '0 0 0')
             scale = _vec(mesh.get('scale'), '1 1 1')
-            item = self.scene.stl(MESH_ROUTE + '/' + Path(mesh.attrib['filename']).name) \
+            item = self.scene.stl(self.mesh_route + '/' + Path(mesh.attrib['filename']).name) \
                 .move(*xyz).rotate(*rpy).scale(*scale) \
                 .material(color, opacity=opacity)
             meshes.setdefault(name, []).append(item)

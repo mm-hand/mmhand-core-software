@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Callable, Dict, Tuple
 
 from . import protocol
+from .joint_order import LEFT_ORDER
 from .safety_rules import explain_pull_joint_into_workspace_reason
 
 
@@ -230,7 +231,7 @@ PHASE_NAMES = {
 }
 
 
-def format_calibration_diagnostic(diag) -> dict:
+def format_calibration_diagnostic(diag, order=LEFT_ORDER) -> dict:
     """把本轮标定失败记录 (reason, phase, joint, motor, a, b, c, bitmap) 变成可读提示。
 
     ``diag`` 为 None 表示本轮没有失败记录（未开始或已成功）。
@@ -247,7 +248,7 @@ def format_calibration_diagnostic(diag) -> dict:
     suggestions = []
     if active:
         phase_text = PHASE_NAMES.get(phase, f"phase={phase}" if phase else "-")
-        joint_text = f"J{joint:02d}" if 0 <= joint < protocol.ENCODER_COUNT else "J?"
+        joint_text = f"J{order[joint]:02d}" if 0 <= joint < protocol.ENCODER_COUNT else "J?"
         motor_text = f"M{motor:02d}" if 0 <= motor < protocol.MOTOR_COUNT else "M?"
         lines.extend((f"Cause: {title}", f"Phase: {phase_text}", f"Affected: {joint_text}, {motor_text}"))
         if spec:
@@ -268,7 +269,7 @@ def format_calibration_diagnostic(diag) -> dict:
     }
 
 
-def format_calibration_warning(state: object, warning_mask: int) -> dict:
+def format_calibration_warning(state: object, warning_mask: int, order=LEFT_ORDER) -> dict:
     """Format calibration assembly warning bits for UI display."""
     mask = int(warning_mask) & ((1 << protocol.ENCODER_COUNT) - 1)
     min_offsets = list(state.calibration_auto_min_offset_counts or [])
@@ -325,7 +326,7 @@ def format_calibration_warning(state: object, warning_mask: int) -> dict:
             details.append(f"Unknown calibration warning bits: 0x{reason & ~known:02X}.")
         if not details:
             details.append(f"P4 reported warning bits 0x{reason:02X} without recognized detail.")
-        sections.append(f"J{joint:02d}:\n" + "\n".join(f"- {item}" for item in details))
+        sections.append(f"J{order[joint]:02d}:\n" + "\n".join(f"- {item}" for item in details))
         event_items.append(
             f"J{joint:02d}:reason=0x{reason:02X},minOffset={min_offset},"
             f"maxShortfall={max_shortfall},autoSpan={auto_span},manualSpan={manual_span},"

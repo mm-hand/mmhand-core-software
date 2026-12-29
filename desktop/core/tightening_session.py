@@ -251,7 +251,7 @@ class TighteningSession:
                 ok, reason = True, 'load reached'
             self._observe_stall(status)
             if self.policy.is_locked(self.joint):
-                return False, f'J{self.joint:02d} stalled. Inspect both tendons before unlocking.'
+                return False, f'J{self.hand._joint_order[self.joint]:02d} stalled. Inspect both tendons before unlocking.'
             return ok, f'M{self.motor:02d} torque off: {reason}'
         finally:
             self.policy.stop()

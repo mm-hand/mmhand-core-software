@@ -301,8 +301,8 @@ def _valid_slide(rows):
                and np.isfinite(e['centers']).all() for e in rows[:-1])
 
 
-def solve_dual_contact(events, mappings):
-    model, clouds = contact.Kinematics(DEFAULT_URDF_PATH), contact._clouds()
+def solve_dual_contact(events, mappings, urdf_path=DEFAULT_URDF_PATH):
+    model, clouds = contact.Kinematics(urdf_path), contact._clouds()
     base = contact._geometry_from_mappings(mappings)
     trajectories = {}
     for event in events:

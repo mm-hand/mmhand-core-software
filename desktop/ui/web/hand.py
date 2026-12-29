@@ -137,8 +137,8 @@ def build(hand, palm=None, active=None):
             origins = active_origins(snapshot_path)
             view.set_origins('current', origins)
             view.set_origins('target', origins)
-            view.apply('current', model_angles_from_control(row.get('angle') for row in rows))
-            view.apply('target', model_angles_from_control(row.get('target') for row in rows))
+            view.apply('current', model_angles_from_control((row.get('angle') for row in rows), hand_side))
+            view.apply('target', model_angles_from_control((row.get('target') for row in rows), hand_side))
             view.show('current', True)
             view.show('target', show_target.value and bool(control and online))
         modules = {(module['finger'], module['module']): module
