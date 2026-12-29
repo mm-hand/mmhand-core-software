@@ -257,9 +257,10 @@ def enrich_snapshot(hand, state, snapshot, now, fresh):
         ('p4', hand.is_comm_connected(), getattr(hand.comm, 'port', ''), snapshot['diagnostics']['receive_age_ms']),
         ('s3', hand.is_tactile_serial_connected(), hand.tactile_port, s3_age)):
         pending = current_op.get('name', '').replace(' ', '').lower()
-        transition = 'Connecting…' if pending == 'connect' + name else 'Disconnecting…' if pending == 'disconnect' + name else ''
-        snapshot['connections'][name] = dict(connected=connected, port=port, age_ms=age if connected else None,
-            label=transition or ('Disconnect' if connected else 'Connect'), pending=bool(transition))
+        transition = 'Connecting…' if pending in ('connect' + name, 'reconnect' + name) else 'Disconnecting…' if pending == 'disconnect' + name else ''
+        in_use = hand.link_in_use(name)
+        snapshot['connections'][name] = dict(connected=connected, in_use=in_use, port=port, age_ms=age if connected else None,
+            label=transition or ('Disconnect' if in_use else 'Connect'), pending=bool(transition))
         snapshot['connections'][name]['data_status'] = ('Disconnected' if not connected else
             'Waiting for data' if age is None else 'Stale' if age > 600 else 'Online')
         if name == 's3' and connected and age is None and link.get('opened_at') and now - link['opened_at'] > 10:

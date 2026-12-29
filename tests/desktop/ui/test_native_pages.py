@@ -2059,7 +2059,7 @@ def test_visual_page_selects_palm_records_one_finger_and_compares_the_same_count
     camera.preview_jitter.return_value = {17: (.12, .31), 42: None}
     camera.frames.return_value = ()
     models = Mock(models={'gray': {}})
-    monkeypatch.setattr(visual_view, 'HandScene', lambda _: models)
+    monkeypatch.setattr(visual_view, 'HandScene', lambda *_: models)
     refresh = visual_view.build(hand, camera, opening_from_url=True)
     refresh(snapshot)
     toolbar = next(e for e in client.elements.values() if 'page-toolbar' in e.classes)
@@ -2189,7 +2189,7 @@ def test_visual_rerecord_keeps_other_fingers_and_recovers_empty_or_interrupted_t
     monkeypatch.setattr(hand, 'application_snapshot', lambda **_: snapshot)
     monkeypatch.setattr(hand, 'read_contact_feedback', lambda *_: ((hand, 0), ()))
     monkeypatch.setattr(visual_view, 'LOG_DIR', tmp_path)
-    monkeypatch.setattr(visual_view, 'HandScene', lambda _: Mock(models={}))
+    monkeypatch.setattr(visual_view, 'HandScene', lambda *_: Mock(models={}))
     camera = Mock(spec=VisualCamera)
     camera.snapshot.return_value = (True, True, '', True, (1, 2, 5))
     camera.preview_jitter.return_value = {}

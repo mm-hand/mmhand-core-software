@@ -89,7 +89,7 @@ def status_background(value):
 def device_selector_state(choices, selected, connection):
     """Retain an active connection's identity, never resurrect an unplugged port."""
     options = dict(choices)
-    active = connection['connected'] or connection['pending']
+    active = connection.get('in_use', connection['connected']) or connection['pending']
     port = connection['port'] if active else None
     if port is not None and port != '':
         options.setdefault(port, port)
@@ -276,7 +276,7 @@ def self_heal_script():
             .replace('__POLL_MS__', str(policy.HEARTBEAT_POLL_MS)))
 
 
-def build_page(hand, palm=None, *, view=''):
+def build_page(hand, palm=None, *, view='', switch_hand=None):
     palm = PALM if palm is None else palm
     on_visual = view == 'visual'
     ui.colors(primary='#2563eb', positive='#16a34a', warning='#ea880c', negative='#dc2626')
@@ -422,6 +422,8 @@ def build_page(hand, palm=None, *, view=''):
                 operation.get('message') or 'Operation failed', scope=operation.get('scope', 'System')).to_dict()),
                       type='negative', timeout=10000, multi_line=True)
     def act(action):
+        if hand.application_closed or switching:
+            return
         try:
             result = action()
             if not result.accepted:
@@ -520,16 +522,47 @@ def build_page(hand, palm=None, *, view=''):
     def hand_visible():
         return current_leaf() == 'Hand'
 
+    switching = False
+
+    async def change_hand(event):
+        nonlocal switching
+        if switching or event.value == hand.hand_side:
+            return
+        switching = True
+        set_enabled('hand', hand_select, False)
+        try:
+            reason = hand.hand_switch_blocker()
+            if reason or switch_hand is None:
+                raise RuntimeError(reason or 'Hand switching is unavailable.')
+            await run.io_bound(switch_hand, hand, event.value)
+        except Exception as exc:
+            switching = False
+            hand_select.set_value(hand.hand_side)
+            ui.notify(str(exc), type='warning')
+            return
+        # Rebuild per-page callbacks, drafts, and 3D scenes on the same server.
+        for client in app.clients('/'):
+            with client:
+                ui.navigate.reload()
+
     with ui.element('div').classes('console-shell'):
         with ui.row().classes('connection-bar items-center w-full'):
             ui.label('MM-Hand GUI').classes('font-semibold text-base whitespace-nowrap')
+            hand_select = ui.select({'left': 'Left', 'right': 'Right'}, label='Hand',
+                                    value=hand.hand_side, on_change=change_hand) \
+                .props('dense outlined').classes('w-24 shrink-0')
+            with hand_select:
+                ui.tooltip('Disconnect P4 and S3 and finish pending operations before switching hands. '
+                           'All tabs will reload and unsaved edits will be discarded.')
             selectors, buttons, ages = {}, {}, {}
             for name in ('p4', 's3'):
                 ui.label(name.upper()).classes('text-xs font-semibold')
                 selectors[name] = ui.select({}, label='Device').props('dense outlined').classes('w-40')
                 def connection(name=name):
-                    state = hand.application_snapshot(include_curves=False)['connections'][name]
-                    act(lambda: hand.request_disconnect(tactile=name == 's3') if state['connected'] else hand.request_connect(selectors[name].value or '', tactile=name == 's3'))
+                    if hand.link_in_use(name):
+                        act(lambda: hand.request_disconnect(tactile=name == 's3'))
+                    else:
+                        act(lambda: hand.request_connect(selectors[name].value or '', tactile=name == 's3'))
                 buttons[name] = ui.button('Connect', on_click=connection).props('dense outline')
                 ages[name] = ui.label('Rx age: —').classes('text-xs whitespace-nowrap')
                 with ages[name]: ui.tooltip('Time since the latest data received on this connection, in milliseconds.')
@@ -634,7 +667,7 @@ def build_page(hand, palm=None, *, view=''):
             widget.style(style)
 
     def run_tick(kind, body):
-        if not policy.backpressure_ok(running[kind]):
+        if hand.application_closed or not policy.backpressure_ok(running[kind]):
             return
         running[kind] = True
         started = time.perf_counter()
@@ -656,16 +689,17 @@ def build_page(hand, palm=None, *, view=''):
         refresh_firmware_alerts(snapshot)
         refresh_calibration_alerts(snapshot)
         refresh_operation_failures(snapshot)
+        set_enabled('hand', hand_select, switch_hand is not None and not switching and not hand.hand_switch_blocker())
         choices = {d['port']: f"{d['port']} · {d['description']}" for d in snapshot['devices']}
         for name, state in snapshot['connections'].items():
             selector = selectors[name]
             options, value = device_selector_state(choices, selector.value, state)
             if selector.options != options: selector.set_options(options, value=value)
             elif selector.value != value: selector.set_value(value)
-            set_enabled(('selector', name), selector, not state['connected'] and not state['pending'])
+            set_enabled(('selector', name), selector, not switching and not state['in_use'] and not state['pending'])
             set_text(('button', name), buttons[name], state['label'])
-            set_enabled(('button', name), buttons[name],
-                        not state['pending'] and (state['connected'] or bool(selector.value)) and not snapshot['busy'])
+            set_enabled(('button', name), buttons[name], not switching and not state['pending']
+                        and (state['in_use'] or bool(selector.value)) and not snapshot['busy'])
             age = '—' if state['age_ms'] is None else str(state['age_ms']) + ' ms'
             set_text(('age', name), ages[name], state['data_status'] + ' · Rx age: ' + age)
         palm_state = palm.snapshot()

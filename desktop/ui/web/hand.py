@@ -20,7 +20,7 @@ from desktop.core.kinematics import model_angles_from_control
 from desktop.core.tactile_geometry import SENSOR_LINKS, module_points
 from desktop.core.tactile_heatmap import colormap, grid_coords, render_png
 
-from .hand_scene import CAMERA, SCENE, HandScene, add_force_arrow, draw_force_arrow, make_camera
+from .hand_scene import SCENE, HandScene, add_force_arrow, camera_pose, draw_force_arrow, make_camera
 
 POINT_SIZE = 0.0032
 # 贴面热力图用 NiceGUI 的 texture 原语；关掉即退回放大后的点阵。
@@ -46,6 +46,8 @@ def _frame_dir() -> Path:
 
 
 def build(hand, palm=None, active=None):
+    hand_side = getattr(hand, 'hand_side', 'left')
+    snapshot_path = getattr(hand, 'calibration_snapshot_path', None)
     sensor_by_link = {link: key for key, link in SENSOR_LINKS.items()}
     frame_dir = _frame_dir()
     frame_slot = {}
@@ -58,11 +60,11 @@ def build(hand, palm=None, active=None):
         status = ui.label('Waiting for feedback').classes('text-xs')
     with ui.row().classes('hand-split'):
         with ui.column().classes('hand-pane'):
-            scene = ui.scene(grid=False, camera=make_camera(), background_color='#ffffff',
+            scene = ui.scene(grid=False, camera=make_camera(hand_side), background_color='#ffffff',
                              **SCENE).classes('hand-scene')
-            view = HandScene(scene)
+            view = HandScene(scene, hand_side)
             shown = False
-            reset.on_click(lambda: scene.move_camera(**CAMERA))
+            reset.on_click(lambda: scene.move_camera(**camera_pose(hand_side)))
         with ui.column().classes('hand-pane palm-panel'):
             with ui.row().classes('palm-head items-center w-full'):
                 ui.label('MMHand palm stereo')
@@ -112,7 +114,7 @@ def build(hand, palm=None, active=None):
             add_marker(key, rotation, module_points(key[1]))
 
     def create_models():
-        origins = active_origins()
+        origins = active_origins(snapshot_path)
         view.add_model('current', '#808080', 0.85, origins, on_link=add_tactile)
         view.add_model('target', '#90EE90', 0.45, origins)
         view.show('target', False)
@@ -132,7 +134,7 @@ def build(hand, palm=None, active=None):
         control = snapshot.get('control_mode') in ('FEEDBACK', 'DIRECT')
         online = snapshot.get('communication') == 'Online'
         if view.models:
-            origins = active_origins()
+            origins = active_origins(snapshot_path)
             view.set_origins('current', origins)
             view.set_origins('target', origins)
             view.apply('current', model_angles_from_control(row.get('angle') for row in rows))

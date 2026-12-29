@@ -28,7 +28,7 @@ from .core_logic import HandController, ManualPrepareResult
 from .angle_mapping import urdf_manual_scaled_mapping_metadata
 from .data_models import HandModel, clone_hand_model
 from .protocol import ControlMode, ENCODER_COUNT, READY_WORKSPACE_TOLERANCE_DEG
-from desktop.paths import CALIB_ACTIVE_SNAPSHOT_PATH
+from desktop.paths import CALIB_ACTIVE_SNAPSHOT_PATH, hand_file
 from .calibration_snapshot import CalibrationSnapshotError, joint_calib_result_tendon_lut_abs_ranges
 from .session_log import log_session
 from .teleop_input import TeleopInputFilter
@@ -114,8 +114,11 @@ class HandBackend(ApplicationActions):
     def __init__(
         self,
         controller: Optional[HandController] = None,
+        *, hand_side: str = 'left',
     ) -> None:
-        self._controller = controller or HandController()
+        self._controller = controller or HandController(hand_side=hand_side)
+        if self.hand_side != hand_side:
+            raise ValueError('Controller and backend must use the same hand')
         self._last_reported_device_id = ""
         self._port_scan_ts = float("-inf")
         self._port_scan_cache: tuple = ()
@@ -170,12 +173,16 @@ class HandBackend(ApplicationActions):
         return str(getattr(self._controller, "last_sync_status", ""))
 
     @property
+    def hand_side(self):
+        return getattr(self._controller, 'hand_side', 'left')
+
+    @property
     def calibration_snapshot_path(self):
         try:
             return self._calibration_workflow.snapshot_path
         except CalibrationSnapshotError:
             # Only the file-dialog starting directory; active persistence never falls back.
-            return CALIB_ACTIVE_SNAPSHOT_PATH
+            return hand_file(CALIB_ACTIVE_SNAPSHOT_PATH, self.hand_side)
 
     def read_contact_feedback(self, stream=None, *, tactile=False):
         history = getattr(self.tactile_comm if tactile else self.comm, 'feedback_history', None)

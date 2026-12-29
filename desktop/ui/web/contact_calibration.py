@@ -26,7 +26,7 @@ from desktop.core.dual_contact_calibration import (
     DualContactCapture, dual_events, joint_coverage, pair_joints, solve_dual_contact,
 )
 from desktop.core.tactile_geometry import FINGER_NAMES, SEGMENT_NAMES, SENSOR_LINKS, SENSOR_ORDER, module_points
-from desktop.paths import LOG_DIR
+from desktop.paths import LOG_DIR, hand_dir
 
 from .common import calibration_table, label
 from .hand_scene import SCENE, HandScene, add_force_arrow, draw_force_arrow, make_camera
@@ -73,6 +73,7 @@ def _endpoints(snapshot):
 
 
 def build(hand, _act):
+    hand_side = getattr(hand, 'hand_side', 'left')
     session, pending = [], []
     selected = None
     next_id = 0
@@ -105,10 +106,10 @@ def build(hand, _act):
             status = label().classes('shrink-0')
             status.set_text(INSTRUCTIONS)
             coverage_hint = label().classes('shrink-0')
-    scene = ui.scene(grid=False, camera=make_camera(), background_color='#ffffff',
+    scene = ui.scene(grid=False, camera=make_camera(hand_side), background_color='#ffffff',
                      **SCENE).classes('w-full shrink-0').style('height:clamp(300px, 42dvh, 540px)')
     cells, actions = calibration_table(FINGER_NAMES, ('Gap P90 mm', 'Center P90 mm'), lambda i: record_one(i))
-    view = HandScene(scene)
+    view = HandScene(scene, hand_side)
     sensor_by_link = {link: key for key, link in SENSOR_LINKS.items()}
 
     def add_sensor(link, parent):
@@ -179,8 +180,11 @@ def build(hand, _act):
         draw_forces(None)
         update_coverage()
 
+    def closed():
+        return getattr(hand, 'application_closed', False)
+
     def busy():
-        return recording or solving or zero_id is not None
+        return recording or solving or zero_id is not None or closed()
 
     def record_one(i):
         if not recording:
@@ -206,7 +210,7 @@ def build(hand, _act):
         next_id = session[-1][0]['traj'] + 1 if session else 0
         started = time.time()
         stamp = datetime.fromtimestamp(started).strftime('%Y%m%d_%H%M%S')
-        path = LOG_DIR / 'contact_calibration' / f'contact_{stamp}_{token_urlsafe(6)}.jsonl'
+        path = hand_dir(LOG_DIR, hand_side) / 'contact_calibration' / f'contact_{stamp}_{token_urlsafe(6)}.jsonl'
         try:
             archive = ContactRecording(path, started, device, _endpoints(snapshot), next_id, finger=finger)
         except (OSError, ValueError) as exc:
@@ -279,6 +283,8 @@ def build(hand, _act):
         try:
             mappings = initial_mappings(*manual)
             result = await run.cpu_bound(solve_dual_contact, events, mappings)
+            if closed():
+                return
             if result:
                 solution, stale = result, False
                 source = 'Held out' if result['held_out'] else 'Training only'
@@ -296,7 +302,7 @@ def build(hand, _act):
         if solution is None or stale or busy() or not save.enabled:
             return
         refresh(hand.application_snapshot(include_curves=False))
-        if not save.enabled:
+        if not save.enabled or closed():
             return
         try:
             save_contact(hand.calibration_snapshot_path, solution,
@@ -331,7 +337,7 @@ def build(hand, _act):
 
     def refresh(snapshot):
         nonlocal stream, pressure_stream, capture, latest_force, zero_id, manual, stale, next_id
-        if snapshot is None:
+        if snapshot is None or closed():
             if recording:
                 end_recording('Recording interrupted.')
             else:

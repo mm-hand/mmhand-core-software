@@ -38,9 +38,15 @@ def _register_meshes():
     app.add_static_files(MESH_ROUTE, URDF_DIR / 'meshes')
 
 
-def make_camera():
+def camera_pose(hand_side='left'):
+    if hand_side == 'right':
+        return dict(CAMERA, y=-CAMERA['y'], look_at_y=-CAMERA['look_at_y'])
+    return CAMERA.copy()
+
+
+def make_camera(hand_side='left'):
     camera = ui.scene.perspective_camera(fov=FOV, near=0.01)
-    for key, value in CAMERA.items():
+    for key, value in camera_pose(hand_side).items():
         setattr(camera, key, value)
     return camera
 
@@ -91,9 +97,10 @@ def draw_force_arrow(arrow, force):
 class HandScene:
     """One scene, any number of hand models that share the same URDF tree."""
 
-    def __init__(self, scene):
+    def __init__(self, scene, hand_side='left'):
         _register_meshes()
         self.scene = scene
+        self.hand_side = hand_side
         self.links, self.roots, self.by_parent, self.indices = _tree()
         self.models = {}
 
@@ -101,6 +108,9 @@ class HandScene:
         motors, origin_groups, meshes = [], {}, {}
         with self.scene:
             with self.scene.group() as group:
+                # Mirror only the display root, including all link-attached overlays.
+                if self.hand_side == 'right':
+                    group.scale(1, -1, 1)
                 for root in self.roots:
                     self._add_link(root, color, opacity, origins or {},
                                    motors, origin_groups, meshes, on_link)

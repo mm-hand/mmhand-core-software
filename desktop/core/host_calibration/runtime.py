@@ -16,7 +16,7 @@ from pathlib import Path
 import threading
 import time
 
-from desktop.paths import CALIB_ACTIVE_SNAPSHOT_PATH, LOG_DIR
+from desktop.paths import CALIB_ACTIVE_SNAPSHOT_PATH, LOG_DIR, hand_file
 
 from ..angle_mapping import get_spec, urdf_manual_scaled_mapping_metadata
 from ..calibration_snapshot import (
@@ -85,7 +85,8 @@ class HostCalibrationIO:
         self.selected_joint_mask = int(selected_joint_mask)
         self.active_joint_mask = self.selected_joint_mask
         self.selected_motor_mask = int(selected_motor_mask) & VALID_MOTOR_MASK
-        self.snapshot_store = snapshot_store or CalibrationSnapshotStore(CALIB_ACTIVE_SNAPSHOT_PATH)
+        self.hand_side = getattr(controller, 'hand_side', 'left')
+        self.snapshot_store = snapshot_store or CalibrationSnapshotStore(hand_file(CALIB_ACTIVE_SNAPSHOT_PATH, self.hand_side))
         self.snapshot_identity = {}
         self._cancel = threading.Event()
         self._initial_prepared = False
@@ -987,9 +988,10 @@ class HostCalibrationIO:
         问题关闭后删除本方法及其调用，或收敛到正式 trace。
         """
         if self._publish_log_path is None:
-            CALIB_PUBLISH_LOG_DIR.mkdir(parents=True, exist_ok=True)
+            directory = hand_file(CALIB_PUBLISH_LOG_DIR, self.hand_side)
+            directory.mkdir(parents=True, exist_ok=True)
             stamp = time.strftime('%Y%m%d_%H%M%S', time.localtime())
-            self._publish_log_path = CALIB_PUBLISH_LOG_DIR / f'calib_publish_{stamp}.csv'
+            self._publish_log_path = directory / f'calib_publish_{stamp}.csv'
             with self._publish_log_path.open('w', encoding='utf-8') as stream:
                 stream.write('host_time,token,mask,' + ','.join(
                     f'M{m:02d}_target,M{m:02d}_actual' for m in range(MOTOR_COUNT)) + '\n')

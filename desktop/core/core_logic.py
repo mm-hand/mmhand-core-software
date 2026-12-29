@@ -43,7 +43,7 @@ from .device_state_store import (
     canonical_product_fingerprint,
 )
 from .motor_mapping import MOTOR_TO_JOINT_INDEX, motor_abs_after_tendon_action, motor_tendon_shorten_abs_sign
-from desktop.paths import CALIB_ACTIVE_SNAPSHOT_PATH
+from desktop.paths import CALIB_ACTIVE_SNAPSHOT_PATH, hand_file
 from .robot_model import source as robot_model_source
 from .protocol import (
     ServoOnlineCheck,
@@ -205,7 +205,8 @@ class HandController:
     包含：ENCODER_COUNT 路关节目标角，MOTOR_COUNT 路直驱电机原始值。
     """
 
-    def __init__(self):
+    def __init__(self, *, hand_side='left'):
+        self._hand_side = hand_side
         self._applied_output_margins = None
         self.comm: Optional[LowerComputerComm] = None
         self.current_state = HandModel()
@@ -227,7 +228,7 @@ class HandController:
         self._persistence_thread = None
         self._persistence_diagnostics = None
         self.last_sync_status = "Not connected"
-        self._multiturn_store = BundleMultiTurnStore(CALIB_ACTIVE_SNAPSHOT_PATH)
+        self._multiturn_store = BundleMultiTurnStore(self.calibration_snapshot_path)
         self._multiturn_store_payload: Optional[dict] = None
         self._multiturn_store_identity = None
         self._multiturn_store_checked_at = 0.0
@@ -643,8 +644,12 @@ class HandController:
                 "product_fingerprint": canonical_product_fingerprint(reported)}
 
     @property
+    def hand_side(self):
+        return self._hand_side
+
+    @property
     def calibration_snapshot_path(self):
-        return CALIB_ACTIVE_SNAPSHOT_PATH
+        return hand_file(CALIB_ACTIVE_SNAPSHOT_PATH, self.hand_side)
 
     def _multiturn_identity(self, state: HandModel) -> Optional[dict]:
         device_id = self.servo_abs_zero_device_id(state)

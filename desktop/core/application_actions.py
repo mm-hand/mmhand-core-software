@@ -20,7 +20,7 @@ import threading
 import time
 from uuid import uuid4
 
-from desktop.paths import RUN_DATA_DIR, CALIB_ACTIVE_SNAPSHOT_PATH, CONFIG_DIR, relative_display
+from desktop.paths import RUN_DATA_DIR, CALIB_ACTIVE_SNAPSHOT_PATH, hand_dir, hand_file, relative_display
 from .angle_mapping import get_spec, validate_manual_pair
 from .calibration_diagnostics import (
     format_calibration_diagnostic, format_calibration_warning, format_calibration_batch_summary,
@@ -37,7 +37,7 @@ from .id_actions import IdResetActions
 from .manual_tightening import ManualTightening
 from .user_issues import operation_issue, issue_text, host_issue, IssueMessage
 from .tactile_geometry import FINGER_NAMES, SEGMENT_NAMES, SENSOR_ORDER
-from .control_parameters import ControlParameterStore
+from .control_parameters import CURRENT_PATH, ControlParameterStore
 from .protocol import (
     ServoOnlineCheck,
     DIRECT_SERVO_SPEED, DIRECT_SERVO_ACC,
@@ -165,7 +165,7 @@ class ApplicationActions(IdResetActions):
 
     def _init_application_actions(self):
         self._init_id_reset()
-        self._control_parameters = ControlParameterStore()
+        self._control_parameters = ControlParameterStore(hand_file(CURRENT_PATH, self.hand_side))
         self._control_parameter_sync = 'INVALID' if self._control_parameters.error else 'PENDING'
         # P4 在 RESET/状态过渡时会短暂拒绝参数 SET（ACK status=8）。保留次数与
         # 下次重试时间，让后台轮询按 0.5/1/2s 退避重试，而不是一次失败就卡死。
@@ -234,6 +234,8 @@ class ApplicationActions(IdResetActions):
 
     def request_save_control_parameters(self, proposed):
         with self._application_lock:
+            if self._application_closed:
+                return OperationResult(False, None, 'This hand session is closed.')
             if self._calibration_operation_id or self._calibration_workflow.is_host_calibration_active():
                 return OperationResult(False, None, 'Wait for calibration to finish before changing control parameters')
             try:
@@ -258,6 +260,8 @@ class ApplicationActions(IdResetActions):
 
     def request_restore_control_defaults(self):
         with self._application_lock:
+            if self._application_closed:
+                return OperationResult(False, None, 'This hand session is closed.')
             if self._calibration_operation_id or self._calibration_workflow.is_host_calibration_active():
                 return OperationResult(False, None, 'Wait for calibration to finish before changing control parameters')
             try:
@@ -396,13 +400,48 @@ class ApplicationActions(IdResetActions):
             if port and identity == self._p4_reconnect_identity and not self.is_comm_connected():
                 self._queue_connect(port, reconnect_identity=identity)
 
-    def close_application(self):
+    @property
+    def application_closed(self):
+        return self._application_closed
+
+    def link_in_use(self, name):
+        # A dropped cable is not a disconnect: discovery can still reopen it.
+        if name == 's3':
+            return self.tactile_comm is not None or self.is_tactile_serial_connected()
+        return bool(self.is_comm_connected() or self._connected_at_monotonic
+                    or self._p4_reconnect_identity is not None)
+
+    def hand_switch_blocker(self):
         with self._application_lock:
+            if self._application_closed:
+                return 'This hand session is closed.'
+            if self.link_in_use('p4') or self.link_in_use('s3'):
+                return 'Disconnect P4 and S3 before switching hands.'
+            if (self._application_busy or self._application_connect or self._manual_transaction_active
+                    or self._calibration_operation_id or self._import_operation_id
+                    or (self._calibration_prepare_thread and self._calibration_prepare_thread.is_alive())
+                    or self._calibration_workflow.is_host_calibration_active()
+                    or self._calibration_workflow.is_import_active()
+                    or self._replay_motion_active or self.ros2_output_armed()
+                    or (self._replay_service and self._replay_service.is_running())
+                    or self._recorder.is_running()
+                    or (self._recording_thread and self._recording_thread.is_alive())):
+                return 'Wait for the current operation to finish before switching hands.'
+            return ''
+
+    def close_application(self, *, for_hand_switch=False):
+        with self._application_lock:
+            if for_hand_switch:
+                # Recheck under the same lock as submit_operation, even if the UI was idle.
+                reason = self.hand_switch_blocker()
+                if reason:
+                    raise RuntimeError(reason)
             if self._application_closed:
                 return
             self._application_closed = True
             self._p4_reconnect_identity = None
-        self.stop_motion(emergency=True, source='application shutdown')
+        if not for_hand_switch:
+            self.stop_motion(emergency=True, source='application shutdown')
         self._application_stop.set()
         if self._discovery_thread:
             self._discovery_thread.join(timeout=2)
@@ -413,10 +452,13 @@ class ApplicationActions(IdResetActions):
             self._replay_service.shutdown()
         self._recorder.stop()
         self.set_recording_packet_sink(None)
-        self.disconnect_tactile_serial()
-        self.shutdown(stop_lower=True)
+        # A hand switch requires explicit disconnect, which already flushed the anchors.
+        if not for_hand_switch:
+            self.disconnect_tactile_serial()
+            self.shutdown(stop_lower=True)
         self._calibration_workflow._executor.shutdown(wait=True, cancel_futures=True)
-        close_session_log()
+        if not for_hand_switch:
+            close_session_log()
 
     def acknowledge_calibration_alert(self, operation_id):
         """Mark one calibration result dialog as shown; survives page reloads."""
@@ -467,14 +509,16 @@ class ApplicationActions(IdResetActions):
             self._ros_reason = str(reason)
 
     def calibration_storage_paths(self):
+        default = hand_file(CALIB_ACTIVE_SNAPSHOT_PATH, self.hand_side)
         try:
             current = self._controller.calibration_snapshot_path
         except (ValueError, RuntimeError):
-            current = CALIB_ACTIVE_SNAPSHOT_PATH
-        return dict(current=str(current), default=str(CALIB_ACTIVE_SNAPSHOT_PATH),
-                    data_dir=relative_display(CONFIG_DIR))
+            current = default
+        return dict(current=str(current), default=str(default), data_dir=relative_display(default.parent))
 
-
+    @property
+    def run_data_dir(self):
+        return hand_dir(RUN_DATA_DIR, self.hand_side)
 
     def request_task_diagnostics(self, enabled):
         return self.submit_operation('Task Diagnostics Subscription', lambda _: (self.set_task_diag_subscription(bool(enabled)), 'Task diagnostics subscription requested'))
@@ -483,7 +527,7 @@ class ApplicationActions(IdResetActions):
         def load(_):
             if not self._replay_service:
                 return False, 'Replay service is not running'
-            directory = RUN_DATA_DIR / 'imports'
+            directory = self.run_data_dir / 'imports'
             directory.mkdir(parents=True, exist_ok=True)
             path = directory / (uuid4().hex + '_' + Path(name).name)
             path.write_bytes(content)
@@ -1664,7 +1708,7 @@ class ApplicationActions(IdResetActions):
         def preview(_):
             if len(content) > 10_000_000:
                 return False, 'Calibration file exceeds 10 MB'
-            directory = RUN_DATA_DIR / 'imports'
+            directory = self.run_data_dir / 'imports'
             directory.mkdir(parents=True, exist_ok=True)
             path = directory / (uuid4().hex + '.mmcal.json')
             path.write_bytes(content)
@@ -1877,7 +1921,7 @@ class ApplicationActions(IdResetActions):
                     with self._recording_lock:
                         if self._application_closed or not self._save_data or not self._fresh_application_state():
                             return
-                        self._recorder.start(str(RUN_DATA_DIR), topics=self._recording_topics,
+                        self._recorder.start(str(self.run_data_dir), topics=self._recording_topics,
                             meta={'fingerprint': self.get_state_snapshot().product_fingerprint})
                         self.set_recording_packet_sink(self._recorder.record_packets)
                         if not self.set_control_trace_subscription(True):

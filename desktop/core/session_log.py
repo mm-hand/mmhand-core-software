@@ -13,7 +13,7 @@ from datetime import datetime
 from threading import Lock
 from typing import Deque, Iterable, Optional
 
-from desktop.paths import LOG_DIR
+from desktop.paths import LOG_DIR, hand_dir
 
 SESSION_LOG_DIR = str(LOG_DIR)
 # UI 只保留最近 2000 行、每行 300 字符；磁盘文件保存本次运行的全部日志。
@@ -138,6 +138,16 @@ _SESSION_LOG = SessionLog()
 
 def start_session_log(directory: str = SESSION_LOG_DIR) -> Optional[str]:
     return _SESSION_LOG.start(directory)
+
+
+def switch_session_log(hand_side: str) -> None:
+    """Rotate both the disk log and the in-memory console after the old hand stops."""
+    global _SESSION_LOG
+    previous = _SESSION_LOG.close_and_save()
+    _SESSION_LOG = SessionLog()
+    if previous:
+        _SESSION_LOG.start(str(hand_dir(LOG_DIR, hand_side)))
+    log_session('SESSION', f'hand: {hand_side}')
 
 
 def log_session(source: str, message: str) -> None:

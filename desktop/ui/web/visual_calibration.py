@@ -11,7 +11,7 @@ from time import monotonic
 import numpy as np
 from nicegui import run, ui
 
-from desktop.paths import LOG_DIR
+from desktop.paths import LOG_DIR, hand_dir
 from desktop.core.contact_calibration import FINGER_JOINTS, initial_mappings, save_contact, signed_counts
 from desktop.core.kinematics import joint_limits
 from desktop.core.visual_calibration import (
@@ -63,6 +63,7 @@ def _merge_fit(previous, fitted):
 
 
 def build(hand, camera, *, opening_from_url=False):
+    hand_side = getattr(hand, 'hand_side', 'left')
     owner = token_urlsafe(24)
     assigned = dict.fromkeys(('Palm', *FINGERS))
     visible = solving = saved = False
@@ -106,11 +107,14 @@ def build(hand, camera, *, opening_from_url=False):
                 image = VisualPreview()
         with ui.column().classes('grow basis-80 gap-1 min-w-0'):
             ui.label('Gray: Joint Calibration · Light blue: fitted pose').classes('text-sm')
-            scene = ui.scene(grid=False, camera=make_camera(), background_color='#ffffff',
+            scene = ui.scene(grid=False, camera=make_camera(hand_side), background_color='#ffffff',
                              width=620, height=460).classes('w-full').style(preview_height)
-            view = HandScene(scene)
+            view = HandScene(scene, hand_side)
 
     cells, actions = calibration_table(FINGERS, ('Pos. mm', 'Rot. °'), lambda i: record_one(i))
+
+    def closed():
+        return getattr(hand, 'application_closed', False)
 
     def current():
         return hand.application_snapshot(include_curves=False)
@@ -255,6 +259,8 @@ def build(hand, camera, *, opening_from_url=False):
 
     def toggle():
         nonlocal owner
+        if closed():
+            return
         running, *_ = camera.snapshot(owner)
         if running:
             if stream is not None:
@@ -281,7 +287,7 @@ def build(hand, camera, *, opening_from_url=False):
 
     def begin(tips):
         nonlocal session, stream, active_reference, frame_seq, mappings, next_update, started_at
-        if not visible or stream is not None or solving:
+        if not visible or stream is not None or solving or closed():
             return
         state = hand.get_state_snapshot()
         ready = recording_reference(current(), state, tips, _manual(state))
@@ -298,7 +304,7 @@ def build(hand, camera, *, opening_from_url=False):
             refresh(current())
             return
         stamp = datetime.fromtimestamp(started).strftime('%Y%m%d_%H%M%S')
-        path = LOG_DIR / 'visual_calibration' / f'visual_{stamp}_{token_urlsafe(6)}.jsonl'
+        path = hand_dir(LOG_DIR, hand_side) / 'visual_calibration' / f'visual_{stamp}_{token_urlsafe(6)}.jsonl'
         try:
             recording = VisualRecording(assigned['Palm'], tips, ready[1], started, path=path)
         except (OSError, ValueError) as exc:
@@ -364,7 +370,7 @@ def build(hand, camera, *, opening_from_url=False):
 
     async def solve_now():
         nonlocal solution, solving, saved, fitted_mounts, next_mount_check
-        if not solve.enabled or not dirty:
+        if not solve.enabled or not dirty or closed():
             return
         mounts = check_mounts()
         if mounts is None:
@@ -376,6 +382,8 @@ def build(hand, camera, *, opening_from_url=False):
         try:
             changed = {i: samples[i] for i in sorted(dirty)}
             fit = await run.cpu_bound(solve_visual, changed, initial_mappings(*reference[1]), mounts=mounts)
+            if closed():
+                return
             if fit is None:
                 set_status('Fit interrupted. Try Solve again.')
                 return
@@ -398,11 +406,11 @@ def build(hand, camera, *, opening_from_url=False):
             solving = False
             next_mount_check = 0.
             if visible:
-                refresh(current())
+                refresh(None if closed() else current())
 
     def save_now():
         nonlocal saved
-        if not save.enabled:
+        if not save.enabled or closed():
             return
         if check_mounts() is None or dirty:
             refresh(current())
@@ -429,7 +437,7 @@ def build(hand, camera, *, opening_from_url=False):
 
     def refresh(snapshot):
         nonlocal visible, rendered
-        visible = snapshot is not None
+        visible = snapshot is not None and not closed()
         if not visible:
             camera.stop(owner)
             image._props['endpoint'] = ''

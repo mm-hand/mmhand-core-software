@@ -9,8 +9,10 @@
 """
 import os
 import socket
+from threading import Lock
 
 from desktop.core.hand_backend import HandBackend
+from desktop.core.session_log import switch_session_log
 from desktop.replay.replay_service import ReplayService
 from desktop.ros2.joint_targets import Ros2JointTargetBridge
 
@@ -35,61 +37,99 @@ def resolve_ui_port(host='127.0.0.1', preferred=8080, span=UI_PORT_SCAN_SPAN):
     )
 
 
+class _HandSession:
+    """All browser tabs share one active backend and its motion sources."""
+
+    def __init__(self, hand, ros2_enabled):
+        self.hand = hand
+        self._lock = Lock()
+        self._ros2_enabled = ros2_enabled
+        self._bridge = None
+        self._closed = False
+        hand.open_application(replay_service=ReplayService(hand))
+        self._start_bridge()
+
+    def _start_bridge(self):
+        if not self._ros2_enabled:
+            self.hand.set_ros_availability(False, 'Disabled by --no-ros2')
+            return
+        try:
+            self._bridge = Ros2JointTargetBridge(self.hand)
+            self._bridge.start()
+        except Exception as exc:
+            self.hand.set_ros_availability(False, f'ROS2 unavailable: {exc}')
+        else:
+            self.hand.set_ros_availability(True)
+
+    def switch(self, expected, side):
+        with self._lock:
+            if self._closed or expected is not self.hand:
+                raise RuntimeError('This hand session is closed. Reload the page.')
+            if side == expected.hand_side:
+                return
+            reason = expected.hand_switch_blocker()
+            if reason:
+                raise RuntimeError(reason)
+            # Prepare storage before retiring the old hand. A failed load must not
+            # leave the UI without a usable backend. No port opens on startup.
+            replacement = HandBackend(hand_side=side)
+            try:
+                replacement.open_application(replay_service=ReplayService(replacement))
+                expected.close_application(for_hand_switch=True)
+            except Exception:
+                replacement.close_application(for_hand_switch=True)
+                raise
+            self.hand = replacement
+            try:
+                if self._bridge:
+                    self._bridge.stop()
+            except Exception as exc:
+                replacement.set_ros_availability(False, f'ROS2 stop failed: {exc}')
+            else:
+                self._bridge = None
+                self._start_bridge()
+            switch_session_log(side)
+
+    def close(self):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                if self._bridge:
+                    self._bridge.stop()
+            finally:
+                self.hand.close_application()
+
+
 def run_ui(*, ros2_enabled=True, backend=None, show=True, port=8080):
     from nicegui import app, ui, run
     from desktop.ui.browser_view import PALM, VISUAL, build_page
-    hand = backend or HandBackend()
-    # 唯一外部目标入口：J00-J20 的角度（度）。
-    bridges = [Ros2JointTargetBridge(hand)] if ros2_enabled else []
-    hand.open_application(replay_service=ReplayService(hand))
+    session = _HandSession(backend or HandBackend(), ros2_enabled)
+
+    def shutdown():
+        try:
+            PALM.close()
+        finally:
+            try:
+                VISUAL.close()
+            finally:
+                session.close()
+
     try:
-        if bridges:
-            failures = []
-            for bridge in bridges:
-                try:
-                    bridge.start()
-                except Exception as exc:
-                    failures.append(f'{type(bridge).__name__}: {exc}')
-            if failures:
-                hand.set_ros_availability(False, 'ROS2 unavailable: ' + '; '.join(failures))
-            else:
-                hand.set_ros_availability(True)
-        else:
-            hand.set_ros_availability(False, 'Disabled by --no-ros2')
         @ui.page('/')
         def index(view: str = ''):
-            build_page(hand, view=view)
+            build_page(session.hand, view=view, switch_hand=session.switch)
 
-        async def shutdown():
-            try:
-                for bridge in reversed(bridges):
-                    await run.io_bound(bridge.stop)
-            finally:
-                try:
-                    await run.io_bound(PALM.close)
-                finally:
-                    try:
-                        await run.io_bound(VISUAL.close)
-                    finally:
-                        await run.io_bound(hand.close_application)
+        async def on_shutdown():
+            await run.io_bound(shutdown)
 
-        app.on_shutdown(shutdown)
+        app.on_shutdown(on_shutdown)
         bound_port = resolve_ui_port(preferred=port)
         if bound_port != port:
             print(f'[desktop] HTTP port {port} is occupied; serving on port {bound_port} instead')
         ui.run(host='127.0.0.1', port=bound_port, show=show, reload=False,
                title='MM-Hand GUI', favicon='🖐️')
     finally:
-        stop_error = None
-        for bridge in reversed(bridges):
-            try:
-                bridge.stop()
-            except Exception as exc:
-                stop_error = stop_error or exc
-        try:
-            VISUAL.close()
-            hand.close_application()
-        finally:
-            if stop_error:
-                raise stop_error
+        shutdown()
     return 0

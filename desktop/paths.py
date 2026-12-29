@@ -27,13 +27,26 @@ LOG_DIR = Path(os.environ.get("MMHAND_LOG_DIR") or (PROJECT_ROOT / "logs")).reso
 RUN_DATA_DIR = LOG_DIR
 
 
+def hand_dir(root: Path, hand_side: str) -> Path:
+    """Keep existing left-hand files in place; never seed right from left."""
+    if hand_side == 'left':
+        return root
+    if hand_side == 'right':
+        return root / 'right'
+    raise ValueError(f'Unknown hand: {hand_side!r}')
+
+
+def hand_file(path: Path, hand_side: str) -> Path:
+    return hand_dir(path.parent, hand_side) / path.name
+
+
 def relative_display(path) -> str:
     """Return a repository-relative POSIX path for UI text; never an absolute path."""
     resolved = Path(path).resolve()
     try:
-        return resolved.relative_to(PROJECT_ROOT).as_posix()
-    except ValueError:
         return Path(os.path.relpath(resolved, PROJECT_ROOT)).as_posix()
+    except ValueError:  # Windows paths on different drives have no relative form.
+        return f'…/{resolved.name}'
 
 
 def atomic_write_json(path, payload, *, indent=2) -> None:

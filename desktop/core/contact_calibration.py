@@ -350,10 +350,10 @@ def contact_mappings(payload):
             for name, item in (payload.get(CONTACT_KEY) or {}).items()}
 
 
-def active_origins():
-    """Hand 页用：从活动标定包读几何修正；没有就返回空。"""
+def active_origins(snapshot_path=None):
+    """Hand 页用：从所选手的标定包读几何修正；没有就返回空。"""
     try:
-        bundle = CalibrationSnapshotStore(CALIB_ACTIVE_SNAPSHOT_PATH).load()
+        bundle = CalibrationSnapshotStore(snapshot_path or CALIB_ACTIVE_SNAPSHOT_PATH).load()
     except (OSError, ValueError):
         return {}
     return {name: {"xyz": item["xyz"], "rpy": item["rpy"]}
