@@ -129,11 +129,16 @@ ROS2 and replay stay independent of UI.
   Min/Max/Span plus return-offset/travel-shortfall diagnostics. Both `Calibrate
   Selected` and `Calibrate All` ask whether all tendons are tightened on every
   run. Only `Start` proceeds. Cancelling or dismissing the dialog preserves
-  the current selection, even for `Calibrate All`. For J00/04/08/12, after the
-  workspace helpers move aside, both tendons wind at calibration speed. Each holds
-  its measured ABS the first time load magnitude reaches 200. The usual MAX sweep
-  starts once both have reached 200, even if the earlier load has since fallen.
-  Either motor reaching 500 or a 12 s timeout aborts this preload.
+  the current selection, even for `Calibrate All`.
+  A dual joint releases the secondary tendon by 3200 counts unless it can reuse
+  a measured workspace pose. The primary tightens to a load of at least 190
+  with verified motor movement and two stable encoder windows. The primary then
+  holds while the secondary tightens to 190. The reverse exchange requires at
+  least 12° of joint travel, movement of both motors and a secondary load of at
+  least 250. A failed dual joint stops the sequence. A single joint tightens,
+  settles at its measured position and releases until the encoder stabilizes
+  after at least 12° of travel. The release limit is two turns. Automatic
+  calibration stops on missing feedback, overload at 500 or phase timeout.
   Use the buttons on **Motor Calibration** to tighten individual tendons. The
   table shows each motor's load magnitude (`—` for missing or stale feedback).
   Dual tendons use Manual MIN (secondary) and MAX (primary), regardless of the
@@ -187,9 +192,9 @@ Joint Calibration shows the URDF_L_1 limits and compares the measured Manual
 span with the model's travel in encoder counts. With fresh P4 status and a valid,
 saved pair, a difference of at most 360 counts gives `READY`; a larger difference
 triggers an installation warning. This badge does not authorize motion.
-AUTO uses the same URDF_L_1 model for encoder angles, endpoint searches and
-neighbor clearance. MIN/MAX refer to the Manual raw endpoints, not necessarily
-the lower/higher model angle. The saved mapping and LUT use P4 control angles.
+Automatic motor calibration finds endpoints and clears neighboring fingers
+using load, motor travel and raw encoder feedback. MIN/MAX follow the Manual
+raw endpoints. The saved mapping and LUT use P4 control angles.
 
 P4 still uses the original control limits in `robot_model.json` and its existing
 calibration CRC. The desktop maps each control range linearly to the model

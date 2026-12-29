@@ -114,17 +114,20 @@ CALIBRATION_DIAGNOSTICS: Dict[int, CalibrationDiagnosticSpec] = {
     ),
     protocol.CALIB_DIAG_REASON_OVERLOAD: _spec(
         "Overload during calibration", ("load", "limit", "raw_load", "motor_mask"),
-        "Check for an over-tight tendon or mechanical jam. If the endpoints look right, "
-        "re-capture this joint's Manual Min/Max and raise the calibration load limit.",
+        "Remove external load and check for an over-tight tendon or mechanical jam before retrying.",
     ),
     protocol.CALIB_DIAG_REASON_END_TIMEOUT: _spec(
-        "Endpoint search timed out", ("elapsed_ms", "angle_deg_x1000", "encoder_raw", "motor_mask"),
+        "Endpoint search timed out", ("elapsed_ms", "limit_ms", "encoder_raw", "motor_mask"),
         "The tendon never reached the expected load or the joint never arrived. "
         "Remove trapped slack, then re-capture this joint's Manual Min/Max and retry.",
     ),
     protocol.CALIB_DIAG_REASON_ZERO_CROSS_INVALID: _spec(
         "Invalid zero-position estimate", ("taut", "zero", "tight", "motor_mask"),
         "Check the encoder installation and magnet mounting, the calibration start pose, and tendon preload.",
+    ),
+    protocol.CALIB_DIAG_REASON_WRAP_TOO_LARGE: _spec(
+        "Encoder span is near a full turn", ("encoder_span", "tight", "max", "motor_mask"),
+        "Check the magnetic encoder installation and magnet mounting, mapping, and the multi-turn anchor.",
     ),
     protocol.CALIB_DIAG_REASON_ABS_LIMIT_INVALID: _spec(
         "Servo target exceeds the safe absolute range", ("command_abs", "min", "max", "motor_mask"),
@@ -177,9 +180,18 @@ CALIBRATION_DIAGNOSTICS: Dict[int, CalibrationDiagnosticSpec] = {
         "Check power, bus communication, and multi-turn mode for the unresolved motor mask.",
         kinds=("hex", "hex", "hex", "hex"),
     ),
+    protocol.CALIB_DIAG_REASON_RELEASE_OVER_TWO_TURNS: _spec(
+        "Single-tendon release exceeded two turns",
+        ("released_counts", "limit_counts", "next_released_counts", "motor_mask"),
+        "Check for a detached or broken tendon, wrong winding direction, or encoder motion mismatch.",
+    ),
     protocol.CALIB_DIAG_REASON_MOTOR_MAPPING_INVALID: _spec(
         "Invalid joint-to-servo mapping", ("joint", "primary", "secondary", "motor_mask"),
         "Check the J/M and primary/secondary motor mapping in HardwareMap.",
+    ),
+    protocol.CALIB_DIAG_REASON_RESULT_SPAN_INVALID: _spec(
+        "Invalid magnetic encoder travel", ("encoder_span", "endpoint_a", "endpoint_b", "motor_mask"),
+        "Check the encoder installation and magnet mounting, mechanical endpoints, and whether SPI/CAN data updates in real time.",
     ),
     protocol.CALIB_DIAG_REASON_RESULT_BUILD_FAILED: _spec(
         "Calibration result or LUT build failed", ("sample_count", "encoder_span", "lut_count", "motor_mask"),

@@ -90,6 +90,10 @@ def _success():
 def machines(monkeypatch):
     calls = []
     outcomes = {}
+    monkeypatch.setattr(flow, "reset_dual_workspace_cache",
+                        lambda io: calls.append(("reset_cache",)))
+    monkeypatch.setattr(flow, "invalidate_dual_workspace_cache_joint",
+                        lambda io, joint: calls.append(("invalidate", joint)))
     monkeypatch.setattr(flow, "build_dynamic_workspace_motor_mask",
                         lambda io, joints, **_: 0)
 
@@ -184,7 +188,8 @@ def test_dual_and_single_joints_use_original_speed_and_motion_window(machines):
         if call[0] not in ("single", "dual"):
             continue
         params = call[-1]
-        assert (params.tightenSpeedCountsPerSec, params.servoSpeed) == (400, 400)
+        assert (params.tightenSpeedCountsPerSec, params.servoSpeed,
+                params.windowServoDeltaCounts) == (400, 400, 50)
         assert params.windowMs == 200
         assert params.servoAcc == 20
 
@@ -192,7 +197,8 @@ def test_dual_and_single_joints_use_original_speed_and_motion_window(machines):
 def test_explicit_joint_machine_parameters_are_preserved(machines):
     io = _IO()
     calls, _ = machines
-    params = AutoCalibrationParams(tightenSpeedCountsPerSec=150, servoSpeed=150)
+    params = AutoCalibrationParams(tightenSpeedCountsPerSec=150, servoSpeed=150,
+                                   windowServoDeltaCounts=18)
     session = flow.run(io, 1, _mask((0,)), lambda *_: None, params=params)
     assert session.success
     assert next(call[-1] for call in calls if call[0] == "dual") is params
@@ -213,29 +219,17 @@ def test_single_failure_continues_and_preserves_successful_results(machines):
     assert session.records[0]["has_next_joint"] is True
 
 
-def test_dual_failure_blocks_only_its_finger(machines):
+@pytest.mark.parametrize("joint,aborted", [(0, False), (1, True)])
+def test_dual_failure_and_single_abort_stop_without_committing_failure(machines, joint, aborted):
     io = _IO()
     calls, outcomes = machines
-    outcomes[0] = {"success": False, "aborted": False,
-                   "reason": "mechanical fault", "result": None, "limits": {}}
-    session = flow.run(io, (1 << 0) | (1 << 1) | (1 << 14), _mask((0, 1, 14)),
-                       lambda *_: None)
-    assert not session.success
-    assert session.failed_joint_mask == (1 << 0) | (1 << 1)
-    assert session.blocked_joint_mask == 1 << 1
-    assert [item[1] for item in calls if item[0] in ("single", "dual")] == [0, 14]
-    assert [item[1] for item in io.calls if item[0] == "commit"] == [14]
-
-
-def test_aborted_joint_stops_the_session(machines):
-    io = _IO()
-    calls, outcomes = machines
-    outcomes[1] = {"success": False, "aborted": True,
-                   "reason": "control lost", "result": None, "limits": {}}
-    session = flow.run(io, (1 << 1) | (1 << 14), _mask((1, 14)), lambda *_: None)
-    assert not session.success
-    assert [item[1] for item in calls if item[0] in ("single", "dual")] == [1]
+    outcomes[joint] = {"success": False, "aborted": aborted,
+                       "reason": "mechanical fault", "result": None, "limits": {}}
+    session = flow.run(io, (1 << joint) | (1 << 14), _mask((joint, 14)), lambda *_: None)
+    assert not session.success and session.failed_joint_mask == 1 << joint
+    assert [item[1] for item in calls if item[0] in ("single", "dual")] == [joint]
     assert not any(item[0] == "commit" for item in io.calls)
+    assert session.records[0]["has_next_joint"] is False
 
 
 @pytest.mark.parametrize("step", ["prepare", "commit"])

@@ -14,7 +14,6 @@ from desktop.core.host_calibration.time_alignment import TimeAlignmentError
 from desktop.core.host_calibration.math import (
     TendonRawFitBuffer, build_calibration_result, build_tendon_lut,
 )
-from desktop.core.kinematics import joint_limits
 from desktop.core.protocol import (
     CMD_CALIB_LOAD_JOINT, CMD_CALIB_LOAD_LIMITS, CMD_MANUAL_ENCODER_SINGLE,
     CMD_RESET, SYSTEM_STATE_IDLE, SYSTEM_STATE_RUN_DIRECT, SYSTEM_STATE_UNCONTROLLABLE,
@@ -64,17 +63,6 @@ def io(monkeypatch):
     port = controller.create_host_calibration_io(lambda: False, 2, 4, snapshot_store=store)
     monkeypatch.setattr(runtime, 'log_session', lambda *_args: None)
     return port
-
-
-@pytest.mark.parametrize('joint', range(21))
-def test_auto_sweep_maps_manual_raw_to_desktop_urdf(io, joint):
-    start, end = joint_limits()[joint]
-    if joint in (0, 4, 8, 12):
-        start, end = end, start
-    encoder = io.controller.current_state.encoders[joint]
-    for raw in (6000, 8000, 10000, 10400):
-        encoder.raw_sensor = raw
-        assert io.angle(joint) == pytest.approx(start + (end - start) * (raw - 6000) / 4000)
 
 
 def test_auto_j04_writeback_uses_increasing_p4_angles_not_reversed_model_axis(io):
@@ -1000,36 +988,6 @@ def test_host_zero_finish_failure_stops_ordinary_motion(io, monkeypatch):
     monkeypatch.setattr(finish, 'finish_dual_zero', lambda *_args: (False, 'zero target rejected'))
     assert io.finish_session(True, 2, 0) == (False, 'zero target rejected')
     io.controller.comm.send_command.assert_called_once_with('stop')
-
-
-def test_finish_session_pulls_moved_workspace_helpers_back(io, monkeypatch):
-    from desktop.core.host_calibration import finish
-
-    state = io.controller.current_state
-    io.selected_joint_mask = 1 << 10
-    state.auto_calibration_valid_bitmap = (1 << 10) | (1 << 4)
-    io.note_workspace_helper(4)
-    io.note_workspace_helper(12)  # 无标定的辅助关节不能进收绳范围
-    monkeypatch.setattr(io, '_release_motion', lambda: True)
-    scope = MagicMock(return_value=True)
-    io.controller.set_active_scope = scope
-    pull_masks = []
-
-    def ack(command, value):
-        if command == runtime.CMD_PULL_JOINT_INTO_WORKSPACE:
-            pull_masks.append(value)
-            state.pull_joint_into_workspace_sequence += 1
-            state.pull_joint_into_workspace_status = 2
-        return True
-
-    monkeypatch.setattr(io, '_ack', ack)
-    monkeypatch.setattr(finish, 'finish_dual_zero', lambda *_args: (True, 'done'))
-    assert io.finish_session(True, 1 << 10, 0) == (True, 'done')
-    motors, joints = scope.call_args.args[:2]
-    assert joints == (1 << 10) | (1 << 4)
-    assert motors == (1 << 5) | (1 << 6) | (1 << 13)
-    assert pull_masks == [('pull_joint_into_workspace', joints)]
-
 
 
 @pytest.mark.parametrize('target', [30000, -30000])

@@ -17,8 +17,8 @@ from dataclasses import dataclass, field
 
 from .config import (
     ENCODER_COUNT, TENDON_LUT_MAX_SAMPLES, kTendonRawSampleCapacity,
-    kTendonFitSampleStepDeg, kMaxTravelDeg, kLutStartDeg,
-    kLutZeroDeg, kCalibrationEncoderModulo,
+    kTendonFitSampleStepDeg, kMinTravelDeg, kMaxTravelDeg, kLutStartDeg,
+    kLutZeroDeg, kCalibrationEncoderModulo, kCalibrationEncoderHalfTurn,
     kMaxSegmentSlopeRatio,
 )
 
@@ -44,10 +44,9 @@ def forward_encoder_delta(start: int, end: int) -> int:
 
 def wrap_encoder_delta(target: int, actual: int) -> int:
     delta = target - actual
-    half = kCalibrationEncoderModulo // 2
-    while delta > half:
+    while delta > kCalibrationEncoderHalfTurn:
         delta -= kCalibrationEncoderModulo
-    while delta < -half:
+    while delta < -kCalibrationEncoderHalfTurn:
         delta += kCalibrationEncoderModulo
     return delta
 
@@ -126,38 +125,6 @@ def apply_contact_refinement(io, joint: int, result: dict) -> bool:
         return False
     result.update(relabel_lut(result, old_k, old_b, new_k, new_b))
     return True
-
-
-def manual_angle_deg(io, joint: int, raw: int | None = None) -> float | None:
-    """Map Manual raw endpoints to desktop URDF angles in hardware order.
-
-    Unlike the P4 mapping, the model angle can decrease with raw travel.
-    Extrapolate beyond the endpoints so the sweep sees where the joint stopped.
-    """
-    if not 0 <= joint < ENCODER_COUNT:
-        return None
-    manual = io.manual_reference(joint)
-    lo, hi = _manual_endpoints(manual)
-    if raw is None:
-        raw = io.encoder_raw(joint) if hasattr(io, 'encoder_raw') else io.encoder(joint)
-    if raw is None or not manual.get("valid", False):
-        return None
-    raw = int(raw)
-    if not all(0 <= value < kCalibrationEncoderModulo for value in (lo, hi, raw)):
-        return None
-    span = forward_encoder_delta(lo, hi)
-    start, end = io.sweep_endpoints(joint)
-    if not 0 < span < kCalibrationEncoderModulo:
-        return None
-    if not math.isfinite(start) or not math.isfinite(end):
-        return None
-    forward = forward_encoder_delta(lo, raw)
-    coordinate = forward
-    if forward > span:
-        above, below = forward - span, kCalibrationEncoderModulo - forward
-        coordinate = -below if below < above else forward
-    angle = start + (end - start) * coordinate / span
-    return angle if math.isfinite(angle) else None
 
 
 def map_manual_scaled_encoder_to_urdf(io, joint: int, result: dict,
@@ -249,7 +216,8 @@ def build_calibration_result(io, joint: int, taut_encoder: int,
     del zero_encoder
     span = forward_encoder_delta(taut_encoder, tight_encoder)
     total_deg = encoder_count_to_deg(span)
-    if span <= 0 or not math.isfinite(total_deg) or total_deg >= kMaxTravelDeg:
+    if (span <= 0 or not math.isfinite(total_deg)
+            or total_deg < kMinTravelDeg or total_deg >= kMaxTravelDeg):
         return None
     zero_fraction = f32(f32(kLutZeroDeg - kLutStartDeg) / total_deg)
     if zero_fraction <= 0.0 or zero_fraction >= 1.0:

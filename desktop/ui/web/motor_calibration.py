@@ -322,7 +322,8 @@ def build(hand, act, load_calibration, confirm):
         calibrate.set_enabled(idle)
         calibrate_all.set_enabled(idle)
         chosen = set(snapshot['selected_joints'])
-        selected.set_text(f"Selected: {len(chosen)} joints / {sum(m['joint'] in chosen for m in snapshot['motors'])} motors")
+        count = sum(m['joint'] in chosen for m in snapshot['motors'])
+        selected.set_text(f"Legacy calibration · Load and travel · Selected: {len(chosen)} joints / {count} motors")
         for m in buttons:
             blocks[m] = _tightening_block(snapshot, m)
         # A press may outlive its operation. Heartbeats must never relight a finished request.
