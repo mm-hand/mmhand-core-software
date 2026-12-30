@@ -61,6 +61,7 @@ from ..protocol import (
     parse_manual_cut_result_packet,
     parse_manual_encoder_reference_packet,
     parse_motor_abs_limit_packet,
+    parse_hand_binding_packet,
     parse_product_fingerprint_packet,
     parse_proto_ack,
     parse_tactile_zero_result,
@@ -104,6 +105,7 @@ STATE_SNAPSHOT_CRITICAL_PACKET_KINDS = frozenset({
     "fault_status",             # 过载故障位图
     "servo_online_status",
     "servo_route_status",       # 舵机路由/扫描配置
+    "hand_binding",
     "product_fingerprint",      # 产品指纹（启动握手依赖）
     "motor_abs_limit",          # ABS 可达范围
     "servo_logical_range",      # 舵机逻辑行程
@@ -126,6 +128,7 @@ class StateReducer:
         "fault_status": lambda self, owner, model, payload, time_ms, rx_at: self._apply_fault_status(owner, model, payload, time_ms, rx_at),
         "system_status": lambda self, owner, model, payload, time_ms, rx_at: self._apply_system_status(owner, model, payload, time_ms, rx_at),
         "servo_route_status": lambda self, owner, model, payload, time_ms, rx_at: self._apply_servo_route_status(owner, model, payload, time_ms, rx_at),
+        "hand_binding": lambda self, owner, model, payload, time_ms, rx_at: self._apply_hand_binding(owner, model, payload),
         "product_fingerprint": lambda self, owner, model, payload, time_ms, rx_at: self._apply_product_fingerprint(owner, model, payload, time_ms, rx_at),
         "safety_event": lambda self, owner, model, payload, time_ms, rx_at: self._apply_safety_event(owner, model, payload, time_ms, rx_at),
         "motor_abs_limit": lambda self, owner, model, payload, time_ms, rx_at: self._apply_motor_abs_limit(owner, model, payload, time_ms, rx_at),
@@ -686,18 +689,36 @@ class StateReducer:
             model.servo_route_bus = list(parsed["route_bus"])
             model.servo_route_state = list(parsed["route_state"])
             model.has_servo_route_status = True
+            model.monotonic_received['servo_route'] = time.monotonic()
             emitted = True
         return emitted
 
     def _reset_contract(self):
         self.hello_status = None
         self.fingerprint_contract = None
+        self.fingerprint_device = ''
+        self.binding = None
+
+    def _apply_hand_binding(self, owner, model, payload):
+        binding = parse_hand_binding_packet(payload)
+        if binding is None:
+            return False
+        if self.binding and (self.binding.device_id, self.binding.boot_id) != (binding.device_id, binding.boot_id):
+            self._reset_contract()
+            self.feedback_history.reset()
+            model.product_fingerprint = {}
+        self.binding = binding
+        self._update_contract(owner, model)
+        return True
 
     def _update_contract(self, owner, model):
         # ACK 和指纹可能乱序。右手必须等 P4 回报同一拓扑，左手仍兼容仅 ACK 的固件。
         matched = self.fingerprint_contract == owner._protocol_contract
-        compatible = self.hello_status == PROTO_ACK_STATUS_OK and (
-            matched or (self.fingerprint_contract is None and owner._hand_side == 'left'))
+        if self.binding:
+            matched = (matched and self.binding.topology == owner._protocol_contract[2]
+                       and self.fingerprint_device == self.binding.device_id)
+        legacy_left = not self.binding and self.fingerprint_contract is None and owner._hand_side == 'left'
+        compatible = self.hello_status == PROTO_ACK_STATUS_OK and (matched or legacy_left)
         owner._protocol_compatible = model.protocol_compatible = compatible
         owner._heartbeat_enabled = compatible
         model.has_product_fingerprint = compatible and matched
@@ -708,6 +729,7 @@ class StateReducer:
             return False
         if self.fingerprint_contract not in (None, owner._protocol_contract):
             return False
+        self.fingerprint_device = parsed['device_id']
         self.fingerprint_contract = parsed['protocol_version'], parsed['control_model_crc'], parsed['hardware_map_crc']
         model.product_fingerprint = parsed if self.fingerprint_contract == owner._protocol_contract else {}
         self._update_contract(owner, model)

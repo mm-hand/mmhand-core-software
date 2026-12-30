@@ -9,6 +9,7 @@
 """
 import struct
 import json
+from dataclasses import dataclass
 from enum import Enum, IntEnum
 from functools import cache
 from typing import List, Optional, Sequence, Tuple
@@ -656,6 +657,29 @@ def parse_control_trace_packet(payload: bytes) -> Optional[dict]:
         "actual_deg": [float(value) / 100.0 for value in actual_raw],
         "motor_command_abs": [int(value) for value in motor_command_abs],
     }
+
+
+@dataclass(frozen=True)
+class HandBinding:
+    device_id: str
+    topology: int
+    boot_id: int
+
+
+def parse_hand_binding_packet(payload: bytes) -> Optional[HandBinding]:
+    if len(payload) != 16:
+        return None
+    device, topology, boot = struct.unpack('>QII', payload)
+    return HandBinding(f'{device:016X}', topology, boot) if device and boot else None
+
+
+def build_hand_restart_cmd(binding: HandBinding, side: str) -> bytes:
+    target = protocol_contract(side)[2]
+    opposite = protocol_contract('left' if side == 'right' else 'right')[2]
+    if binding.topology != opposite or not binding.boot_id or not int(binding.device_id, 16):
+        raise ValueError('Expected a bound P4 and the opposite hand')
+    payload = struct.pack('>QIII', int(binding.device_id, 16), binding.topology, target, binding.boot_id)
+    return _build_command_frame(CMD_HAND_RESTART, payload)
 
 
 def parse_product_fingerprint_packet(payload: bytes) -> Optional[dict]:

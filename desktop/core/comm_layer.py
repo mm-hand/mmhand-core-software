@@ -190,6 +190,7 @@ P4_PACKET_KINDS = {
     PACKET_TYPE_SERVO_ONLINE_STATUS: "servo_online_status",
     PACKET_TYPE_FAULT_STATUS: "fault_status",
     PACKET_TYPE_SYSTEM_STATUS: "system_status",
+    protocol_codec.PACKET_TYPE_HAND_BINDING: "hand_binding",
     PACKET_TYPE_PRODUCT_FINGERPRINT: "product_fingerprint",
     PACKET_TYPE_SERVO_ROUTE_STATUS: "servo_route_status",
     PACKET_TYPE_SAFETY_EVENT: "safety_event",
@@ -934,7 +935,9 @@ class LowerComputerComm(_SerialSessionBase):
 
     _build_tactile_fingers = staticmethod(_build_tactile_fingers)
 
-    def __init__(self, port: str, baudrate: int = BAUDRATE, *, hand_side: str = 'left'):
+    def __init__(self, port: str, baudrate: int = BAUDRATE, *, hand_side: str = 'left', probing=False):
+        self.probing = probing
+        self._authorized_boot = None
         self.port = (port or "").strip()
         self.usb_identity = None
         self._hand_side = hand_side
@@ -1034,6 +1037,7 @@ class LowerComputerComm(_SerialSessionBase):
             self._frame_decoder.reset()
             self._firmware_text_buffer = bytearray()
             self._state_reducer.reset()
+            self._authorized_boot = None
             self.servo_config_errors.clear()
             self.servo_config_changes.clear()
             from .id_protocol import MaintenanceChannel
@@ -1280,6 +1284,29 @@ class LowerComputerComm(_SerialSessionBase):
                 break
 
     @property
+    def hand_binding(self):
+        return self._state_reducer.binding
+
+    @property
+    def latest_state(self):
+        return self._state_reducer.last_model
+
+    def verified_binding(self, side):
+        rx = self._state_reducer
+        binding = rx.binding
+        contract = protocol_codec.protocol_contract(side)
+        if (binding and binding.topology == contract[2] and rx.fingerprint_contract == contract
+                and binding.device_id == rx.fingerprint_device):
+            return binding
+        return None
+
+    def authorize_new_boot(self, binding):
+        if (not self.probing or binding != self.hand_binding or binding.topology
+                or self._state_reducer.hello_status is not None or self._state_reducer.fingerprint_contract):
+            raise RuntimeError('P4 binding changed before HELLO')
+        self._authorized_boot = binding
+
+    @property
     def handshake_rejected(self) -> bool:
         contract = self._state_reducer.fingerprint_contract
         return (self._state_reducer.hello_status == protocol_codec.PROTO_ACK_STATUS_CONTRACT_MISMATCH
@@ -1290,7 +1317,8 @@ class LowerComputerComm(_SerialSessionBase):
         contract = self._state_reducer.fingerprint_contract
         device_hand = next((side for side in ('left', 'right')
                             if contract == protocol_codec.protocol_contract(side)), None)
-        return dict(port=self.port, baudrate=self.baudrate,
+        return dict(port=self.port, baudrate=self.baudrate, usb_identity=self.usb_identity,
+                    binding=self.verified_binding(device_hand) if device_hand else None,
                     selected_hand=self._hand_side, device_hand=device_hand, fingerprint_contract=contract,
                     hello_status=self._state_reducer.hello_status, handshake_rejected=self.handshake_rejected,
                     rx_bytes=self._connection_rx_bytes, rx_packets=self._connection_rx_packets,
@@ -1553,7 +1581,7 @@ class LowerComputerComm(_SerialSessionBase):
 
     def send_command(self, cmd: SendCmd) -> bool:
         packet = self._encode_command(cmd)
-        if packet is None:
+        if packet is None or not self._allowed_during_probe(packet):
             return False
         if not getattr(self, "_protocol_compatible", False):
             if packet[2] in protocol_codec.COMMANDS_REQUIRING_HANDSHAKE:
@@ -1750,6 +1778,11 @@ class LowerComputerComm(_SerialSessionBase):
                 else:
                     self.tx_queue.not_empty.wait(remaining)
 
+    def _allowed_during_probe(self, data):
+        if data[2] == protocol_codec.CMD_HAND_RESTART:
+            return self.probing and self._authorized_boot is None
+        return not self.probing or data[2] in (protocol_codec.CMD_STOP, protocol_codec.CMD_STATE_SYNC_REQUEST)
+
     def _tx_loop(self):
         while self.running and self._transport.is_open:
             try:
@@ -1759,7 +1792,7 @@ class LowerComputerComm(_SerialSessionBase):
                 if (data and data[2] in protocol_codec.COMMANDS_REQUIRING_HANDSHAKE
                         and not self._protocol_compatible):
                     continue
-                if data:
+                if data and self._allowed_during_probe(data):
                     self._transport.write(data)
                     if self._is_high_rate_command(cmd):
                         self._last_motion_tx = time.monotonic()
@@ -1778,7 +1811,16 @@ class LowerComputerComm(_SerialSessionBase):
         now = time.monotonic()
         if now - self._last_heartbeat_tx < HOST_HEARTBEAT_INTERVAL_S:
             return
-        if self._state_reducer.fingerprint_contract is None and now < self._fingerprint_deadline:
+        binding = self.hand_binding
+        if self.probing:
+            # No timeout fallback after a restart, even if the OS reused the old COM number.
+            boot = self._authorized_boot
+            if not boot or not binding or (binding.device_id, binding.boot_id) != (boot.device_id, boot.boot_id):
+                return
+        if binding:
+            if binding.topology not in (0, self._protocol_contract[2]):
+                return
+        elif self._state_reducer.fingerprint_contract is None and now < self._fingerprint_deadline:
             return
         if not self._transport.is_open or self.handshake_rejected:
             return
@@ -1794,6 +1836,8 @@ class LowerComputerComm(_SerialSessionBase):
         self._update_tx_diag("host_heartbeat", len(data))
 
     def _encode_command(self, cmd: SendCmd) -> Optional[bytes]:
+        if isinstance(cmd, tuple) and cmd and cmd[0] == 'hand_restart':
+            return protocol_codec.build_hand_restart_cmd(cmd[1], cmd[2])
         if isinstance(cmd, tuple) and cmd and cmd[0] == 'maintenance_frame':
             return cmd[1]
         if isinstance(cmd, tuple) and len(cmd) == 4 and cmd[0] == "active_scope":
