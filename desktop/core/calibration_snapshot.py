@@ -43,6 +43,23 @@ class CalibrationSnapshotError(ValueError):
     """快照格式、完整性或版本不满足当前程序要求。"""
 
 
+def _same_hardware(saved: dict, current: dict) -> bool:
+    return (saved.get('device_id') == current.get('device_id')
+            and saved.get('urdf_repo_path') == current.get('urdf_repo_path')
+            and saved.get('product_fingerprint', {}).get('hardware_map_crc')
+            == current.get('product_fingerprint', {}).get('hardware_map_crc'))
+
+
+def validate_snapshot_identity(snapshot: dict, current: dict) -> None:
+    if any(snapshot.get(key) != current[key] for key in ('device_id', 'urdf_repo_path')):
+        raise CalibrationSnapshotError('calibration device or URDF identity mismatch')
+    stored = snapshot.get('product_fingerprint', {})
+    expected = current['product_fingerprint']
+    if any(stored.get(key) != expected[key] for key in (
+            'schema_version', 'manual_scaled_mapping_version', 'control_model_crc', 'hardware_map_crc')):
+        raise CalibrationSnapshotError('calibration model or feedback contract mismatch')
+
+
 def upgrade_snapshot_to_current(payload: dict) -> dict:
     """V4 -> V5：补 angleK/angleB、新 CRC/指纹并重新封存；不重做物理标定。"""
     version = int(payload.get("manual_scaled_mapping_version", 0) or 0)
@@ -132,6 +149,8 @@ class CalibrationSnapshotStore:
         try:
             current = read_snapshot(self.path)
         except (CalibrationSnapshotError, OSError):
+            return payload
+        if not _same_hardware(current, payload):
             return payload
         kept_mask, kept_abs, _kept_raw = multiturn_anchor_fields(current)
         have_mask, have_abs, _have_raw = multiturn_anchor_fields(payload)
@@ -691,8 +710,7 @@ def _update_manual_snapshot_locked(
     target = Path(path)
     if target.exists():
         payload = read_snapshot(target)
-        if identity is not None and any(payload.get(key) != identity.get(key)
-                for key in ("device_id", "urdf_repo_path")):
+        if identity is not None and not _same_hardware(payload, identity):
             raise CalibrationSnapshotError("existing Manual snapshot identity mismatch")
     else:
         payload = _empty_v7_snapshot()
@@ -908,8 +926,7 @@ def merge_snapshot(
 
     if previous is not None:
         validate_snapshot(previous)
-        if "device_id" in current and any(previous.get(key) != current.get(key)
-                for key in ("device_id", "urdf_repo_path")):
+        if "device_id" in current and not _same_hardware(previous, current):
             raise CalibrationSnapshotError("existing Auto snapshot identity mismatch")
         merged = json.loads(json.dumps(previous, ensure_ascii=False))
     else:

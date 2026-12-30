@@ -53,7 +53,7 @@ bool sendServoRouteStatusPacket(SystemRuntimeContext* sharedData);
 /** 发送一条已去重的安全规则事件；时间戳使用事件实际触发时刻。 */
 bool sendSafetyEventPacket(const SafetyEventRecord& event,
                            uint32_t overflowCount);
-bool sendProductFingerprintPacket();
+bool sendProductFingerprintPacket(uint32_t hardwareMapCrc);
 
 } // namespace p4::host
 

@@ -206,6 +206,7 @@ def _fingerprint_failures(firmware_only: bool = False) -> list[str]:
         "control_model_crc": "kProductControlModelCrc",
         "visual_model_crc": "kProductVisualModelCrc",
         "hardware_map_crc": "kProductHardwareMapCrc",
+        "right_hardware_map_crc": "kProductRightHardwareMapCrc",
         "parameter_crc": "kProductParameterCrc",
         "firmware_source_crc": "kProductFirmwareSourceCrc",
         "structure_commit_crc": "kProductStructureCommitCrc",

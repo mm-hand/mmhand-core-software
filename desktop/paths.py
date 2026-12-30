@@ -37,6 +37,9 @@ def hand_dir(root: Path, hand_side: str) -> Path:
 
 
 def hand_file(path: Path, hand_side: str) -> Path:
+    # 旧右手包按 S3 通道存储，不能直接沿用 Manual、LUT 或运行锚点。
+    if hand_side == 'right' and path.name == CALIB_ACTIVE_SNAPSHOT_PATH.name:
+        path = path.with_name('calibration_bundle.p4-joints.mmcal.json')
     return hand_dir(path.parent, hand_side) / path.name
 
 

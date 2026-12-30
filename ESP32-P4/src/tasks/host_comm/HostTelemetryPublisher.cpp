@@ -915,7 +915,7 @@ bool sendSafetyEventPacket(const SafetyEventRecord& event,
  * 上位机将这些 CRC 写入每次 run_data 的 meta.json，后续分析可以精确确认
  * 当时使用的 URDF、舵机映射、控制参数和固件源码是否完全一致。
  */
-bool sendProductFingerprintPacket()
+bool sendProductFingerprintPacket(uint32_t hardwareMapCrc)
 {
     uint8_t buffer[48];
     size_t idx = 0;
@@ -928,7 +928,7 @@ bool sendProductFingerprintPacket()
     buffer[idx++] = kHostProtocolVersion;
     appendU32BigEndian(buffer, &idx, kProductControlModelCrc);
     appendU32BigEndian(buffer, &idx, kProductVisualModelCrc);
-    appendU32BigEndian(buffer, &idx, kProductHardwareMapCrc);
+    appendU32BigEndian(buffer, &idx, hardwareMapCrc);
     appendU32BigEndian(buffer, &idx, kProductParameterCrc);
     appendU32BigEndian(buffer, &idx, kProductFirmwareSourceCrc);
     appendU32BigEndian(buffer, &idx, kProductStructureCommitCrc);

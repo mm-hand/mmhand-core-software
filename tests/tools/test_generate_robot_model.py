@@ -7,6 +7,7 @@ import copy
 import json
 import sys
 import xml.etree.ElementTree as ET
+import zlib
 from pathlib import Path
 
 import pytest
@@ -53,6 +54,20 @@ def test_generator_outputs_desktop_and_p4_contracts(tmp_path: Path) -> None:
     assert all("tendon_shorten_abs_sign" in item for item in model["manifest"]["motors"])
     assert len(fingerprint["control_model_crc"]) == 8
     assert len(fingerprint["firmware_source_crc"]) == 8
+    channels = bytes(model["manifest"]["right_s3_encoder_channels"])
+    left = int(fingerprint["hardware_map_crc"], 16)
+    right = int(fingerprint["right_hardware_map_crc"], 16)
+    assert right == zlib.crc32(channels, left) != left
+
+
+@pytest.mark.parametrize('bad', [13, -1, 21, 12.0, True])
+def test_manifest_rejects_invalid_right_encoder_channel(tmp_path, bad):
+    manifest = generate_robot_model.load_manifest(generate_robot_model.DEFAULT_MANIFEST)
+    manifest['right_s3_encoder_channels'][0] = bad
+    path = tmp_path / 'invalid.json'
+    path.write_text(json.dumps(manifest), encoding='utf-8')
+    with pytest.raises(generate_robot_model.ModelGenerationError, match='right_s3_encoder_channels'):
+        generate_robot_model.load_manifest(path)
 
 
 def test_urdf_limit_change_updates_every_control_contract(tmp_path: Path) -> None:

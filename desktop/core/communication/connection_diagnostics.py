@@ -18,5 +18,5 @@ def describe_connection_failure(diag):
     if not diag.get('rx_packets', 0):
         return f'{port}: received {diag["rx_bytes"]} bytes, but no valid P4 protocol frames.'
     if not diag.get('protocol_compatible', False):
-        return f'{port}: protocol frames received, but the protocol handshake was not accepted. Check version and device identity.'
+        return f'{port}: protocol frames received, but the protocol handshake was not accepted. Check the selected hand, P4 firmware and device identity.'
     return f'{port}: protocol handshake succeeded, but no fresh system status arrived within 10 seconds.'

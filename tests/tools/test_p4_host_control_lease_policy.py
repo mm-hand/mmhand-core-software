@@ -27,6 +27,7 @@ def test_host_control_lease_policy_covers_every_servo_motion_state(tmp_path: Pat
 #include "safety/policies/StateAdmissionPolicy.h"
 #include "safety/policies/ProtocolContractPolicy.h"
 #include "config/SafetyConfig.h"
+#include "tasks/s3_can_rx/EncoderSnapshot.h"
 #include "data/ActuatorTypes.h"
 #include "data/SystemTypes.h"
 #include "generated/UpperProtocol.generated.h"
@@ -75,10 +76,43 @@ int main()
     assert(p4::system::canAcceptRunFeedback(SYSTEM_STATE_READY));
     assert(!p4::system::canAcceptRunFeedback(SYSTEM_STATE_JOINT_BEYOND_WORKSPACE));
     assert(kHostProtocolVersion == 11);
-    assert(p4::system::protocolContractMatches(11, 31, 58, kHostProtocolVersion, 31, 58));
-    assert(!p4::system::protocolContractMatches(10, 31, 58, kHostProtocolVersion, 31, 58));
-    assert(!p4::system::protocolContractMatches(11, 30, 58, kHostProtocolVersion, 31, 58));
-    assert(!p4::system::protocolContractMatches(11, 31, 59, kHostProtocolVersion, 31, 58));
+    using p4::system::protocolContractMatches;
+    constexpr auto model = kProductControlModelCrc;
+    constexpr auto left = kProductHardwareMapCrc, right = kProductRightHardwareMapCrc;
+    assert(protocolContractMatches(11, model, left, 0));
+    assert(protocolContractMatches(11, model, right, 0));
+    assert(protocolContractMatches(11, model, right, right));
+    assert(!protocolContractMatches(11, model, left, right));
+    assert(!protocolContractMatches(11, model, right, left));
+    assert(!protocolContractMatches(10, model, right, 0));
+    assert(!protocolContractMatches(11, model ^ 1, right, 0));
+    assert(!protocolContractMatches(11, model, 0, 0));
+
+    uint8_t bytes[42] = {}, errors[21] = {};
+    RemoteSensorData_t out{};
+    for (int i = 0; i < 21; ++i) {
+        bytes[2*i] = 0x21;
+        bytes[2*i+1] = i;
+    }
+    constexpr auto all = (1UL << 21) - 1;
+    assert(decodeEncoderSnapshot(bytes, errors, left, out) == all);
+    for (int j = 0; j < 21; ++j) assert(out.encoderValues[j] == 0x2100 + j);
+    assert(decodeEncoderSnapshot(bytes, errors, right, out) == all);
+    for (int j = 0; j < 21; ++j) {
+        int src = j < 16 ? (j ^ 12) : j;
+        assert(out.encoderValues[j] == 0x2100 + src);
+    }
+    errors[12] = 5;
+    bytes[0] = bytes[1] = 0xFF;
+    bytes[8] = bytes[16] = 0x7F;
+    bytes[9] = 0xFE;
+    bytes[17] = 0xFD;
+    assert(decodeEncoderSnapshot(bytes, errors, right, out) == (all & ~0x1111UL));
+    assert(out.errorFlags[0] == 5 && !out.errorFlags[12] && out.errorBitmap == 1);
+    assert(out.encoderValues[0] == 0xFFFF && out.encoderValues[12] == 0xFFFF);
+    assert(out.encoderValues[4] == 0x7FFD && out.encoderValues[8] == 0x7FFE);
+    assert(decodeEncoderSnapshot(bytes, errors, left, out) == (all & ~0x1111UL));
+    assert(out.errorFlags[12] == 5 && !out.errorFlags[0] && out.errorBitmap == (1UL << 12));
     return 0;
 }
 ''',

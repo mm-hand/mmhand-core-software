@@ -44,6 +44,7 @@ def test_fingerprint_mismatch_is_detected(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(gate, "DESKTOP_CONFIG", config)
     monkeypatch.setattr(gate, "SOURCE_ROOT", tmp_path)
     failures = gate._fingerprint_failures()
-    # 其余五项在临时固件头里缺失，同样必须逐项报出；这里只锁定被篡改的那一项。
+    # 其余六项在临时固件头里缺失，同样必须逐项报出；这里只锁定被篡改的那一项。
     assert "product fingerprint mismatch: control_model_crc" in failures
-    assert len(failures) == 6
+    assert "product fingerprint mismatch: right_hardware_map_crc" in failures
+    assert len(failures) == 7

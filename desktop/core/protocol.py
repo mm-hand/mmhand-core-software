@@ -10,6 +10,7 @@
 import struct
 import json
 from enum import Enum, IntEnum
+from functools import cache
 from typing import List, Optional, Sequence, Tuple
 
 # 协议编号、21/27 维度、固定 payload 长度和时间戳规则均由唯一 schema 生成。
@@ -123,7 +124,6 @@ CALIB_DIAG_REASON_ENCODER_ERROR = 5
 CALIB_DIAG_REASON_SERVO_OFFLINE = 6
 CALIB_DIAG_REASON_OVERLOAD = 8
 CALIB_DIAG_REASON_ZERO_CROSS_INVALID = 13
-CALIB_DIAG_REASON_WRAP_TOO_LARGE = 14
 CALIB_DIAG_REASON_ABS_LIMIT_INVALID = 15
 CALIB_DIAG_REASON_TARGET_PUBLISH_FAILED = 16
 CALIB_DIAG_REASON_FEEDBACK_LOST = 17
@@ -135,9 +135,7 @@ CALIB_DIAG_REASON_DUPLICATE_JOINT = 23
 CALIB_DIAG_REASON_WORKSPACE_PREP_FAILED = 24
 CALIB_DIAG_REASON_JOINT_STEP_FAILED = 25
 CALIB_DIAG_REASON_SERVO_RECOVERY_TIMEOUT = 26
-CALIB_DIAG_REASON_RELEASE_OVER_TWO_TURNS = 27
 CALIB_DIAG_REASON_MOTOR_MAPPING_INVALID = 28
-CALIB_DIAG_REASON_RESULT_SPAN_INVALID = 29
 CALIB_DIAG_REASON_RESULT_BUILD_FAILED = 30
 CALIB_DIAG_REASON_RESULT_COMMIT_FAILED = 31
 CALIB_DIAG_REASON_MULTITURN_TRUST_FAILED = 32
@@ -935,15 +933,19 @@ def build_active_scope_cmd(active_motor_mask: int, active_joint_mask: int, requi
     return _build_command_frame(CMD_ACTIVE_SCOPE, payload)
 
 
-def build_protocol_hello_cmd() -> bytes:
-    """发送本地生成的版本和模型契约；握手不包含运动授权。"""
+@cache
+def protocol_contract(hand_side: str) -> tuple[int, int, int]:
+    """P4 在首次握手时绑定编码器拓扑，重试不得回退到另一只手。"""
     from desktop.paths import PRODUCT_FINGERPRINT_PATH
+    if hand_side not in ('left', 'right'):
+        raise ValueError(f'Unknown hand: {hand_side!r}')
     fingerprint = json.loads(PRODUCT_FINGERPRINT_PATH.read_text(encoding="utf-8"))
-    payload = struct.pack(
-        ">BII", HOST_PROTOCOL_VERSION,
-        int(fingerprint["control_model_crc"], 16),
-        int(fingerprint["hardware_map_crc"], 16),
-    )
+    key = 'right_hardware_map_crc' if hand_side == 'right' else 'hardware_map_crc'
+    return HOST_PROTOCOL_VERSION, int(fingerprint['control_model_crc'], 16), int(fingerprint[key], 16)
+
+
+def build_protocol_hello_cmd(hand_side: str = 'left') -> bytes:
+    payload = struct.pack(">BII", *protocol_contract(hand_side))
     return _build_command_frame(CMD_PROTOCOL_HELLO, payload)
 
 

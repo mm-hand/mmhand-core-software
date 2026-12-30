@@ -577,7 +577,8 @@ bool stepHostCommService(SystemRuntimeContext* sharedData,
         }
 
         if ((pendingStateSyncMask & STATE_SYNC_PRODUCT_FINGERPRINT) != 0) {
-            if (sendProductFingerprintPacket()) {
+            const uint32_t topology = sharedAtomicLoad(&sharedData->hardware_map_crc);
+            if (topology && sendProductFingerprintPacket(topology)) {
                 pendingStateSyncMask &= ~((uint32_t)STATE_SYNC_PRODUCT_FINGERPRINT);
             }
         }

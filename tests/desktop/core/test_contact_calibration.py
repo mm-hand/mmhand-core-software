@@ -90,7 +90,7 @@ def test_motor_calibration_uses_only_current_model_and_converts_reversed_aa(tmp_
 
     path = tmp_path / "bundle.mmcal.json"
     atomic_write_snapshot(path, _empty_v7_snapshot())
-    io = SimpleNamespace(snapshot_store=CalibrationSnapshotStore(path), _contact_kb=None)
+    io = SimpleNamespace(_load_snapshot=CalibrationSnapshotStore(path).load, _contact_kb=None)
     save_contact(path, dict(names=[get_spec(0).urdf_joint_name], k=[.01], b=[.5], origins={}))
     assert HostCalibrationIO.contact_kb(io, 0) is None
     mapping = initial_mappings()[0]

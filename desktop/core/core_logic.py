@@ -32,6 +32,7 @@ from .calibration_snapshot import (
     snapshot_write_transaction,
     update_manual_snapshot,
     validate_snapshot,
+    validate_snapshot_identity,
     validate_snapshot_for_load,
 )
 from .comm_layer import LowerComputerComm
@@ -417,7 +418,7 @@ class HandController:
         self._reset_local_runtime_state("SYNCING")
         log_session("CTRL", f"initialize requested port={comm_port}")
         try:
-            self.comm = LowerComputerComm(comm_port)
+            self.comm = LowerComputerComm(comm_port, hand_side=self.hand_side)
             self.comm.recording_packet_sink = getattr(self, "_recording_packet_sink", None)
         except (ValueError, RuntimeError) as exc:
             log_session("CTRL", f"initialize failed before connect: {exc}")
@@ -2427,6 +2428,11 @@ class HandController:
         """把便携 V6 JSON 中有效的 Manual 条目逐项提交到 P4 RAM 并读回核对。"""
         if not self.comm:
             return False, "serial not connected"
+        if self.hand_side == 'right' or self.current_state.has_product_fingerprint:
+            try:
+                validate_snapshot_identity(snapshot, self.calibration_data_identity)
+            except CalibrationSnapshotError as exc:
+                return False, str(exc)
         try:
             snapshot_mask = int(
                 str(snapshot.get("manual_reference_valid_bitmap", "0")), 0

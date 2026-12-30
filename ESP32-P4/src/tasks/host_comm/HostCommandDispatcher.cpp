@@ -172,9 +172,11 @@ void dispatchHostCommand(SystemRuntimeContext* sharedData, const uint8_t* frame,
     // SystemStateTask 在另一核心读取该字段，统一走原子接口避免租约边界读到撕裂值。
     sharedAtomicStore(&sharedData->host_rx_heartbeat_ms, nowMs);
     if (cmd == CMD_PROTOCOL_HELLO) {
+        const uint32_t topology = readU32BigEndian(frame + 6);
+        const uint32_t bound = sharedAtomicLoad(&sharedData->hardware_map_crc);
         const bool compatible = p4::system::protocolContractMatches(
-            frame[1], readU32BigEndian(frame + 2), readU32BigEndian(frame + 6),
-            kHostProtocolVersion, kProductControlModelCrc, kProductHardwareMapCrc);
+            frame[1], readU32BigEndian(frame + 2), topology, bound);
+        if (compatible && !bound) sharedAtomicStore(&sharedData->hardware_map_crc, topology);
         sharedAtomicStore(&sharedData->host_protocol_compatible, (uint8_t)compatible);
         if (!compatible) requestEmergencyStop(sharedData);
         sendProtoAckPacket(cmd, sharedData->system_state,
@@ -257,7 +259,6 @@ void dispatchHostCommand(SystemRuntimeContext* sharedData, const uint8_t* frame,
         sendProtoAckPacket(cmd, sharedData->system_state, queued ? PROTO_ACK_STATUS_QUEUED : PROTO_ACK_STATUS_UNSUPPORTED_MODE);
         return;
     }
-    if (cmd == CMD_STOP) cancelServoMaintenance();
     if (servoMaintenanceBlocksCommands() && cmd != CMD_STOP && cmd != CMD_HOST_HEARTBEAT &&
         cmd != CMD_STATE_SYNC_REQUEST && cmd != CMD_DIAGNOSTICS_SUBSCRIBE) {
         sendProtoAckPacket(cmd, sharedData->system_state, PROTO_ACK_STATUS_UNSUPPORTED_MODE);

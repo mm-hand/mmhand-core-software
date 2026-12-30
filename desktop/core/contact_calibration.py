@@ -15,7 +15,6 @@ import numpy as np
 from desktop.paths import CALIB_ACTIVE_SNAPSHOT_PATH
 
 from .calibration_snapshot import CalibrationSnapshotStore, parse_mask, snapshot_write_transaction
-from .joint_order import joint_order
 from .kinematics import Kinematics, decompose_origin, model_endpoints
 from .tactile_geometry import SENSOR_LINKS, module_points
 
@@ -328,10 +327,8 @@ def save_contact(snapshot_path, solution, *, device_id=None, endpoints=None, han
             valid = parse_mask(bundle.get("manual_reference_valid_bitmap"))
             low = bundle["manual_reference_min_raw"]
             high = bundle["manual_reference_max_raw"]
-            order = joint_order(hand_side)
             for j in joints:
-                channel = order[j]
-                if not valid & (1 << channel) or (low[channel], high[channel]) != (endpoints[0][j], endpoints[1][j]):
+                if not valid & (1 << j) or (low[j], high[j]) != (endpoints[0][j], endpoints[1][j]):
                     raise ValueError("Active calibration Manual Min/Max does not match this recording")
         bundle[CONTACT_KEY] = (bundle.get(CONTACT_KEY) or {}) | entries
         store.activate(bundle)

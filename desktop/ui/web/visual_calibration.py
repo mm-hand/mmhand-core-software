@@ -12,7 +12,7 @@ import numpy as np
 from nicegui import run, ui
 
 from desktop.paths import LOG_DIR, hand_dir, hand_urdf_path
-from desktop.core.joint_order import joint_order
+from desktop.core.joint_order import JOINT_ORDER
 from desktop.core.contact_calibration import FINGER_JOINTS, initial_mappings, save_contact, signed_counts
 from desktop.core.kinematics import joint_limits
 from desktop.core.visual_calibration import (
@@ -28,9 +28,9 @@ class VisualPreview(ui.element, component='visual_preview.js'):
     """The browser fetches and decodes one JPEG at a time."""
 
 
-def _manual(state, order):
+def _manual(state):
     mask = state.manual_reference_valid_bitmap
-    return tuple(tuple(values[j] if mask & (1 << j) else None for j in order)
+    return tuple(tuple(values[j] if mask & (1 << j) else None for j in JOINT_ORDER)
                  for values in (state.manual_reference_min_raw, state.manual_reference_max_raw))
 
 
@@ -65,7 +65,6 @@ def _merge_fit(previous, fitted):
 
 def build(hand, camera, *, opening_from_url=False):
     hand_side = getattr(hand, 'hand_side', 'left')
-    order = joint_order(hand_side)
     owner = token_urlsafe(24)
     assigned = dict.fromkeys(('Palm', *FINGERS))
     visible = solving = saved = False
@@ -292,7 +291,7 @@ def build(hand, camera, *, opening_from_url=False):
         if not visible or stream is not None or solving or closed():
             return
         state = hand.get_state_snapshot()
-        ready = recording_reference(current(), state, tips, _manual(state, order))
+        ready = recording_reference(current(), state, tips, _manual(state))
         running, synced, _, _, ids = camera.snapshot(owner)
         if not (ready and running and synced and assigned['Palm'] in ids and tips and all(tag in ids for tag in tips.values())):
             return
@@ -419,7 +418,7 @@ def build(hand, camera, *, opening_from_url=False):
             refresh(current())
             return
         state = hand.get_state_snapshot()
-        if recording_reference(current(), state, samples, _manual(state, order)) != reference:
+        if recording_reference(current(), state, samples, _manual(state)) != reference:
             set_status('Reconnect the same P4 with unchanged Manual Min/Max to save.')
             return
         device, endpoints, path = reference
@@ -452,7 +451,7 @@ def build(hand, camera, *, opening_from_url=False):
         image._props['endpoint'] = f'/visual-preview/{owner}.jpg' if has_preview else ''
         connect.set_text('Disconnect Camera' if running else 'Connect Camera')
         state = hand.get_state_snapshot()
-        endpoints = _manual(state, order)
+        endpoints = _manual(state)
         tips = tip_ids()
         ready = recording_reference(snapshot, state, tips, endpoints) if tips else None
         if stream is not None:

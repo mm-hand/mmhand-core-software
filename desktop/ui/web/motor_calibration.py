@@ -10,7 +10,6 @@
 from time import monotonic
 
 from nicegui import ui
-from desktop.core.joint_order import joint_order
 from desktop.core.host_calibration.config import (
     joint_motors, kFeedbackReadyServoTimeoutMs, kTautLoadCounts, load_magnitude, primary_motor,
 )
@@ -110,7 +109,6 @@ def _show_tightening(button, end, held, reason, reset_only):
 
 
 def build(hand, act, load_calibration, confirm):
-    order = joint_order(getattr(hand, 'hand_side', 'left'))
     refreshers = []
 
     def calibrate_selected():
@@ -263,9 +261,9 @@ def build(hand, act, load_calibration, confirm):
                             badge = quality()
                             elec = encoder_badge()
                             loss = motor_badge()
-                            motors = joint_motors(order[j])
+                            motors = joint_motors(j)
                             for motor in reversed(motors):  # MIN before MAX, like the capture fields.
-                                end = '' if len(motors) == 1 else ('MAX' if motor == primary_motor(order[j]) else 'MIN')
+                                end = '' if len(motors) == 1 else ('MAX' if motor == primary_motor(j) else 'MIN')
                                 ends[motor] = end
                                 with ui.row().classes('items-center gap-1 flex-nowrap'):
                                     ui.label(f'M{motor:02d}').classes('text-xs tabular-nums')
@@ -325,7 +323,7 @@ def build(hand, act, load_calibration, confirm):
         calibrate_all.set_enabled(idle)
         chosen = set(snapshot['selected_joints'])
         count = sum(m['joint'] in chosen for m in snapshot['motors'])
-        selected.set_text(f"Legacy calibration · Load and travel · Selected: {len(chosen)} joints / {count} motors")
+        selected.set_text(f"Selected: {len(chosen)} joints / {count} motors")
         for m in buttons:
             blocks[m] = _tightening_block(snapshot, m)
         # A press may outlive its operation. Heartbeats must never relight a finished request.

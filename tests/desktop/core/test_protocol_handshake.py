@@ -3,11 +3,13 @@
 import struct
 from types import SimpleNamespace
 
+import pytest
+
 from desktop.core import comm_layer, protocol
 
 
-def _comm():
-    comm = comm_layer.LowerComputerComm("")
+def _comm(side="left"):
+    comm = comm_layer.LowerComputerComm("", hand_side=side)
     comm.is_connected = lambda: True
     return comm
 
@@ -60,6 +62,76 @@ def test_hello_retry_is_two_hz_even_when_motion_heartbeat_is_disabled(monkeypatc
     monkeypatch.setattr(comm_layer.time, "time", lambda: 100.5)
     comm._maybe_send_host_heartbeat()
     assert len(sent) == 2
+
+
+def _fingerprint(comm, side):
+    version, control, topology = protocol.protocol_contract(side)
+    payload = struct.pack(">BBBBIIIIIIQI", 2, 3, 5, version, control, 0, topology, 0, 0, 0, 42, 100)
+    return comm._process_packets([(protocol.PACKET_TYPE_PRODUCT_FINGERPRINT, payload)])
+
+
+@pytest.mark.parametrize('fingerprint_first', [False, True])
+def test_right_requires_matching_ack_and_topology_in_either_order(fingerprint_first):
+    comm = _comm('right')
+    hello = comm._encode_command('protocol_hello')
+    assert struct.unpack_from('>BII', hello, 3) == protocol.protocol_contract('right')
+    assert hello != protocol.build_protocol_hello_cmd('left')
+    sent = []
+    comm._transport = SimpleNamespace(is_open=True, write=sent.append)
+    comm._maybe_send_host_heartbeat()
+    assert sent == [hello]
+    if fingerprint_first:
+        _fingerprint(comm, 'right')
+    else:
+        _ack(comm, protocol.PROTO_ACK_STATUS_OK)
+    assert not comm.send_command('start')
+    assert comm.send_command(('state_sync', protocol.STATE_SYNC_ALL))
+    if fingerprint_first:
+        _ack(comm, protocol.PROTO_ACK_STATUS_OK)
+    else:
+        _fingerprint(comm, 'right')
+    assert comm._protocol_compatible and comm._heartbeat_enabled
+    assert comm.send_command('start')
+    _fingerprint(comm, 'left')
+    assert not comm._protocol_compatible and not comm._heartbeat_enabled
+    _ack(comm, protocol.PROTO_ACK_STATUS_OK)
+    assert not comm.send_command('start')
+    assert comm.send_command('stop')
+
+
+@pytest.mark.parametrize('event', ['offline', 'reboot'])
+def test_right_requires_fresh_handshake_after_link_or_device_reset(event):
+    comm = _comm('right')
+    _ack(comm, protocol.PROTO_ACK_STATUS_OK)
+    before = _fingerprint(comm, 'right')
+    assert before.protocol_compatible and before.has_product_fingerprint
+    if event == 'offline':
+        comm.disconnect()
+        state = comm._state_reducer.last_model
+    else:
+        state = comm._process_packets([
+            (protocol.PACKET_TYPE_SYSTEM_STATUS, bytes(152) + struct.pack('>I', t)) for t in (100, 1)
+        ])
+    assert not state.protocol_compatible and not state.has_product_fingerprint
+    assert not state.product_fingerprint and before.product_fingerprint
+    assert not comm._heartbeat_enabled and not comm.send_command('start')
+    _ack(comm, protocol.PROTO_ACK_STATUS_OK)
+    assert not comm.send_command('start')
+    _fingerprint(comm, 'right')
+    assert comm.send_command('start')
+
+
+def test_right_never_retries_with_left_contract():
+    comm = _comm('right')
+    _ack(comm, protocol.PROTO_ACK_STATUS_CONTRACT_MISMATCH)
+    _fingerprint(comm, 'left')
+    assert not comm.send_command('start')
+    sent = []
+    comm._transport = SimpleNamespace(is_open=True, write=sent.append)
+    comm._maybe_send_host_heartbeat()
+    assert sent == [protocol.build_protocol_hello_cmd('right')]
+    with pytest.raises(ValueError):
+        _comm('unknown')
 
 
 def test_removed_and_unknown_commands_are_not_queued():

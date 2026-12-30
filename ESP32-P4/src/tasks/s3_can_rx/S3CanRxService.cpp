@@ -4,6 +4,7 @@
  */
 #include "S3CanRxService.h"
 #include "EncoderHealthMonitor.h"
+#include "EncoderSnapshot.h"
 #include "../../config/protocol/S3SensorCanProtocol.h"
 #include "../../config/protocol/Crc16Ccitt.h"
 #include "../../hal/can/TwaiCanDriver.h"
@@ -119,20 +120,6 @@ static void queueLatestTactile(
     }
 }
 
-/** 将 21 路非零错误码压成 Jxx 位图。 */
-static uint32_t buildErrorBitmap(const uint8_t* codes) {
-    if (!codes) {
-        return 0;
-    }
-    uint32_t bitmap = 0;
-    for (int i = 0; i < ENCODER_TOTAL_NUM; i++) {
-        if (codes[i] != 0) {
-            bitmap |= (1UL << i);
-        }
-    }
-    return bitmap;
-}
-
 /** CAN 接入服务跨周期状态；由 S3CanRxTask 独占，避免分帧状态散落在任务栈。 */
 struct SensorIngressRuntimeContext {
     bool initialized;
@@ -141,6 +128,7 @@ struct SensorIngressRuntimeContext {
     EncoderHealthState encoderHealth[ENCODER_TOTAL_NUM];
     EncoderReassemblyState encoderState;
     ErrorDetailReassemblyState errorState;
+    uint8_t encoderErrors[ENCODER_TOTAL_NUM]; ///< 最近一整批错误码，保留 S3 原始顺序。
     TactileReassemblyState tactileState;
     uint32_t zeroToken;
     uint32_t zeroStartedMs;
@@ -271,6 +259,7 @@ bool stepS3CanRxService(SystemRuntimeContext* sharedData, uint32_t nowMs)
     }
     SensorIngressRuntimeContext& runtime = g_sensorIngressRuntime;
     auto& canDriver = runtime.canDriver;
+    const uint32_t topology = sharedAtomicLoad(&sharedData->hardware_map_crc);
     auto& rxBuffer = runtime.rxBuffer;
     auto& encoderHealth = runtime.encoderHealth;
     auto& encoderState = runtime.encoderState;
@@ -399,30 +388,21 @@ bool stepS3CanRxService(SystemRuntimeContext* sharedData, uint32_t nowMs)
                     rxMsg.data[4] == CAN_ENC_PAYLOAD_BYTES;
                 if (p4::safety::communicationCrcValid(
                         metadataOk, actualCrc, expectedCrc)) {
-                    uint32_t encoderValidMask = 0;
-                    for (int i = 0; i < ENCODER_TOTAL_NUM; i++) {
-                        const uint16_t rawValue =
-                            ((uint16_t)encoderState.bytes[i * 2] << 8) |
-                            encoderState.bytes[i * 2 + 1];
-                        if (rawValue == 0x7FFEU || rawValue == 0x7FFDU) {
-                            // S3 接线自检分类哨兵：保留原值，供上行转发。
-                            rxBuffer.encoderValues[i] = rawValue;
-                        } else if (rawValue != 0xFFFFU && rxBuffer.errorFlags[i] == 0) {
-                            rxBuffer.encoderValues[i] = rawValue;
-                            encoderValidMask |= (1UL << i);
-                        } else {
-                            rxBuffer.encoderValues[i] = 0xFFFFU;
-                        }
-                    }
-                    rxBuffer.timestamp = nowMs;
                     runtime.lastValidSnapshotMs = nowMs;
+                    encSnapshotCount++;
+                    if (!topology) {
+                        resetEncoderReassembly(&encoderState);
+                        continue;
+                    }
+                    const uint32_t encoderValidMask = decodeEncoderSnapshot(
+                        encoderState.bytes, runtime.encoderErrors, topology, rxBuffer);
+                    rxBuffer.timestamp = nowMs;
                     rxBuffer.isValid = true;
                     updateEncoderHealthFromSnapshot(sharedData,
                                                     encoderHealth,
                                                     encoderValidMask,
                                                     nowMs);
                     sharedData->canRxQueue.overwrite(rxBuffer);
-                    encSnapshotCount++;
                 } else {
                     runtime.lastRejectReason = metadataOk ? "crc" : "metadata";
                     runtime.lastRejectMask = encoderState.frameMask;
@@ -480,8 +460,7 @@ bool stepS3CanRxService(SystemRuntimeContext* sharedData, uint32_t nowMs)
                         errorState.active != 0,
                         errorState.frameMask,
                         kAllErrorFramesMask)) {
-                    memcpy(rxBuffer.errorFlags, errorState.codes, sizeof(rxBuffer.errorFlags));
-                    rxBuffer.errorBitmap = buildErrorBitmap(rxBuffer.errorFlags);
+                    memcpy(runtime.encoderErrors, errorState.codes, sizeof(runtime.encoderErrors));
                     lastCompleteErrorBatchTime = nowMs;
                     resetErrorDetailReassembly(&errorState);
                 }
@@ -680,10 +659,9 @@ bool stepS3CanRxService(SystemRuntimeContext* sharedData, uint32_t nowMs)
 
         if (p4::safety::communicationAssemblyExpired(
                 nowMs, lastCompleteErrorBatchTime,
-                CAN_ERROR_TABLE_CLEAR_TIMEOUT_MS) &&
-            rxBuffer.errorBitmap != 0) {
-            memset(rxBuffer.errorFlags, 0, sizeof(rxBuffer.errorFlags));
-            rxBuffer.errorBitmap = 0;
+                CAN_ERROR_TABLE_CLEAR_TIMEOUT_MS)) {
+            memset(runtime.encoderErrors, 0, sizeof(runtime.encoderErrors));
+            lastCompleteErrorBatchTime = nowMs;
         }
 
         applyEncoderHealthTimeout(sharedData, encoderHealth, nowMs);

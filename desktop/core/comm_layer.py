@@ -168,7 +168,7 @@ FIRMWARE_LOG_ERROR_MARKERS = (
     "error",
 )
 
-# S3 tactile raw group order is the logical finger order, matching the encoders:
+# Tactile groups already use logical finger order, independent of encoder wiring:
 # G0=little, G1=ring, G2=middle, G3=index, G4=thumb (S3 kFingerChannelMap handles wiring).
 TACTILE_UI_GROUP_FROM_RAW = (0, 1, 2, 3, 4)
 # S3 USB 的全量编号独立于 P4；兼容旧 S3 的 0x0F。
@@ -934,9 +934,12 @@ class LowerComputerComm(_SerialSessionBase):
 
     _build_tactile_fingers = staticmethod(_build_tactile_fingers)
 
-    def __init__(self, port: str, baudrate: int = BAUDRATE):
+    def __init__(self, port: str, baudrate: int = BAUDRATE, *, hand_side: str = 'left'):
         self.port = (port or "").strip()
         self.usb_identity = None
+        self._hand_side = hand_side
+        self._protocol_contract = protocol_codec.protocol_contract(hand_side)
+        self._hello_frame = protocol_codec.build_protocol_hello_cmd(hand_side)
         self._control_parameter_condition = threading.Condition()
         self._control_parameter_result = None
         self._control_ramp_parameter_result = None
@@ -1096,6 +1099,8 @@ class LowerComputerComm(_SerialSessionBase):
         model.host_rx_time = time.time()
         model.calib_status = "DISCONNECTED"
         model.protocol_compatible = False
+        model.has_product_fingerprint = False
+        model.product_fingerprint = {}
         model.has_system_status_data = False
         model.has_feedback_collision_status = False
         model.feedback_collision_armed_bitmap = 0
@@ -1140,7 +1145,7 @@ class LowerComputerComm(_SerialSessionBase):
             motor.state = MotorState.ERROR
         model.tactile_online = False
         model.tactile_module_online = [False] * len(model.tactile_module_online)
-        self.feedback_history.reset()
+        self._state_reducer.reset()
         self._state_reducer.last_model = model
         return model
 
@@ -1761,7 +1766,7 @@ class LowerComputerComm(_SerialSessionBase):
         if not self._transport.is_open:
             return
         if not self._protocol_compatible:
-            self._transport.write(protocol_codec.build_protocol_hello_cmd())
+            self._transport.write(self._hello_frame)
             self._last_heartbeat_tx = now
         if not self._heartbeat_enabled:
             return
@@ -1774,7 +1779,7 @@ class LowerComputerComm(_SerialSessionBase):
         if isinstance(cmd, tuple) and cmd and cmd[0] == 'maintenance_frame':
             return cmd[1]
         if cmd == "protocol_hello":
-            return protocol_codec.build_protocol_hello_cmd()
+            return self._hello_frame
         if isinstance(cmd, tuple) and len(cmd) == 4 and cmd[0] == "active_scope":
             return build_active_scope_cmd(cmd[1], cmd[2], bool(cmd[3]))
         if isinstance(cmd, tuple) and len(cmd) == 2 and cmd[0] == "trust_multiturn":

@@ -16,7 +16,6 @@ import json
 import re
 
 from desktop.paths import CONFIG_DIR
-from .joint_order import LEFT_ORDER
 from .protocol import ServoOnlineCheck
 
 
@@ -174,11 +173,11 @@ def issue_text(issue):
     return '\n'.join(lines)
 
 
-def _scope(motor=255, joint=255, order=LEFT_ORDER):
-    return f'J{order[joint]:02d}' if 0 <= joint < 21 else f'M{motor:02d}' if 0 <= motor < 27 else 'System'
+def _scope(motor=255, joint=255):
+    return f'J{joint:02d}' if 0 <= joint < 21 else f'M{motor:02d}' if 0 <= motor < 27 else 'System'
 
 
-def snapshot_issues(state, snapshot, *, fresh, order=LEFT_ORDER):
+def snapshot_issues(state, snapshot, *, fresh):
     """Current conditions come from fresh state; events alone are always history."""
     current = []
     if not fresh:
@@ -236,13 +235,13 @@ def snapshot_issues(state, snapshot, *, fresh, order=LEFT_ORDER):
             reason = int(result.get('assemblyWarningReason', 0))
             for bit, rule in ((1, 4101), (2, 4102), (4, 4103)):
                 if reason & bit:
-                    current.append(rule_issue(rule, scope=f'J{order[joint]:02d}', status='Current issue',
+                    current.append(rule_issue(rule, scope=f'J{joint:02d}', status='Current issue',
                                               details={'calibration_result': result}).to_dict())
     if snapshot.get('stop_latched'):
         current.insert(0, rule_issue(1005, status='Current issue', details={'source': 'app_stop_request'}).to_dict())
     for event in state.safety_event_history[-20:]:
         current.append(rule_issue(event['rule_id'],
-            scope=_scope(event.get('motor_channel', 255), event.get('joint_index', 255), order),
+            scope=_scope(event.get('motor_channel', 255), event.get('joint_index', 255)),
             details=event).to_dict())
     groups = {}
     for issue in current:

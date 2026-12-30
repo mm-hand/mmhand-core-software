@@ -81,6 +81,10 @@ def load_manifest(path: Path) -> dict:
         raise ModelGenerationError(
             f"manifest needs {EXPECTED_JOINT_COUNT} joints, got {len(joints)}"
         )
+    channels = data.get("right_s3_encoder_channels")
+    if (not isinstance(channels, list) or any(type(i) is not int for i in channels)
+            or sorted(channels) != list(range(EXPECTED_JOINT_COUNT))):
+        raise ModelGenerationError("right_s3_encoder_channels must be a permutation of 0..20")
     used_motors: set[int] = set()
     for expected, joint in enumerate(joints):
         if not isinstance(joint, dict) or int(joint.get("joint_index", -1)) != expected:
@@ -333,6 +337,8 @@ def build_fingerprint(manifest: dict, limits: list[tuple[int, float, float]],
     control_model_crc = zlib.crc32(json.dumps(
         control_contract, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     ).encode("utf-8")) & 0xFFFFFFFF
+    topology = topology_crc32(manifest["motors"])
+    right_topology = zlib.crc32(bytes(manifest["right_s3_encoder_channels"]), topology)
     return {
         "schema_version": 2,
         "model_id": str(manifest["model_id"]),
@@ -341,7 +347,8 @@ def build_fingerprint(manifest: dict, limits: list[tuple[int, float, float]],
         "manual_scaled_mapping_version": int(manifest["manual_scaled_mapping_version"]),
         "control_model_crc": _hex32(control_model_crc),
         "visual_model_crc": _hex32(zlib.crc32(urdf_path.read_bytes()) & 0xFFFFFFFF),
-        "hardware_map_crc": _hex32(topology_crc32(manifest["motors"])),
+        "hardware_map_crc": _hex32(topology),
+        "right_hardware_map_crc": _hex32(right_topology),
         "parameter_crc": _hex32(_tree_crc(config_files, ROOT)),
         "firmware_source_crc": _hex32(_tree_crc(source_files, ROOT)),
         "structure_commit_crc": _hex32(zlib.crc32(source_commit.encode("utf-8")) & 0xFFFFFFFF),
@@ -353,7 +360,7 @@ def render_fingerprint_json(fingerprint: dict) -> str:
     return json.dumps(fingerprint, ensure_ascii=False, indent=2) + "\n"
 
 
-def render_p4_fingerprint(fingerprint: dict) -> str:
+def render_p4_fingerprint(fingerprint: dict, manifest: dict) -> str:
     def value(name: str) -> int:
         return int(str(fingerprint[name]), 16)
 
@@ -372,6 +379,8 @@ static const uint8_t kProductFingerprintSchemaVersion = {fingerprint['schema_ver
 static const uint32_t kProductControlModelCrc = 0x{value('control_model_crc'):08X}UL;
 static const uint32_t kProductVisualModelCrc = 0x{value('visual_model_crc'):08X}UL;
 static const uint32_t kProductHardwareMapCrc = 0x{value('hardware_map_crc'):08X}UL;
+static const uint32_t kProductRightHardwareMapCrc = 0x{value('right_hardware_map_crc'):08X}UL;
+static constexpr uint8_t kRightS3EncoderChannels[] = {{{', '.join(map(str, manifest['right_s3_encoder_channels']))}}};
 static const uint32_t kProductParameterCrc = 0x{value('parameter_crc'):08X}UL;
 static const uint32_t kProductFirmwareSourceCrc = 0x{value('firmware_source_crc'):08X}UL;
 static const uint32_t kProductStructureCommitCrc = 0x{value('structure_commit_crc'):08X}UL;
@@ -418,7 +427,7 @@ def build_outputs(args: argparse.Namespace) -> dict[Path, str]:
         args.mapping_output: render_robot_model(merged),
         args.p4_limits_output: render_p4_limits(manifest, limits),
         args.fingerprint_output: render_fingerprint_json(fingerprint),
-        args.p4_fingerprint_output: render_p4_fingerprint(fingerprint),
+        args.p4_fingerprint_output: render_p4_fingerprint(fingerprint, manifest),
         getattr(args, "p4_bindings_output", DEFAULT_P4_BINDINGS): render_p4_bindings(manifest),
     }
     if getattr(args, "firmware_only", False):
@@ -498,7 +507,7 @@ def main() -> int:
             DEFAULT_MODEL: render_robot_model(merged),
             DEFAULT_P4_LIMITS: render_p4_limits(manifest, limits),
             DEFAULT_FINGERPRINT: render_fingerprint_json(fingerprint),
-            DEFAULT_P4_FINGERPRINT: render_p4_fingerprint(fingerprint),
+            DEFAULT_P4_FINGERPRINT: render_p4_fingerprint(fingerprint, manifest),
             DEFAULT_P4_BINDINGS: render_p4_bindings(manifest),
         }
         resource_bytes = {}

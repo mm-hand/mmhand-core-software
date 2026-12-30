@@ -3,14 +3,17 @@
  * @brief 纯函数验证上位机与 P4 的协议和运动模型契约，不授予运动许可。
  */
 #pragma once
-#include <stdint.h>
+#include "../../generated/ProductFingerprint.generated.h"
+#include "../../generated/UpperProtocol.generated.h"
 
 namespace p4::system {
 inline bool protocolContractMatches(uint8_t version, uint32_t model, uint32_t topology,
-                                    uint8_t expectedVersion, uint32_t expectedModel,
-                                    uint32_t expectedTopology)
+                                    uint32_t boundTopology)
 {
-    return version != 0 && version == expectedVersion &&
-           model == expectedModel && topology == expectedTopology;
+    static_assert(kProductHardwareMapCrc && kProductRightHardwareMapCrc &&
+                  kProductHardwareMapCrc != kProductRightHardwareMapCrc);
+    return version == kHostProtocolVersion && model == kProductControlModelCrc &&
+           (topology == kProductHardwareMapCrc || topology == kProductRightHardwareMapCrc) &&
+           (!boundTopology || boundTopology == topology);
 }
 }

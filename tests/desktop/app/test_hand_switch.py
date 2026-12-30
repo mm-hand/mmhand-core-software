@@ -46,6 +46,9 @@ def test_switch_roundtrip_keeps_files_but_not_commands_or_drafts(session, monkey
     left.calibration_snapshot_path.write_bytes(b'left only')
     session_log.log_session('TEST', 'left-only text')
 
+    legacy = tmp_path / 'right' / 'calibration_bundle.mmcal.json'
+    legacy.parent.mkdir(exist_ok=True)
+    legacy.write_bytes(b'old S3 order')
     session.switch(left, 'right')
     right = session.hand
     assert right.hand_side == 'right' and not right.hand_switch_blocker()
@@ -62,7 +65,7 @@ def test_switch_roundtrip_keeps_files_but_not_commands_or_drafts(session, monkey
     assert right.run_data_dir == tmp_path / 'logs' / 'right'
     assert not any('left-only text' in line for line in right.log_since()['lines'])
     session_log.log_session('TEST', 'right-only text')
-    path = tmp_path / 'right' / 'calibration_bundle.mmcal.json'
+    path = tmp_path / 'right' / 'calibration_bundle.p4-joints.mmcal.json'
     assert right.calibration_snapshot_path == right._controller._multiturn_store.path == path
     assert not path.exists()
     assert right.calibration_storage_paths()['default'] == str(path)
@@ -80,6 +83,7 @@ def test_switch_roundtrip_keeps_files_but_not_commands_or_drafts(session, monkey
     assert right.application_closed and session.hand is not left
     assert session.hand.control_parameter_snapshot() == saved
     assert session.hand.calibration_snapshot_path.read_bytes() == b'left only'
+    assert legacy.read_bytes() == b'old S3 order'
     assert session.hand.run_data_dir == tmp_path / 'logs'
     assert not any('right-only text' in line for line in session.hand.log_since()['lines'])
     log, = right.run_data_dir.glob('session_*.log')

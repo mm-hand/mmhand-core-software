@@ -13,7 +13,10 @@ import threading
 from typing import Callable, Optional
 from desktop.paths import CALIB_ACTIVE_SNAPSHOT_PATH
 from .angle_mapping import urdf_manual_scaled_mapping_metadata
-from .calibration_snapshot import CalibrationSnapshotError, CalibrationSnapshotStore, parse_mask, validate_snapshot_for_load as validate_calibration_snapshot_for_load
+from .calibration_snapshot import (
+    CalibrationSnapshotError, CalibrationSnapshotStore, parse_mask, validate_snapshot_identity,
+    validate_snapshot_for_load as validate_calibration_snapshot_for_load,
+)
 from .calibration_diagnostics import format_calibration_warning
 from .data_models import HandModel
 from .protocol import ENCODER_COUNT, HAND_PROFILE, VALID_MOTOR_MASK
@@ -64,18 +67,8 @@ class CalibrationWorkflowService:
         return self._snapshot_store
 
     def _validate_device_identity(self, snapshot):
-        if self._store_override:
-            return
-        current = self._controller.calibration_data_identity
-        if any(snapshot.get(key) != current[key]
-               for key in ("device_id", "urdf_repo_path")):
-            raise CalibrationSnapshotError("calibration device or URDF identity mismatch")
-        stored = snapshot.get("product_fingerprint", {})
-        expected = current["product_fingerprint"]
-        if any(stored.get(key) != expected[key] for key in (
-                "schema_version", "manual_scaled_mapping_version",
-                "control_model_crc", "hardware_map_crc")):
-            raise CalibrationSnapshotError("calibration model or feedback contract mismatch")
+        if not self._store_override:
+            validate_snapshot_identity(snapshot, self._controller.calibration_data_identity)
 
     @property
     def snapshot_path(self):
@@ -265,6 +258,7 @@ class CalibrationWorkflowService:
                     try:
                         if self._store.exists():
                             snapshot = self._store.load()
+                            self._validate_device_identity(snapshot)
                     except (OSError, ValueError, KeyError, TypeError):
                         snapshot = None
                     auto_joint_mask = missing_aa_joint_mask(
@@ -377,6 +371,7 @@ class CalibrationWorkflowService:
                                 session.terminal_status == "FAILED" else session.terminal_status),
                             "completed_joint_mask": session.completed_joint_mask,
                             "failed_joint_mask": session.failed_joint_mask,
+                            "blocked_joint_mask": session.blocked_joint_mask,
                             "cancelled": session.cancelled,
                             "diagnostic_reason": getattr(io, '_last_diag', None)[0] if getattr(io, '_last_diag', None) else None,
                             "diagnostic": getattr(io, '_last_diag', None),

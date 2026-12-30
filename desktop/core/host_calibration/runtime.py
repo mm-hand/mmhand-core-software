@@ -19,9 +19,7 @@ import time
 from desktop.paths import CALIB_ACTIVE_SNAPSHOT_PATH, LOG_DIR, hand_file
 
 from ..angle_mapping import get_spec, urdf_manual_scaled_mapping_metadata
-from ..calibration_snapshot import (
-    CalibrationSnapshotStore,
-)
+from ..calibration_snapshot import CalibrationSnapshotStore, validate_snapshot_identity
 from ..data_models import HandModel, resolve_joint_workspace_range
 from ..communication.feedback_history import (
     FeedbackCursor, FeedbackHistoryError, TimestampedFeedbackHistory,
@@ -352,13 +350,11 @@ class HostCalibrationIO:
         if self._contact_kb is None:
             from ..contact_calibration import contact_mappings
             try:
-                self._contact_kb = contact_mappings(self.snapshot_store.load())
+                self._contact_kb = contact_mappings(self._load_snapshot())
             except (OSError, ValueError):
                 self._contact_kb = {}
-        from ..joint_order import joint_order
         from ..kinematics import JOINT_NAMES, control_mapping
-        logical = joint_order(getattr(self, 'hand_side', 'left'))[joint]
-        fitted = self._contact_kb.get(JOINT_NAMES[logical])
+        fitted = self._contact_kb.get(JOINT_NAMES[joint])
         return control_mapping(joint, *fitted) if fitted else None
 
     def _aa_midpoint_tolerance(self, aa):
@@ -405,10 +401,16 @@ class HostCalibrationIO:
         aas = {finger_aa_joint(j) for j in joints} - {None}
         return sum(1 << m for aa in aas for m in joint_motors(aa))
 
+    def _load_snapshot(self):
+        saved = self.snapshot_store.load()
+        if self.snapshot_identity:
+            validate_snapshot_identity(saved, self.snapshot_identity)
+        return saved
+
     def _host_snapshot_result(self, aa):
         """Full AA result from the host snapshot for a cross-session dependency."""
         try:
-            snapshot = self.snapshot_store.load()
+            snapshot = self._load_snapshot()
         except (OSError, ValueError, KeyError, TypeError):
             return None
         result = usable_snapshot_aa_result(
@@ -904,7 +906,7 @@ class HostCalibrationIO:
             return False
         state = self._state()
         try:
-            saved = self.snapshot_store.load()
+            saved = self._load_snapshot()
         except FileNotFoundError:
             saved = {}
         except (OSError, ValueError) as exc:

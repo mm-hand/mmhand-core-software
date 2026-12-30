@@ -12,6 +12,7 @@
 
 struct CommandRuntimeState {
     ManualTightening manualTightening;
+    volatile uint32_t hardware_map_crc = 0; ///< 首次有效握手锁定左右手，租约过期不能改变 RAM 标定的通道含义。
     volatile uint8_t host_protocol_compatible = 0; ///< 通信线程确认的契约；运动许可仍由状态任务仲裁。
     volatile uint32_t host_rx_heartbeat_ms; ///< 最近收到有效上位机帧的单调时间，用于控制租约。
     float targetAngles[ENCODER_TOTAL_NUM]; ///< 最新关节目标，单位 deg。
