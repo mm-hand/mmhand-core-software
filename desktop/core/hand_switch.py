@@ -7,11 +7,13 @@
 状态所有权：仅持有换手期间的临时连接，不加载或恢复任何运动状态。
 禁止依赖：UI、ROS2、标定和控制器实现。
 """
+import threading
 import time
 
 from .comm_layer import LowerComputerComm, find_unique_usb_port
 from .protocol import (
-    CMD_HAND_RESTART, PROTO_ACK_STATUS_OK, STATE_SYNC_ALL, SYSTEM_FAULT_MULTITURN_UNKNOWN,
+    CMD_HAND_RESTART, CMD_STOP, PROTO_ACK_STATUS_OK, PROTO_ACK_STATUS_QUEUED,
+    STATE_SYNC_ALL, SYSTEM_FAULT_MULTITURN_UNKNOWN,
     SYSTEM_STATE_IDLE, SYSTEM_STATE_JOINT_BEYOND_WORKSPACE, SYSTEM_STATE_READY,
     SYSTEM_STATE_UNCONTROLLABLE, VALID_MOTOR_MASK, protocol_contract,
 )
@@ -33,10 +35,10 @@ def switch_ready(state, *, since=0.0):
             and state.system_state in IDLE_STATES
             and not state.system_fault_bitmap & ~SYSTEM_FAULT_MULTITURN_UNKNOWN
             and not (state.servo_route_conflict_bitmap or state.servo_bus_overload_mask)
-            and (state.servo_route_scan_state == 2 or
-                 state.servo_route_scan_state == 0 and state.servo_route_scan_progress >= 100)
-            and state.servo_online_bitmap & state.servo_route_controllable_bitmap & VALID_MOTOR_MASK == VALID_MOTOR_MASK
-            and state.received_at('servo_route') >= since
+            and state.servo_route_scan_state == 0 and state.servo_route_scan_progress == 100
+            and (state.servo_online_bitmap & state.servo_route_valid_bitmap
+                 & state.servo_route_controllable_bitmap & VALID_MOTOR_MASK) == VALID_MOTOR_MASK
+            and since <= state.received_at('servo_route') <= now
             and all(max(since, now - 0.6) <= state.received_at(field) <= now
                     for field in ('system_status_last_rx_ts', 'servo_abs_last_rx_ts')))
 
@@ -55,9 +57,16 @@ class HandSwitch:
         self.fingerprint = diagnostics['fingerprint']
         self.link = None
         self.boot = None
+        self.cancelled = threading.Event()
+
+    def cancel(self):
+        self.cancelled.set()
+        link = self.link
+        if link and link is not self.owner.comm:
+            link.send_command('stop')
 
     def check(self):
-        if self.owner.application_closed or self.owner._application_epoch != self.epoch:
+        if self.cancelled.is_set() or self.owner.application_closed or self.owner._application_epoch != self.epoch:
             raise RuntimeError('Hand switch cancelled. Check the P4 before reconnecting.')
 
     def _verify_usb(self):
@@ -84,7 +93,7 @@ class HandSwitch:
     def _restart(self):
         self._verify_usb()
         since = time.monotonic()
-        self.link = LowerComputerComm(self.port, hand_side=self.side, probing=True)
+        self.link = LowerComputerComm(self.port, hand_side=self.side, probing=True, probe_stop=self.cancelled)
         self._wait(lambda: self.link.verified_binding(self.source) == self.old
                    and switch_ready(self.link.latest_state, since=since), 3.0,
                    'P4 identity, idle status or complete servo feedback not verified. No restart requested.')
@@ -95,11 +104,18 @@ class HandSwitch:
                     or self.link.connection_diagnostics()['fingerprint'] != self.fingerprint
                     or not switch_ready(self.link.latest_state, since=since)):
                 raise RuntimeError('P4 hand switch preflight failed. No restart requested.')
+            # E3 itself does not refresh the P4's one-second host lease.
             queued_at = time.monotonic()
-            if not self.link.send_command(('hand_restart', self.old, self.side)):
+            if (not self.link.send_command(('state_sync', STATE_SYNC_ALL))
+                    or not self.link.send_command(('hand_restart', self.old, self.side))):
                 raise RuntimeError('P4 hand switch preflight failed. No restart requested.')
         log_session('COMM', f'Hand restart requested: {self.old} -> {self.side}')
-        ack = self.link.wait_for_ack(CMD_HAND_RESTART, timeout_s=2.0, received_after_monotonic=queued_at)
+        ack = None
+        while self.link.is_connected() and time.monotonic() < queued_at + 2.0:
+            self.check()
+            ack = self.link.wait_for_ack(CMD_HAND_RESTART, timeout_s=0.05, received_after_monotonic=queued_at)
+            if ack:
+                break
         self.check()
         if not ack or ack[2] != PROTO_ACK_STATUS_OK:
             status = f'rejected (status={ack[2]})' if ack else 'not confirmed'
@@ -120,7 +136,7 @@ class HandSwitch:
             self.port = find_unique_usb_port(self.identity)
             if self.port:
                 try:
-                    self.link = LowerComputerComm(self.port, hand_side=self.side, probing=True)
+                    self.link = LowerComputerComm(self.port, hand_side=self.side, probing=True, probe_stop=self.cancelled)
                     break
                 except (OSError, ValueError, RuntimeError):
                     pass  # Windows can list the device before the port can be opened.
@@ -167,10 +183,17 @@ class HandSwitch:
         self._verify_usb()
 
     def abort(self, target):
-        if self.link:
-            if self.owner._application_epoch != self.epoch:
-                time.sleep(0.15)  # allow an explicit STOP queued by the UI to leave the port
-            if target.comm is self.link:
+        link = self.link
+        try:
+            if link and self.cancelled.is_set() and link.is_connected():
+                # Never cut off a pending STOP just because the UI cancelled the switch.
+                ack = link.wait_for_ack(CMD_STOP, timeout_s=HAND_RESTART_GRACE_S)
+                if not ack or ack[2] not in (PROTO_ACK_STATUS_OK, PROTO_ACK_STATUS_QUEUED):
+                    raise RuntimeError('Hand switch cancelled. STOP unconfirmed; check the P4 before reconnecting.')
+        finally:
+            self.cancelled.set()
+            try:
                 target.disconnect(stop_lower=False)
-            else:
-                self.link.disconnect()
+            finally:
+                if link and link.is_connected():
+                    link.disconnect()

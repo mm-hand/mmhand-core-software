@@ -935,8 +935,9 @@ class LowerComputerComm(_SerialSessionBase):
 
     _build_tactile_fingers = staticmethod(_build_tactile_fingers)
 
-    def __init__(self, port: str, baudrate: int = BAUDRATE, *, hand_side: str = 'left', probing=False):
+    def __init__(self, port: str, baudrate: int = BAUDRATE, *, hand_side: str = 'left', probing=False, probe_stop=None):
         self.probing = probing
+        self._probe_stop = probe_stop or threading.Event()
         self._authorized_boot = None
         self.port = (port or "").strip()
         self.usb_identity = None
@@ -1030,7 +1031,10 @@ class LowerComputerComm(_SerialSessionBase):
                         break
             except Exception as metadata_error:
                 log_session('COMM', f'port identity unavailable: {metadata_error}')
-            if not self._transport.open():
+            if self.probe_cancelled or not self._transport.open():
+                return False
+            if self.probe_cancelled:
+                self._transport.close()
                 return False
             self.running = True
             self._offline_reported = False
@@ -1134,6 +1138,7 @@ class LowerComputerComm(_SerialSessionBase):
         model.servo_status = [0] * MOTOR_COUNT
         model.servo_online_bitmap = 0
         model.has_servo_route_status = False
+        model.servo_route_valid_bitmap = 0
         model.servo_route_controllable_bitmap = 0
         model.servo_route_conflict_bitmap = 0
         model.servo_bus_overload_mask = 0
@@ -1300,8 +1305,12 @@ class LowerComputerComm(_SerialSessionBase):
             return binding
         return None
 
+    @property
+    def probe_cancelled(self):
+        return self.probing and self._probe_stop.is_set()
+
     def authorize_new_boot(self, binding):
-        if (not self.probing or binding != self.hand_binding or binding.topology
+        if (not self.probing or self.probe_cancelled or binding != self.hand_binding or binding.topology
                 or self._state_reducer.hello_status is not None or self._state_reducer.fingerprint_contract):
             raise RuntimeError('P4 binding changed before HELLO')
         self._authorized_boot = binding
@@ -1581,6 +1590,9 @@ class LowerComputerComm(_SerialSessionBase):
                 model.encoders[i].error = not usable
 
     def send_command(self, cmd: SendCmd) -> bool:
+        if self.probing and cmd == 'stop':
+            self._probe_stop.set()
+            self._authorized_boot = None
         packet = self._encode_command(cmd)
         if packet is None or not self._allowed_during_probe(packet):
             return False
@@ -1780,6 +1792,8 @@ class LowerComputerComm(_SerialSessionBase):
                     self.tx_queue.not_empty.wait(remaining)
 
     def _allowed_during_probe(self, data):
+        if self.probe_cancelled:
+            return data[2] == protocol_codec.CMD_STOP
         if data[2] == protocol_codec.CMD_HAND_RESTART:
             return self.probing and self._authorized_boot is None
         return not self.probing or data[2] in (protocol_codec.CMD_STOP, protocol_codec.CMD_STATE_SYNC_REQUEST)
@@ -1823,7 +1837,7 @@ class LowerComputerComm(_SerialSessionBase):
                 return
         elif self._state_reducer.fingerprint_contract is None and now < self._fingerprint_deadline:
             return
-        if not self._transport.is_open or self.handshake_rejected:
+        if not self._transport.is_open or self.handshake_rejected or self.probe_cancelled:
             return
         if not self._protocol_compatible:
             self._transport.write(self._hello_frame)

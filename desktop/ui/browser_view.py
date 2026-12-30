@@ -422,7 +422,7 @@ def build_page(hand, palm=None, *, view='', switch_hand=None):
                 operation.get('message') or 'Operation failed', scope=operation.get('scope', 'System')).to_dict()),
                       type='negative', timeout=10000, multi_line=True)
     def act(action, *, stop=False):
-        if hand.application_closed or switching and not stop:
+        if not stop and (hand.application_closed or switching):
             return
         try:
             result = action()

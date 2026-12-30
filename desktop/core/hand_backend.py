@@ -887,7 +887,8 @@ class HandBackend(ApplicationActions):
         # 标定事务建立之间的空档，旧帧和新 Replay claim 均不能穿插。
         with self._ros2_output_lock:
             with self._replay_motion_lock:
-                if self._manual_transaction_active or self._calibration_workflow.is_import_active():
+                if (self._hand_switch or self.application_closed or self._manual_transaction_active
+                        or self._calibration_workflow.is_import_active()):
                     return False
                 self.cancel_replay_motion("host_calibration")
                 self._set_ros2_output_armed_locked(False, reason="host_calibration")
@@ -904,7 +905,7 @@ class HandBackend(ApplicationActions):
     def begin_calibration_import(self, snapshot: dict, source: str = "") -> bool:
         with self._ros2_output_lock:
             with self._replay_motion_lock:
-                if self._manual_transaction_active:
+                if self._hand_switch or self.application_closed or self._manual_transaction_active:
                     return False
                 return self._calibration_workflow.begin_import(snapshot, source)
 

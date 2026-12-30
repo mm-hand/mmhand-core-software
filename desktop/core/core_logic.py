@@ -541,7 +541,7 @@ class HandController:
     def _wait_for_lower_sync(self, timeout_s: float) -> bool:
         deadline = time.monotonic() + max(0.0, float(timeout_s))
         while time.monotonic() < deadline:
-            if self.comm.handshake_rejected:
+            if self.comm.handshake_rejected or getattr(self.comm, 'probe_cancelled', False) is True:
                 return False
             with self.state_lock:
                 state = self.current_state
@@ -627,13 +627,10 @@ class HandController:
                 print("Warning: _update_thread did not exit within timeout")
         self._update_thread = None
 
-        # Step 5: 清理资源
+        # 清除身份和控制状态，但不把主动断连当成运行中的设备变更通知。
         with self.state_lock:
-            self.update_callbacks.clear()  # 移除所有回调
-
-
-        # Step 6: 重置内部状态为断开连接状态
-        with self.state_lock:
+            self.update_callbacks.clear()
+            self.current_state = HandModel()
             self.current_state.calib_status = "DISCONNECTED"
 
         log_session("CTRL", "shutdown complete")
@@ -1181,6 +1178,8 @@ class HandController:
                 if not self.comm:
                     break
                 new_model = self.comm.rx_queue.get(timeout=0.1)
+                if not self.running:  # disconnect() may have woken this read during shutdown.
+                    break
                 # 状态使用 latest-value 邮箱；ACK/安全规则走独立事件通道，逐条合并。
                 ack_events = self.comm.drain_ack_events()
                 safety_events = self.comm.drain_safety_events()

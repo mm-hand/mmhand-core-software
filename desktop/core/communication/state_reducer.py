@@ -678,9 +678,8 @@ class StateReducer:
         emitted = False
         parsed = parse_servo_route_status_packet(payload)
         if parsed is not None:
-            model.servo_route_controllable_bitmap = int(
-                parsed["controllable_bitmap"]
-            )
+            model.servo_route_valid_bitmap = int(parsed["valid_bitmap"])
+            model.servo_route_controllable_bitmap = int(parsed["controllable_bitmap"])
             model.servo_route_conflict_bitmap = int(parsed["conflict_bitmap"])
             model.servo_bus_overload_mask = int(parsed["bus_overload_mask"])
             model.servo_route_scan_state = int(parsed["scan_state"])

@@ -443,6 +443,7 @@ class HandModel:
     servo_online_bitmap: int = 0
     # P4 动态扫描得到的唯一可信路由。未收到该包时，上位机不得按旧固定 BUS 继续控制。
     has_servo_route_status: bool = False
+    servo_route_valid_bitmap: int = 0
     servo_route_controllable_bitmap: int = 0
     servo_route_conflict_bitmap: int = 0
     servo_bus_overload_mask: int = 0

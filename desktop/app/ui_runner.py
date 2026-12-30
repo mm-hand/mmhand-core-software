@@ -91,6 +91,9 @@ class _HandSession:
             switch_session_log(side)
 
     def close(self):
+        # A switch holds this lock across USB re-enumeration. STOP must not wait behind it.
+        if self._lock.locked() and not self._closed:
+            self.hand.stop_motion(emergency=True, source='application shutdown')
         with self._lock:
             if self._closed:
                 return
@@ -109,12 +112,12 @@ def run_ui(*, hand_side='left', ros2_enabled=True, backend=None, show=True, port
 
     def shutdown():
         try:
-            PALM.close()
+            session.close()
         finally:
             try:
-                VISUAL.close()
+                PALM.close()
             finally:
-                session.close()
+                VISUAL.close()
 
     try:
         @ui.page('/')

@@ -78,3 +78,19 @@ def test_reconnect_keeps_disconnect_available_and_blocks_switch(console, monkeyp
     refresh()
     assert selector.enabled and selector.value == 'left'
     assert p4.enabled and disconnect.text == 'Connect'
+
+
+def test_stop_stays_available_during_switch_and_from_retired_tab(console, monkeypatch):
+    hand, _, row, refresh, _ = console
+    stop = next(e for e in row if isinstance(e, ui.button) and e.text == '■ STOP')
+    click = next(e.handler for e in stop._event_listeners.values() if e.type == 'click')
+    request = Mock()
+    with monkeypatch.context() as patch:
+        patch.setattr(hand, 'stop_motion', request)
+        patch.setattr(hand, '_hand_switch', Mock())
+        refresh()
+        assert stop.enabled
+        click(None)
+        patch.setattr(hand, '_application_closed', True)
+        click(None)
+        assert request.call_count == 2

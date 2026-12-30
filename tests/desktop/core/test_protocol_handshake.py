@@ -248,7 +248,13 @@ def test_probe_never_falls_back_or_keeps_authorization_across_boots():
     assert not comm.send_command(('hand_restart', old, 'right'))
     assert comm.send_command(('state_sync', protocol.STATE_SYNC_ALL))
     assert comm.send_command('stop') and list(comm.tx_queue.queue) == ['stop']
+    assert not comm.send_command(('state_sync', protocol.STATE_SYNC_ALL))
+    comm._last_heartbeat_tx = float('-inf')
+    comm._maybe_send_host_heartbeat()
+    assert len(sent) == 1
     _binding(comm, 0, boot=9)
+    with pytest.raises(RuntimeError):
+        comm.authorize_new_boot(comm.hand_binding)
     assert not comm._protocol_compatible and not comm.latest_state.has_product_fingerprint
     comm._last_heartbeat_tx = float('-inf')
     comm._maybe_send_host_heartbeat()
