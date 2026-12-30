@@ -11,7 +11,7 @@ from desktop.core.host_calibration.config import (
 )
 from desktop.core.host_calibration.math import (
     TendonRawFitBuffer, _drop_slope_spikes, apply_contact_refinement,
-    build_calibration_result, build_tendon_lut, encoder_count_to_deg, f32,
+    build_calibration_result, build_tendon_lut, encoder_count_to_deg, encoder_trajectory, f32,
     forward_encoder_delta, manual_entry_crc, map_manual_scaled_encoder_to_urdf,
     round_to_int32, tendon_lut_sample_angle, tendon_motor_abs_limits,
     wrap_encoder_delta,
@@ -37,9 +37,7 @@ class MathIO:
 def test_original_default_parameters():
     assert vars(AutoCalibrationParams()) == {
         "tightenSpeedCountsPerSec": 400, "servoSpeed": 400, "servoAcc": 20,
-        "loopMs": 20, "windowMs": 200, "traceMs": 200,
-        "windowServoDeltaCounts": 50, "zeroReachAbsTolerance": 200,
-        "stallActualDeg": 0.75, "tightLoadHigh": 250,
+        "loopMs": 20, "windowMs": 200,
     }
 
 
@@ -79,6 +77,9 @@ def test_full_manual_mapping_preserved_and_auto_endpoints_do_not_rescale():
     assert result["manualSpanCounts"] == 4384
     assert result["autoSpanCounts"] == 3684
     assert result["zeroEncoder"] != 0
+    trajectory = encoder_trajectory(16200, 3500)
+    assert trajectory == {key: result[key] for key in (
+        'startEncoder', 'tightEncoder', 'zeroEncoder', 'encoderSpan', 'startDeg', 'tightDeg', 'totalDeg')}
     at_min = map_manual_scaled_encoder_to_urdf(io, 1, result, 16000)
     at_max = map_manual_scaled_encoder_to_urdf(io, 1, result, 4000)
     assert at_min["urdf_deg"] == 0.0
@@ -246,6 +247,4 @@ def test_tendon_limits_extend_past_fitted_line_instead_of_measured_tight_stop():
 def test_auto_result_rejects_short_and_near_full_circle_span():
     io = MathIO()
     assert build_calibration_result(io, 1, 0, 0, 100, 0, 500, 1000) is None
-    assert build_calibration_result(io, 1, 0, 0, 455, 0, 500, 1000) is None
-    assert build_calibration_result(io, 1, 0, 0, 456, 0, 500, 1000) is not None
     assert build_calibration_result(io, 1, 0, 0, 16340, 0, 500, 1000) is None

@@ -11,22 +11,33 @@ from copy import deepcopy
 from uuid import uuid4
 from .id_protocol import (CAPABILITY, BEGIN, END, PROBE, RENAME, BUZZ,
                           TEMPORARY_MOTOR_ID, plan_motor_ids)
+from .protocol import (SYSTEM_FAULT_CAN_OFFLINE, SYSTEM_FAULT_MULTITURN_UNKNOWN,
+                       SYSTEM_FAULT_SERVO_OFFLINE,
+                       SYSTEM_STATE_IDLE, SYSTEM_STATE_JOINT_BEYOND_WORKSPACE,
+                       SYSTEM_STATE_READY, SYSTEM_STATE_UNCONTROLLABLE)
+from .session_log import log_session
 
 MOTOR_BUS_COUNT = 4
 RESCAN = 'Scan (0–253) to check current motor IDs.'
-BUZZ_AMPLITUDE = 128
+BUZZ_DEGREES = 180
+BUZZ_TIMEOUT_S = 15  # Two 6.5 s leg deadlines plus transport and torque checks.
+BUZZ_HIGH_LOAD = 200
+BUZZ_FAULT_COUNT = 3
 # P4 status -> explanation; 0 never reaches this table.
 BUZZ_ERRORS = {
     2: 'Controller refused the move; check for a latched STOP or an active control owner',
-    3: 'P4 firmware does not support motor buzz; flash the matching firmware',
+    3: 'P4 firmware does not support motor buzz diagnostics; upgrade P4 firmware',
     6: 'Maintenance session expired; retry',
-    7: 'BUS{bus} ID{ident} did not answer or could not move; check the bus, power and obstruction',
+    7: 'Communication, movement or return failed; check the bus, power and obstructions',
+    8: 'Insufficient travel or samples; check clearance and retest unloaded',
+    9: 'Load protection stopped motion; check for external load or obstruction before retesting',
 }
 
 
 class IdResetActions:
     def _init_id_reset(self):
-        self._motor_scan = dict(rows=[], message='Connect P4 and scan all buses.', generation=0, scanned=False)
+        self._motor_scan = dict(rows=[], buzz_results={}, message='Connect P4 and scan all buses.',
+                                generation=0, scanned=False)
         self._motor_scan_connection = None
 
     def _id_update(self, **fields):
@@ -39,10 +50,13 @@ class IdResetActions:
             fresh = self._fresh_application_state()
         if connection_generation is None:
             connection_generation = self._controller.get_servo_abs_zero_generation_state()[-1]
+        connected = fresh or self.is_comm_connected()
         with self._application_lock:
+            if not connected or self._motor_scan_connection != (self.comm, connection_generation):
+                self._motor_scan_connection = None
+                if self._motor_scan['scanned'] or self._motor_scan['buzz_results']:
+                    self._motor_scan.update(scanned=False, buzz_results={}, message='Connect P4 and scan all buses.')
             motor = deepcopy(self._motor_scan)
-            if self._motor_scan_connection != (self.comm, connection_generation):
-                motor['scanned'] = False
         motor['available'] = fresh
         return {'motor': motor}
 
@@ -77,7 +91,7 @@ class IdResetActions:
             connection_generation = self._controller.get_servo_abs_zero_generation_state()[-1]
             session = int(uuid4().hex[:8], 16) or 1
             cancelled = lambda: epoch != self._application_epoch or comm is not self.comm
-            self._id_update(scanned=False, message='Checking maintenance support…')
+            self._id_update(scanned=False, buzz_results={}, message='Checking maintenance support…')
             try:
                 self._id_checked(comm.maintenance_request(0, CAPABILITY, cancelled=cancelled, timeout=2))
             except Exception as exc:
@@ -144,6 +158,7 @@ class IdResetActions:
                 reply = comm.maintenance_request(session, PROBE, bus, identifier, cancelled=cancelled)
                 return self._id_checked(reply)['present']
 
+            self._id_update(buzz_results={})
             self._id_begin(comm, session, cancelled)
             failure = ''
             try:
@@ -213,8 +228,25 @@ class IdResetActions:
                     raise RuntimeError(message) from exc
         return self.submit_operation('Renumber All', renumber)
 
-    def request_motor_buzz(self, bus, identifier, *, held=None):
-        """Run one pulse, or repeat while the caller renews its hold."""
+    def _buzz_blocker(self):
+        # Never RESET or release an owner for Buzz. During assembly other motors
+        # may be absent or unreferenced; P4 still checks latches and the target.
+        status = self.get_state_snapshot()
+        if self._estop_requested_at:
+            return 'Buzz refused: STOP is latched. Check the motor position before clearing STOP.'
+        if status.system_fault_bitmap & ~(SYSTEM_FAULT_CAN_OFFLINE | SYSTEM_FAULT_SERVO_OFFLINE |
+                                         SYSTEM_FAULT_MULTITURN_UNKNOWN):
+            return 'Buzz refused: resolve the P4 fault before retesting.'
+        if (status.control_enabled or status.servo_target_owner or status.system_state not in (
+                SYSTEM_STATE_UNCONTROLLABLE, SYSTEM_STATE_IDLE, SYSTEM_STATE_READY,
+                SYSTEM_STATE_JOINT_BEYOND_WORKSPACE)):
+            return 'Buzz requires a stopped P4 with no active control owner.'
+        if not self._fresh_application_state():
+            return 'Buzz requires fresh P4 status.'
+        return ''
+
+    def request_motor_buzz(self, bus, identifier):
+        """Run one measured round trip in one maintenance session unless interrupted."""
         from .application_actions import OperationResult
         state = self.id_reset_snapshot()['motor']
         if not state['available'] or not state['scanned']:
@@ -225,41 +257,73 @@ class IdResetActions:
         motor = f'BUS{bus} ID{identifier}'
 
         def buzz(epoch):
-            if held is not None and not held():
-                return True, f'Buzz released on {motor}'
-            switched, message = self._prepare_maintenance_switch(epoch)
-            if not switched:
-                return False, message
+            blocked = self._buzz_blocker()
+            if blocked:
+                return False, blocked
             comm = self.comm
+            current = self.id_reset_snapshot()['motor']
+            if not current['scanned'] or current['generation'] != state['generation']:
+                return False, f'The scan is no longer current. {RESCAN}'
+            count = current['buzz_results'].get(motor, {}).get('high_count', 0)
             session = int(uuid4().hex[:8], 16) or 1
-            cancelled = lambda: epoch != self._application_epoch or comm is not self.comm
+
+            def same_scan():
+                return (comm is self.comm and self.is_comm_connected() and self._motor_scan['scanned']
+                        and self._motor_scan['generation'] == state['generation'])
+
+            def cancelled():
+                return epoch != self._application_epoch or not same_scan()
+
+            def publish(message, **fields):
+                with self._application_lock:
+                    if 'error' not in fields and cancelled():
+                        raise InterruptedError('Buzz interrupted; check the motor position')
+                    if same_scan():
+                        self._motor_scan['buzz_results'][motor] = fields
+                        self._motor_scan['message'] = message
+                if not fields.get('running'):
+                    log_session('BUZZ', message)
+
             self._id_begin(comm, session, cancelled)
             try:
-                self._id_update(message=f'Buzzing {motor}…')
-                while held is None or held():
-                    if cancelled():
-                        raise InterruptedError('Motor buzz cancelled')
-                    result = comm.maintenance_request(
-                        session, BUZZ, bus, identifier, BUZZ_AMPLITUDE, cancelled=cancelled)
-                    if result['version'] != 3:
-                        raise ValueError('Unsupported ID maintenance protocol version')
-                    if result['status']:
-                        text = BUZZ_ERRORS.get(result['status'],
-                                               f'P4 refused the move (status={result["status"]})')
-                        raise RuntimeError(text.format(bus=bus, ident=identifier))
-                    if held is None:
-                        break
-                message = f'Buzz finished on {motor}'
-                self._id_update(message=message)
-                return True, message
+                blocked = self._buzz_blocker()
+                if blocked:
+                    raise RuntimeError(blocked)
+                publish(f'Buzzing {motor} · Trip 1/1…', running=True, high_count=count)
+                result = comm.maintenance_request(
+                    session, BUZZ, bus, identifier, BUZZ_DEGREES,
+                    cancelled=cancelled, timeout=BUZZ_TIMEOUT_S)
+                if result['version'] != 3:
+                    raise ValueError('Unsupported ID maintenance protocol version')
+                if result['status']:
+                    raise RuntimeError(BUZZ_ERRORS.get(result['status'],
+                                       f'P4 refused the move (status={result["status"]})'))
+                outbound, returning = result.get('outbound_load'), result.get('return_load')
+                if outbound is None or returning is None:
+                    raise ValueError('Missing load measurements; upgrade P4 firmware')
+                high = max(outbound, returning) >= BUZZ_HIGH_LOAD
+                high_count = min(count + 1, BUZZ_FAULT_COUNT) if high else 0
+                fault = high_count == BUZZ_FAULT_COUNT
+                verdict = 'Normal'
+                if fault:
+                    verdict = 'FAULT — Replace motor'
+                elif high:
+                    verdict = f'High load {high_count}/{BUZZ_FAULT_COUNT} — Retest'
+                message = f'Trip 1/1 · {motor}: outbound={outbound}, return={returning}; {verdict}'
+                publish(message, outbound_load=outbound, return_load=returning, high_count=high_count,
+                        verdict=verdict, fault=fault)
+                return not fault, message
             except Exception as exc:
-                self._id_update(message=str(exc))
-                return False, str(exc)
+                message = f'{motor}: No result — {exc}'
+                publish(message, error=str(exc), high_count=count)
+                return False, message
             finally:
                 try:
                     self._id_checked(comm.maintenance_request(session, END, timeout=1))
                 except Exception as exc:
-                    self._id_update(scanned=False,
-                                    message=f'Maintenance cleanup failed: {exc}; reconnect and scan again')
-                    raise RuntimeError(f'Maintenance cleanup failed: {exc}') from exc
+                    # STOP may invalidate the session before the in-flight trip replies.
+                    if not cancelled():
+                        self._id_update(scanned=False,
+                                        message=f'Maintenance cleanup failed: {exc}; reconnect and scan again')
+                        raise RuntimeError(f'Maintenance cleanup failed: {exc}') from exc
         return self.submit_operation('Buzz Motor', buzz)

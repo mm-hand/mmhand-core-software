@@ -14,6 +14,7 @@ from desktop.core.host_calibration.time_alignment import TimeAlignmentError
 from desktop.core.host_calibration.math import (
     TendonRawFitBuffer, build_calibration_result, build_tendon_lut,
 )
+from desktop.core.angle_mapping import get_spec
 from desktop.core.protocol import (
     CMD_CALIB_LOAD_JOINT, CMD_CALIB_LOAD_LIMITS, CMD_MANUAL_ENCODER_SINGLE,
     CMD_RESET, SYSTEM_STATE_IDLE, SYSTEM_STATE_RUN_DIRECT, SYSTEM_STATE_UNCONTROLLABLE,
@@ -28,7 +29,11 @@ def diag_reason(io):
 
 @pytest.fixture
 def io(monkeypatch):
-    controller = HandController()
+    return _make_io(monkeypatch, 'left', 1, 4)
+
+
+def _make_io(monkeypatch, side, joint, motor_mask):
+    controller = HandController(hand_side=side)
     controller.comm = MagicMock()
     from desktop.core.generated_control_parameters import DEFAULT_OUTPUT_MARGINS
     controller._applied_output_margins = DEFAULT_OUTPUT_MARGINS
@@ -60,9 +65,18 @@ def io(monkeypatch):
         encoder.raw_sensor = 10000
     store = MagicMock()
     store.path = 'unused.json'
-    port = controller.create_host_calibration_io(lambda: False, 2, 4, snapshot_store=store)
+    port = controller.create_host_calibration_io(lambda: False, 1 << joint, motor_mask, snapshot_store=store)
     monkeypatch.setattr(runtime, 'log_session', lambda *_args: None)
     return port
+
+
+@pytest.mark.parametrize('joint', range(21))
+def test_auto_sweep_maps_manual_raw_to_p4_control_angles(io, joint):
+    start, end = get_spec(joint).urdf_range_deg
+    encoder = io.controller.current_state.encoders[joint]
+    for raw in (6000, 8000, 10000, 10400):
+        encoder.raw_sensor = raw
+        assert io.angle(joint) == pytest.approx(start + (end - start) * (raw - 6000) / 4000)
 
 
 def test_auto_j04_writeback_uses_increasing_p4_angles_not_reversed_model_axis(io):
@@ -912,35 +926,53 @@ def test_completed_rebase_window_uses_known_anchor_even_when_system_status_lags(
     assert not io.is_expected_calibration_turn_unknown(during[0])
 
 
-def test_each_joint_writes_manual_and_lut_once_then_limits_and_anchors(io, monkeypatch):
-    result = build_calibration_result(io, 1, 6384, 0, 9384, 0, 100, 2000)
+def test_right_pinky_reads_p4_j00_not_index_or_its_fault(monkeypatch):
+    io = _make_io(monkeypatch, 'right', 0, 3)
+    state = io.controller.current_state
+    state.encoders[0].raw_sensor = 8000
+    state.encoder_fault_bitmap = 1 << 12
+    assert io.encoder_raw(0) == 8000 and io.encoder_raw(12) is None
+    assert io.angle(0) == pytest.approx((-75 + 16) / 2)
+    state.encoder_fault_bitmap = 1
+    assert io.encoder_raw(0) is None and io.encoder_raw(12) == 10000
+
+
+@pytest.mark.parametrize('side,joint,motors,mask', [('left', 1, [2, 255], 4), ('right', 0, [0, 1], 3)])
+def test_each_joint_writes_manual_and_lut_once_then_limits_and_anchors(monkeypatch, side, joint, motors, mask):
+    io = _make_io(monkeypatch, side, joint, mask)
+    result = build_calibration_result(io, joint, 6384, 0, 9384, 0, 100, 2000)
     assert result
     raw = TendonRawFitBuffer()
     for encoder, motor_abs in ((6384, 0), (7884, 1000), (9384, 2000)):
-        raw.append(encoder, motor_abs, 0)
-    assert build_tendon_lut(io, 1, result, 2, 255, 1, raw)
+        raw.append(encoder, motor_abs, -motor_abs if motors[1] != 255 else 0)
+    assert build_tendon_lut(io, joint, result, *motors, mask.bit_count(), raw)
     monkeypatch.setattr(io, '_release_motion', lambda: True)
     sent = []
     monkeypatch.setattr(io, '_ack', lambda command, value: sent.append((command, value)) or True)
     io.controller._persist_multiturn_state = MagicMock(return_value=True)
-    ok, _message = io.commit_joint(1, result, {2: (-500, 2900)})
-    assert ok
+    limits = {m: (-2500, 2900) for m in motors if m != 255}
+    ok, message = io.commit_joint(joint, result, limits)
+    assert ok, message
     assert [command for command, _value in sent] == [
         CMD_MANUAL_ENCODER_SINGLE, CMD_CALIB_LOAD_JOINT, CMD_CALIB_LOAD_LIMITS,
     ]
-    assert sent[0][1] == ('manual_encoder_single', 1, 6000, 10000)
-    assert sent[1][1][1]['tendonLutMotor'] == [2, 255]
+    assert sent[0][1] == ('manual_encoder_single', joint, 6000, 10000)
+    assert sent[1][1][1]['joint'] == joint
+    assert sent[1][1][1]['tendonLutMotor'] == motors
     # 完整 5° 表随 result 一起提交/下发，不再压成 2 点直线。
     assert sent[1][1][1]['tendonLutCount'] == result['tendonLutCount'] > 2
-    assert sent[2][1][1:3] == (4, 4)
+    assert sent[2][1][1:3] == (mask, mask)
     io.snapshot_store.merge_calibration.assert_called_once()
+    saved, scope = io.snapshot_store.merge_calibration.call_args.args
+    assert scope == 1 << joint and saved['active_motor_mask'] == hex(mask)
+    assert saved['joint_calib_results'][joint] == sent[1][1][1]
     # 锚点持久化只读伺服状态；它在内存状态/快照更新之前完成。
     io.controller._persist_multiturn_state.assert_called_once()
     assert io.controller._persist_multiturn_state.call_args.kwargs == {'force': True}
-    assert io.controller.current_state.joint_calib_results[1]['success']
+    assert io.controller.current_state.joint_calib_results[joint]['success']
     # P4 状态回显可稍后才到；host 收尾仍使用本轮自己的生成结果。
-    io.controller.current_state.joint_calib_results[1] = None
-    assert io.calibration_result(1)['tendonLutMotor'] == [2, 255]
+    io.controller.current_state.joint_calib_results[joint] = None
+    assert io.calibration_result(joint)['tendonLutMotor'] == motors
 
 
 def test_manual_failure_does_not_upload_lut_or_report_joint_complete(io, monkeypatch):
@@ -988,6 +1020,36 @@ def test_host_zero_finish_failure_stops_ordinary_motion(io, monkeypatch):
     monkeypatch.setattr(finish, 'finish_dual_zero', lambda *_args: (False, 'zero target rejected'))
     assert io.finish_session(True, 2, 0) == (False, 'zero target rejected')
     io.controller.comm.send_command.assert_called_once_with('stop')
+
+
+def test_finish_session_pulls_moved_workspace_helpers_back(io, monkeypatch):
+    from desktop.core.host_calibration import finish
+
+    state = io.controller.current_state
+    io.selected_joint_mask = 1 << 10
+    state.auto_calibration_valid_bitmap = (1 << 10) | (1 << 4)
+    io.note_workspace_helper(4)
+    io.note_workspace_helper(12)  # 无标定的辅助关节不能进收绳范围
+    monkeypatch.setattr(io, '_release_motion', lambda: True)
+    scope = MagicMock(return_value=True)
+    io.controller.set_active_scope = scope
+    pull_masks = []
+
+    def ack(command, value):
+        if command == runtime.CMD_PULL_JOINT_INTO_WORKSPACE:
+            pull_masks.append(value)
+            state.pull_joint_into_workspace_sequence += 1
+            state.pull_joint_into_workspace_status = 2
+        return True
+
+    monkeypatch.setattr(io, '_ack', ack)
+    monkeypatch.setattr(finish, 'finish_dual_zero', lambda *_args: (True, 'done'))
+    assert io.finish_session(True, 1 << 10, 0) == (True, 'done')
+    motors, joints = scope.call_args.args[:2]
+    assert joints == (1 << 10) | (1 << 4)
+    assert motors == (1 << 5) | (1 << 6) | (1 << 13)
+    assert pull_masks == [('pull_joint_into_workspace', joints)]
+
 
 
 @pytest.mark.parametrize('target', [30000, -30000])

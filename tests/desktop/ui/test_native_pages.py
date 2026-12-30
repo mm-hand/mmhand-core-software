@@ -122,35 +122,61 @@ def test_renumber_scan_buttons_and_new_id_for_253(page, monkeypatch):
     number = next(element for element in client.elements.values() if isinstance(element, ui.number))
     assert number.enabled and number.value is None
 
-def test_motor_buzz_hold_stops_on_release_or_expiry(page, monkeypatch):
+
+def test_motor_buzz_results_refresh_without_losing_new_id(page):
+    hand, client = page
+    refresh = renumber_motors.build(hand, Mock())
+    snapshot = hand.application_snapshot()
+    motor = snapshot['id_reset']['motor']
+    motor.update(available=True, scanned=True, rows=[dict(bus=0, id=1), dict(bus=2, id=1)])
+    refresh(snapshot)
+    labels = [element for element in client.elements.values() if isinstance(element, ui.label)]
+    assert any('Disconnect tendons first' in label.text for label in labels)
+    draft = next(element for element in client.elements.values() if isinstance(element, ui.number))
+    draft.value = 12
+    motor['buzz_results']['BUS2 ID1'] = dict(outbound_load=198, return_load=200, high_count=3,
+                                           verdict='FAULT — Replace motor', fault=True)
+    refresh(snapshot)
+    assert any(label.text == 'Outbound 198 · Return 200 · FAULT — Replace motor' for label in labels)
+    assert sum(label.text == 'Median load: not tested' for label in labels) == 1
+    assert draft.value == 12 and draft.enabled
+    assert any(isinstance(element, ui.button) and element.text == 'Renumber All' and element.enabled
+               for element in client.elements.values())
+    motor['buzz_results']['BUS2 ID1'] = dict(running=True, high_count=3)
+    refresh(snapshot)
+    assert sum(label.text == 'Measuring load…' for label in labels) == 1
+    assert not any('Outbound' in label.text for label in labels)
+    motor['buzz_results']['BUS2 ID1'] = dict(error='Interrupted', high_count=3)
+    refresh(snapshot)
+    assert any(label.text == 'No result — Interrupted' for label in labels)
+    assert draft.value == 12
+    motor['buzz_results'].clear()
+    refresh(snapshot)
+    assert sum(label.text == 'Median load: not tested' for label in labels) == 2
+
+
+def test_motor_buzz_click_starts_one_sequence_and_disables_while_busy(page, monkeypatch):
     hand, client = page
     request = Mock()
-    now = [0.0]
     monkeypatch.setattr(hand, 'request_motor_buzz', request)
-    monkeypatch.setattr(renumber_motors, 'monotonic', lambda: now[0])
     refresh = renumber_motors.build(hand, lambda action: action())
     snapshot = hand.application_snapshot()
-    snapshot['id_reset']['motor'].update(available=True, scanned=True, rows=[dict(bus=0, id=1)])
+    snapshot['id_reset']['motor'].update(available=True, scanned=True, rows=[dict(bus=0, id=1), dict(bus=2, id=1)])
     refresh(snapshot)
-    button = next(element for element in client.elements.values()
-                  if isinstance(element, ui.button) and element.text == 'Buzz')
-
-    element_event(button, 'pointerdown', 'start')
-    assert request.call_args.args == (0, 1)
-    held = request.call_args.kwargs['held']
-    assert held()
-    now[0] = 0.25
-    element_event(button, 'pointerdown', 'hold')
-    now[0] = 0.6
-    assert held()
-    now[0] = 0.8
-    assert not held()
-
-    element_event(button, 'pointerdown', 'start')
-    held = request.call_args.kwargs['held']
-    assert held()
-    element_event(button, 'pointerdown', 'stop')
-    assert not held()
+    buttons = [element for element in client.elements.values()
+               if isinstance(element, ui.button) and element.text == 'Buzz']
+    assert any('1 round trip' in label.text and '180°' in label.text and '11 s' in label.text
+               and 'STOP' in label.text for label in client.elements.values() if isinstance(label, ui.label))
+    element_event(buttons[0], 'click', None)
+    request.assert_called_once_with(0, 1)
+    snapshot['busy'] = True
+    refresh(snapshot)
+    assert not any(button.enabled for button in buttons)
+    snapshot['busy'] = False
+    refresh(snapshot)
+    element_event(buttons[1], 'click', None)
+    request.assert_called_with(2, 1)
+    assert request.call_count == 2
 
 
 def _motor_list(values):

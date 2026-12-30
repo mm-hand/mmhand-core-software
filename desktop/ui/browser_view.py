@@ -698,8 +698,9 @@ def build_page(hand, palm=None, *, view='', switch_hand=None):
             elif selector.value != value: selector.set_value(value)
             set_enabled(('selector', name), selector, not switching and not state['in_use'] and not state['pending'])
             set_text(('button', name), buttons[name], state['label'])
-            set_enabled(('button', name), buttons[name], not switching and not state['pending']
-                        and (state['in_use'] or bool(selector.value)) and not snapshot['busy'])
+            can_disconnect = name == 'p4' and state['connected']
+            set_enabled(('button', name), buttons[name], not switching and not state['pending'] and (
+                can_disconnect or (not snapshot['busy'] and (state['in_use'] or bool(selector.value)))))
             age = '—' if state['age_ms'] is None else str(state['age_ms']) + ' ms'
             set_text(('age', name), ages[name], state['data_status'] + ' · Rx age: ' + age)
         palm_state = palm.snapshot()

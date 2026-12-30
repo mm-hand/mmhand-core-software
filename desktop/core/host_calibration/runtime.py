@@ -48,11 +48,12 @@ from .config import (
     kEncoderRecoveryTimeoutMs, kEncoderTrustedSampleMaxAgeMs,
     kFeedbackReadyServoTimeoutMs, kServoRecoveryStableSamples,
     kServoRecoveryTimeoutMs, kHostTargetResultTimeoutMs, kHostRebaseFeedbackTimeoutMs,
-    kAaMidpointSpeedCountsPerSec, kAaMidpointToleranceFractionOfRange,
+    kAaMidpointSpeedCountsPerSec, kAaMidpointToleranceDeg,
     kAbsRebaseTriggerCounts, kTendonFitSampleStepDeg,
 )
 from .math import (TendonRawFitBuffer, encoder_count_to_deg,
-                   wrap_encoder_delta, map_manual_scaled_encoder_to_urdf)
+                   wrap_encoder_delta, map_manual_scaled_encoder_to_urdf,
+                   manual_angle_deg)
 from .dependencies import usable_snapshot_aa_result
 from .finish import dual_lut_targets
 from .time_alignment import TimeAlignmentError, align_feedback
@@ -90,6 +91,7 @@ class HostCalibrationIO:
         self._initial_prepared = False
         self._coordinates_prepared = False
         self._helper_restore_mask = 0
+        self._workspace_helpers = set()
         self._motion_started = False
         self._workspace_mask = 0
         self._motion_scope = self.selected_motor_mask
@@ -232,6 +234,10 @@ class HostCalibrationIO:
     def encoder(self, joint):
         return self.encoder_raw(joint)
 
+    def angle(self, joint):
+        """绝对关节角(URDF 度),由编码器与 Manual 端点换算。"""
+        return manual_angle_deg(self, joint)
+
     def servo_abs(self, motor):
         state = self._state()
         if (not state.has_servo_angle_data or
@@ -358,9 +364,8 @@ class HostCalibrationIO:
         return control_mapping(joint, *fitted) if fitted else None
 
     def _aa_midpoint_tolerance(self, aa):
-        """AA 中点容差(度):关节量程的固定比例,到达和保持共用。"""
-        lo, hi = self.urdf_limits(aa)
-        return kAaMidpointToleranceFractionOfRange * (hi - lo)
+        """AA 中点容差(度):固定值,到达和保持共用。"""
+        return kAaMidpointToleranceDeg
 
     def urdf_config_crc(self):
         return urdf_manual_scaled_mapping_metadata()[1]
@@ -534,12 +539,9 @@ class HostCalibrationIO:
             targets = {m: state.servo_angles[m] for m in motors}
             speed = min(kAaMidpointSpeedCountsPerSec, params.servoSpeed)
             tolerance = self._aa_midpoint_tolerance(aa)
-            last_command = progress_at = self.now_ms()
-            progress_angle = angle
+            last_command = self.now_ms()
             deadline = last_command + 60000
             self.trace('AA_MIDPOINT', aa, target_deg=center)
-            from .dual_motor import invalidate_dual_workspace_cache_joint
-            invalidate_dual_workspace_cache_joint(self, aa)
             stable, last = 0, (state.encoder_raw_p4_time_ms, state.servo_feedback_p4_time_ms)
             while self.owns_control() and self.now_ms() <= deadline:
                 state, angle = self._finger_aa_feedback(aa, result)
@@ -547,15 +549,11 @@ class HostCalibrationIO:
                 if stamp[0] != last[0] and stamp[1] != last[1]:
                     last = stamp
                     now = self.now_ms()
-                    if abs(angle - progress_angle) >= 0.5:
-                        progress_at, progress_angle = now, angle
                     if abs(angle - center) <= tolerance:
                         targets = {m: state.servo_angles[m] for m in motors}
                         stable += 1
                     else:
                         stable = 0
-                        if now - progress_at >= 40000:
-                            raise ValueError('AA angle did not follow tendon movement for 40 seconds')
                         step = max(1, speed * min(now - last_command, 100) // 1000)
                         for motor, direction in zip(motors, response):
                             delta = step if (direction > 0) == (angle < center) else -step
@@ -1246,6 +1244,11 @@ class HostCalibrationIO:
         """本轮 host 生成且已成功写回的数据，收尾不依赖 P4 异步回显。"""
         return deepcopy(self._committed_joint_results.get(int(joint)))
 
+    def note_workspace_helper(self, joint):
+        """让位扫描真正移动过的辅助关节，收尾时一并拉回工作区。"""
+        if 0 <= int(joint) < ENCODER_COUNT:
+            self._workspace_helpers.add(int(joint))
+
     def finish_session(self, success, completed, failed):
         finished_ok = False
         # Pull Joint into Workspace 失败是可预期结果：P4 已断扭矩并停在 JOINT_BEYOND_WORKSPACE/IDLE，
@@ -1271,16 +1274,29 @@ class HostCalibrationIO:
                                     self.selected_motor_mask, self.selected_joint_mask, True)
                             break
                         time.sleep(0.005)
-                return False, 'calibration stopped; completed joints retained'
+                note = ''
+                if self._workspace_helpers:
+                    note = ('; helper joints left at their yield pose: '
+                            + ', '.join(f'J{joint:02d}' for joint in sorted(self._workspace_helpers))
+                            + ' (Enable pulls them back)')
+                return False, 'calibration stopped; completed joints retained' + note
             if not self._release_motion():
                 return False, 'calibration complete; motion owner release failed'
-            if not self.controller.set_active_scope(self.selected_motor_mask,
-                                                    self.selected_joint_mask, True):
+            # 让位过的辅助关节也一起拉回工作区；没有标定的辅助关节不进范围，
+            # 否则 P4 会以 CALIBRATION_REQUIRED 拒绝整次收绳。
+            state = self._state()
+            helpers = sum(1 << joint for joint in self._workspace_helpers
+                          if state.auto_calibration_valid_bitmap & (1 << joint))
+            finish_joints = self.selected_joint_mask | helpers
+            finish_motors = sum(1 << motor for joint in range(ENCODER_COUNT)
+                                if finish_joints & (1 << joint)
+                                for motor in joint_motors(joint))
+            if not self.controller.set_active_scope(finish_motors, finish_joints, True):
                 return False, 'calibration complete; active scope restore failed'
             if not self._ack(CMD_START, 'start'):
                 return False, 'calibration complete; P4 preparation failed'
             baseline = self._state().pull_joint_into_workspace_sequence
-            if not self._ack(CMD_PULL_JOINT_INTO_WORKSPACE, ('pull_joint_into_workspace', self.selected_joint_mask)):
+            if not self._ack(CMD_PULL_JOINT_INTO_WORKSPACE, ('pull_joint_into_workspace', finish_joints)):
                 return False, 'calibration complete; Pull Joint into Workspace start failed'
             if not self._wait(lambda: self._state().pull_joint_into_workspace_sequence != baseline and
                               self._state().pull_joint_into_workspace_status in (2, 3), 30000):

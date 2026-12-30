@@ -12,7 +12,6 @@ from dataclasses import dataclass
 from typing import Callable, Dict, Tuple
 
 from . import protocol
-from .joint_order import LEFT_ORDER
 from .safety_rules import explain_pull_joint_into_workspace_reason
 
 
@@ -118,17 +117,13 @@ CALIBRATION_DIAGNOSTICS: Dict[int, CalibrationDiagnosticSpec] = {
         "Remove external load and check for an over-tight tendon or mechanical jam before retrying.",
     ),
     protocol.CALIB_DIAG_REASON_END_TIMEOUT: _spec(
-        "Endpoint search timed out", ("elapsed_ms", "limit_ms", "encoder_raw", "motor_mask"),
+        "Endpoint search timed out", ("elapsed_ms", "angle_deg_x1000", "encoder_raw", "motor_mask"),
         "The tendon never reached the expected load or the joint never arrived. "
         "Remove trapped slack, then re-capture this joint's Manual Min/Max and retry.",
     ),
     protocol.CALIB_DIAG_REASON_ZERO_CROSS_INVALID: _spec(
         "Invalid zero-position estimate", ("taut", "zero", "tight", "motor_mask"),
         "Check the encoder installation and magnet mounting, the calibration start pose, and tendon preload.",
-    ),
-    protocol.CALIB_DIAG_REASON_WRAP_TOO_LARGE: _spec(
-        "Encoder span is near a full turn", ("encoder_span", "tight", "max", "motor_mask"),
-        "Check the magnetic encoder installation and magnet mounting, mapping, and the multi-turn anchor.",
     ),
     protocol.CALIB_DIAG_REASON_ABS_LIMIT_INVALID: _spec(
         "Servo target exceeds the safe absolute range", ("command_abs", "min", "max", "motor_mask"),
@@ -181,18 +176,9 @@ CALIBRATION_DIAGNOSTICS: Dict[int, CalibrationDiagnosticSpec] = {
         "Check power, bus communication, and multi-turn mode for the unresolved motor mask.",
         kinds=("hex", "hex", "hex", "hex"),
     ),
-    protocol.CALIB_DIAG_REASON_RELEASE_OVER_TWO_TURNS: _spec(
-        "Single-tendon release exceeded two turns",
-        ("released_counts", "limit_counts", "next_released_counts", "motor_mask"),
-        "Check for a detached or broken tendon, wrong winding direction, or encoder motion mismatch.",
-    ),
     protocol.CALIB_DIAG_REASON_MOTOR_MAPPING_INVALID: _spec(
         "Invalid joint-to-servo mapping", ("joint", "primary", "secondary", "motor_mask"),
         "Check the J/M and primary/secondary motor mapping in HardwareMap.",
-    ),
-    protocol.CALIB_DIAG_REASON_RESULT_SPAN_INVALID: _spec(
-        "Invalid magnetic encoder travel", ("encoder_span", "endpoint_a", "endpoint_b", "motor_mask"),
-        "Check the encoder installation and magnet mounting, mechanical endpoints, and whether SPI/CAN data updates in real time.",
     ),
     protocol.CALIB_DIAG_REASON_RESULT_BUILD_FAILED: _spec(
         "Calibration result or LUT build failed", ("sample_count", "encoder_span", "lut_count", "motor_mask"),
@@ -231,7 +217,7 @@ PHASE_NAMES = {
 }
 
 
-def format_calibration_diagnostic(diag, order=LEFT_ORDER) -> dict:
+def format_calibration_diagnostic(diag) -> dict:
     """把本轮标定失败记录 (reason, phase, joint, motor, a, b, c, bitmap) 变成可读提示。
 
     ``diag`` 为 None 表示本轮没有失败记录（未开始或已成功）。
@@ -248,7 +234,7 @@ def format_calibration_diagnostic(diag, order=LEFT_ORDER) -> dict:
     suggestions = []
     if active:
         phase_text = PHASE_NAMES.get(phase, f"phase={phase}" if phase else "-")
-        joint_text = f"J{order[joint]:02d}" if 0 <= joint < protocol.ENCODER_COUNT else "J?"
+        joint_text = f"J{joint:02d}" if 0 <= joint < protocol.ENCODER_COUNT else "J?"
         motor_text = f"M{motor:02d}" if 0 <= motor < protocol.MOTOR_COUNT else "M?"
         lines.extend((f"Cause: {title}", f"Phase: {phase_text}", f"Affected: {joint_text}, {motor_text}"))
         if spec:
@@ -269,7 +255,7 @@ def format_calibration_diagnostic(diag, order=LEFT_ORDER) -> dict:
     }
 
 
-def format_calibration_warning(state: object, warning_mask: int, order=LEFT_ORDER) -> dict:
+def format_calibration_warning(state: object, warning_mask: int) -> dict:
     """Format calibration assembly warning bits for UI display."""
     mask = int(warning_mask) & ((1 << protocol.ENCODER_COUNT) - 1)
     min_offsets = list(state.calibration_auto_min_offset_counts or [])
@@ -326,7 +312,7 @@ def format_calibration_warning(state: object, warning_mask: int, order=LEFT_ORDE
             details.append(f"Unknown calibration warning bits: 0x{reason & ~known:02X}.")
         if not details:
             details.append(f"P4 reported warning bits 0x{reason:02X} without recognized detail.")
-        sections.append(f"J{order[joint]:02d}:\n" + "\n".join(f"- {item}" for item in details))
+        sections.append(f"J{joint:02d}:\n" + "\n".join(f"- {item}" for item in details))
         event_items.append(
             f"J{joint:02d}:reason=0x{reason:02X},minOffset={min_offset},"
             f"maxShortfall={max_shortfall},autoSpan={auto_span},manualSpan={manual_span},"

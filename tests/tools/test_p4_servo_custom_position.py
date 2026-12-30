@@ -746,11 +746,82 @@ static void diagnosticScenario(const std::string& name) {
     require(diagnosticLogs.size() == 5, "millis rollover suppressed diagnostics permanently");
 }
 
+static void buzzScenario(const std::string& name) {
+    FeetechServoDriver driver;
+    driver.begin(0, 1, 2, 1000000);
+    Device motor;
+    const int counts = name == "legacy" ? 192 : 2048;
+    const int id = name == "raw" || name == "center" || name == "raw_stop" ? 253 : 1;
+    const int start = name == "boundary" ? 0 : name == "center" ? 2048 :
+                      name == "abs_limit" ? -30000 : -1500;
+    if (name == "boundary" || name == "center") motor.config[18-8] &= ~0x10;
+    motor.torqueOff = name != "enabled" && name != "overload" && name != "raw_stop";
+    int position = start, goal = start, writes = 0;
+    unsigned long stalledAt = 0;
+    bool safe = name != "blocked";
+    Serial1.onPacket = [&](const Bytes& frame) {
+        require(frame[2] == id, "Buzz addressed another motor");
+        if (frame[4] == 3) {
+            require(frame[5] == SMS_STS_ACC || frame[5] == SMS_STS_TORQUE_ENABLE,
+                    "Buzz wrote an unrelated register");
+            if (frame[5] == SMS_STS_ACC) {
+                ++writes;
+                int raw = frame[7] | (frame[8] << 8);
+                goal = raw & 0x8000 ? -(raw & 0x7fff) : raw;
+                const int direction = id == 253 ? (start >= 2048 ? -1 : 1) : -getMotorTendonShortenAbsSign(id);
+                require(goal == start + (writes == 2 ? direction * counts : 0), "incorrect travel");
+                require((frame[11] | (frame[12] << 8)) == 400, "unexpected speed");
+            } else if (frame[6]) require(writes == 1, "torque enabled before origin set");
+        }
+        if (frame[4] != 2 || frame[5] != SMS_STS_PRESENT_POSITION_L) {
+            motor.receive(Serial1, frame);
+            return;
+        }
+        if (name == "lost" && writes == 2) return;
+        const int stride = counts == 192 ? 16 : 32;
+        const int step = std::clamp(goal - position, -stride, stride);
+        const bool late = abs(position - start) >= 1500;
+        const bool stalled = name == "stalled" || (name == "return" && writes == 3) ||
+                             (name == "late_stall" && late);
+        if (stalled && !stalledAt) stalledAt = fakeMilliseconds;
+        if (!stalled) position += name == "reverse" ? -step : step;
+        if ((name == "stop" || name == "raw_stop") && late) safe = false;
+        const int speed = position == goal || name == "sparse" ? 0 : (step < 0 ? -400 : 400);
+        int load = writes == 2 ? 136 : 204 | 0x400;
+        if (name == "normal" && abs(position - start) < 800) load = 420;
+        if (name == "overload" && late) load = 500;
+        if (name == "preload") load = 501;
+        Bytes data(15);
+        const unsigned words[] = {encodePosition(position), encodePosition(speed), unsigned(load)};
+        for (int i = 0; i < 3; ++i) {
+            data[2*i] = words[i] & 255;
+            data[2*i+1] = words[i] >> 8;
+        }
+        Device::enqueue(Serial1, Device::response(id, 0, data));
+    };
+    int32_t origin = INT32_MAX;
+    auto result = driver.buzzMaintenance(id, counts, origin, true,
+        [](void* flag) { return *static_cast<bool*>(flag); }, &safe);
+    const bool ok = name == "normal" || name == "raw" || name == "enabled" ||
+                    name == "legacy" || name == "center";
+    const bool invalid = name == "boundary" || name == "abs_limit";
+    const int status = ok ? 0 : name == "blocked" || name == "stop" || name == "raw_stop" ? 2 :
+        invalid || name == "sparse" ? 8 : name == "overload" || name == "preload" ? 9 : 7;
+    require(result.status == status, "wrong Buzz status");
+    if (name == "late_stall") require(stalledAt && fakeMilliseconds - stalledAt < 300, "late stall not detected promptly");
+    require(motor.torqueOff == (name != "enabled"), "unsafe torque after Buzz");
+    require(writes == (name == "blocked" || invalid || name == "preload" ? 0 :
+            ok || name == "sparse" || name == "return" ? 3 : 2), "unsafe follow-up write");
+    if (ok || name == "sparse") require(position == start && origin == start, "did not return");
+    if (ok) require(result.outward == 136 && result.returning == 204, "incorrect load medians");
+}
+
 int main(int argc, char** argv) {
     try {
         require(argc == 2, "scenario required");
         const std::string name(argv[1]);
-        if (name.rfind("diag_",0) == 0) diagnosticScenario(name.substr(5));
+        if (name.rfind("buzz_",0) == 0) buzzScenario(name.substr(5));
+        else if (name.rfind("diag_",0) == 0) diagnosticScenario(name.substr(5));
         else if (name.rfind("sdk_",0) == 0) sdkScenario(name.substr(4));
         else halScenario(name);
         return 0;
@@ -829,6 +900,9 @@ def native_harness(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, dict
 
 
 SCENARIOS = (
+    "buzz_legacy", "buzz_center", "buzz_abs_limit", "buzz_late_stall", "buzz_raw_stop",
+    "buzz_normal", "buzz_enabled", "buzz_raw", "buzz_blocked", "buzz_stop", "buzz_stalled",
+    "buzz_reverse", "buzz_return", "buzz_lost", "buzz_boundary", "buzz_sparse", "buzz_preload", "buzz_overload",
     "edge_low", "edge_high", "outside_low", "outside_high", "wrong_turn_positive", "wrong_turn_negative", "disconnect_pending",
     "sdk_example", "sdk_zero", "sdk_negative", "sdk_signed_limits",
     "sdk_minimum_invalid", "sdk_invalid_id", "sdk_broadcast", "sdk_level_zero",

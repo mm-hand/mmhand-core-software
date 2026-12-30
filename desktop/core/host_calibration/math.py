@@ -17,8 +17,8 @@ from dataclasses import dataclass, field
 
 from .config import (
     ENCODER_COUNT, TENDON_LUT_MAX_SAMPLES, kTendonRawSampleCapacity,
-    kTendonFitSampleStepDeg, kMinTravelDeg, kMaxTravelDeg, kLutStartDeg,
-    kLutZeroDeg, kCalibrationEncoderModulo, kCalibrationEncoderHalfTurn,
+    kTendonFitSampleStepDeg, kMaxTravelDeg, kLutStartDeg,
+    kLutZeroDeg, kCalibrationEncoderModulo,
     kMaxSegmentSlopeRatio,
 )
 
@@ -44,9 +44,10 @@ def forward_encoder_delta(start: int, end: int) -> int:
 
 def wrap_encoder_delta(target: int, actual: int) -> int:
     delta = target - actual
-    while delta > kCalibrationEncoderHalfTurn:
+    half = kCalibrationEncoderModulo // 2
+    while delta > half:
         delta -= kCalibrationEncoderModulo
-    while delta < -kCalibrationEncoderHalfTurn:
+    while delta < -half:
         delta += kCalibrationEncoderModulo
     return delta
 
@@ -125,6 +126,41 @@ def apply_contact_refinement(io, joint: int, result: dict) -> bool:
         return False
     result.update(relabel_lut(result, old_k, old_b, new_k, new_b))
     return True
+
+
+def manual_angle_deg(io, joint: int, raw: int | None = None) -> float | None:
+    """Absolute URDF joint angle from the encoder and the Manual endpoints.
+
+    Uses the same k0/b0 baseline as ``apply_manual_scaled_mapping`` (manual span
+    maps onto the URDF range), so it needs no stored calibration result: Manual
+    Min/Max are already a calibration precondition. Values outside the range are
+    extrapolated on purpose - the endpoint search must see "where the joint
+    stopped", not a clamped value.
+    """
+    if not 0 <= joint < ENCODER_COUNT:
+        return None
+    manual = io.manual_reference(joint)
+    lo, hi = _manual_endpoints(manual)
+    if raw is None:
+        raw = io.encoder_raw(joint) if hasattr(io, 'encoder_raw') else io.encoder(joint)
+    if raw is None or not manual.get("valid", False):
+        return None
+    raw = int(raw)
+    if not all(0 <= value < kCalibrationEncoderModulo for value in (lo, hi, raw)):
+        return None
+    span = forward_encoder_delta(lo, hi)
+    urdf_min, urdf_max = (float(value) for value in io.urdf_limits(joint))
+    if not 0 < span < kCalibrationEncoderModulo:
+        return None
+    if not math.isfinite(urdf_min) or not math.isfinite(urdf_max):
+        return None
+    forward = forward_encoder_delta(lo, raw)
+    coordinate = forward
+    if forward > span:
+        above, below = forward - span, kCalibrationEncoderModulo - forward
+        coordinate = -below if below < above else forward
+    angle = urdf_min + (urdf_max - urdf_min) * coordinate / span
+    return angle if math.isfinite(angle) else None
 
 
 def map_manual_scaled_encoder_to_urdf(io, joint: int, result: dict,
@@ -209,27 +245,31 @@ class TendonRawFitBuffer:
         self.append(encoder, primary_abs, secondary_abs)
 
 
-def build_calibration_result(io, joint: int, taut_encoder: int,
-                             zero_encoder: int, tight_encoder: int,
-                             taut_abs: int, zero_abs: int, tight_abs: int) -> dict | None:
-    # 与 P4 相同，zero_encoder 输入保留接口但用跨度公式重算。
-    del zero_encoder
+def encoder_trajectory(taut_encoder: int, tight_encoder: int) -> dict | None:
+    """从两个 Auto 端点重建 P4 的编码器轨迹和零位。"""
     span = forward_encoder_delta(taut_encoder, tight_encoder)
     total_deg = encoder_count_to_deg(span)
-    if (span <= 0 or not math.isfinite(total_deg)
-            or total_deg < kMinTravelDeg or total_deg >= kMaxTravelDeg):
+    if span <= 0 or not math.isfinite(total_deg) or total_deg >= kMaxTravelDeg:
         return None
     zero_fraction = f32(f32(kLutZeroDeg - kLutStartDeg) / total_deg)
     if zero_fraction <= 0.0 or zero_fraction >= 1.0:
         return None
     computed_zero = wrap_encoder_count(taut_encoder + round_to_int32(f32(f32(span) * zero_fraction)))
-    result = {"joint": joint, "success": True, "scaled": True,
-              "startEncoder": taut_encoder, "tightEncoder": tight_encoder,
-              "zeroEncoder": computed_zero, "encoderSpan": span,
-              "startServoAbs": taut_abs, "tightServoAbs": tight_abs,
-              "zeroServoAbs": zero_abs, "startDeg": kLutStartDeg,
-              "tightDeg": f32(kLutStartDeg + total_deg), "totalDeg": total_deg,
-              "angleMax": f32(kLutStartDeg + total_deg)}
+    return {"startEncoder": taut_encoder, "tightEncoder": tight_encoder,
+            "zeroEncoder": computed_zero, "encoderSpan": span, "startDeg": kLutStartDeg,
+            "tightDeg": f32(kLutStartDeg + total_deg), "totalDeg": total_deg}
+
+
+def build_calibration_result(io, joint: int, taut_encoder: int,
+                             zero_encoder: int, tight_encoder: int,
+                             taut_abs: int, zero_abs: int, tight_abs: int) -> dict | None:
+    # 与 P4 相同，zero_encoder 输入保留接口但用跨度公式重算。
+    del zero_encoder
+    result = encoder_trajectory(taut_encoder, tight_encoder)
+    if result is None:
+        return None
+    result.update(joint=joint, success=True, scaled=True, startServoAbs=taut_abs,
+                  tightServoAbs=tight_abs, zeroServoAbs=zero_abs)
     auto_min = wrap_encoder_count(taut_encoder)
     auto_max = wrap_encoder_count(tight_encoder)
     if not apply_manual_scaled_mapping(io, joint, result, auto_min, auto_max):

@@ -12,7 +12,8 @@ import threading
 import time
 from . import protocol
 
-CAPABILITY, BEGIN, END, PROBE, RENAME, BUZZ = range(6)
+CAPABILITY, BEGIN, END, PROBE, RENAME = range(5)
+BUZZ = 7  # One 180° round trip. Never fall back to the short strokes (5/6).
 TEMPORARY_MOTOR_ID = 253
 
 
@@ -34,6 +35,10 @@ class MaintenanceChannel:
         fields = struct.unpack('>IIBBBBBBBB', payload[:16])
         result = dict(zip(('token', 'session', 'operation', 'bus', 'old_id', 'new_id',
                            'status', 'present', 'version', 'stage'), fields))
+        if result['operation'] == BUZZ and result['status'] == 0:
+            # Successful Buzz reuses bytes 13 and 15 for half-scale load medians.
+            result['outbound_load'] = payload[13] * 2
+            result['return_load'] = payload[15] * 2
         with self.condition:
             self.responses[result['token']] = result
             while len(self.responses) > 32:
@@ -54,6 +59,8 @@ class MaintenanceChannel:
                 raise ConnectionError('Maintenance connection is closed')
             self.sequence = (self.sequence + 1) & 0xffffffff or 1
             token = self.sequence
+        if cancelled():
+            raise InterruptedError('Maintenance cancelled before send')
         if not send(command_frame(command, token, session, operation, bus, old_id, new_id)):
             raise ConnectionError('Maintenance command was not sent')
         deadline = time.monotonic() + timeout

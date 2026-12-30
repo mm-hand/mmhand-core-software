@@ -8,27 +8,10 @@
 禁止依赖：禁止串口、协议编码或直接硬件操作。
 """
 from pathlib import Path
-from time import monotonic
 from nicegui import app, ui
 from .common import label
 
 IMAGE = Path(__file__).resolve().parents[2] / 'resources' / 'images' / 'joint_motor_ids.png'
-
-HOLD_BUZZ = """event => {
-    if (!event.isPrimary || event.button !== 0) return;
-    const button = event.currentTarget;
-    button.setPointerCapture(event.pointerId);
-    const timer = setInterval(() => emit('hold'), 150);
-    const stop = () => {
-        clearInterval(timer);
-        button.removeEventListener('lostpointercapture', stop);
-        window.removeEventListener('blur', stop);
-        emit('stop');
-    };
-    button.addEventListener('lostpointercapture', stop);
-    window.addEventListener('blur', stop);
-    emit('start');
-}"""
 
 
 def build(hand, act):
@@ -36,20 +19,8 @@ def build(hand, act):
         app.add_static_file(url_path='/joint-motor-ids.png', local_file=IMAGE)
     inputs = {}
     buzz = {}
+    results = {}
     generation = [None]
-    held = None
-
-    def holding(key):
-        current = held
-        return current is not None and current[0] == key and monotonic() < current[1]
-
-    def hold_buzz(key, event):
-        nonlocal held
-        if event.args == 'start':
-            held = (key, monotonic() + 0.5)
-            act(lambda: hand.request_motor_buzz(*key, held=lambda: holding(key)))
-        elif holding(key):
-            held = None if event.args == 'stop' else (key, monotonic() + 0.5)
 
     with ui.row().classes('page-toolbar'):
         scan = ui.button('Scan (0–30)', on_click=lambda: act(hand.request_id_scan))
@@ -57,12 +28,14 @@ def build(hand, act):
         rename = ui.button('Renumber All', on_click=lambda: act(lambda: hand.request_motor_renumber({key: number.value for key, number in inputs.items()})))
     motor_status = label()
     ui.label('Multiple motors with the same ID on one bus cannot be identified or renumbered separately. Connect them separately before renumbering.').classes('text-sm text-amber-800')
+    ui.label('Buzz: unloaded motors only. Disconnect tendons first.').classes('text-sm font-bold text-red-800')
+    ui.label('Click Buzz for 1 round trip (about 11 s total): 180° out, then 180° back. Clear the full travel and isolate motors sharing a BUS and ID. Press STOP to interrupt.').classes('text-xs text-slate-600')
     with ui.element('div').classes('renumber-motors-layout w-full'):
         with ui.column().classes('w-full min-w-0'):
             ui.label('Bus / Current ID / New ID').classes('text-sm font-semibold')
             rows = ui.column().classes('w-full')
             ui.label('Assembly target IDs are shown in the diagram. Product joint bindings remain fixed. IDs above 26 are outside the product control mapping.').classes('text-xs text-slate-500')
-            ui.label('Hold Buzz to move the motor about 11.25° towards tendon release and back repeatedly. Motors sharing a BUS and ID move together.').classes('text-xs text-slate-500')
+            ui.label('Median load: ≥200 in either direction counts once per trip. Three consecutive high results indicate a fault.').classes('text-xs text-slate-600')
         with ui.column().classes('w-full min-w-0'):
             ui.image('/joint-motor-ids.png').props('fit=contain').classes('renumber-motors-diagram')
 
@@ -76,21 +49,37 @@ def build(hand, act):
         rename.set_enabled(editable and bool(motor['rows']))
         motor_status.set_text(motor['message'] if motor['available'] else 'Connect P4 with fresh status to reset motor IDs.')
         if generation[0] != motor['generation']:
-            generation[0] = motor['generation']; rows.clear(); inputs.clear(); buzz.clear()
+            generation[0] = motor['generation']
+            rows.clear(); inputs.clear(); buzz.clear(); results.clear()
             with rows:
                 for row in motor['rows']:
                     key = (row['bus'], row['id'])
-                    with ui.row().classes('items-center gap-4'):
-                        ui.label(f"BUS{row['bus']}").classes('w-14')
-                        ui.label(str(row['id'])).classes('w-14')
-                        value = row['id'] if row['id'] <= 252 else None
-                        inputs[key] = ui.number('New ID', value=value, min=0, max=252, step=1).props('dense outlined').classes('w-28')
-                        buzz[key] = ui.button('Buzz').props('dense outline').style('touch-action: none')
-                        buzz[key].on('pointerdown', lambda event, key=key: hold_buzz(key, event), js_handler=HOLD_BUZZ)
-                        buzz[key].on('click', lambda _, key=key: act(lambda: hand.request_motor_buzz(*key)),
-                                     js_handler='event => { if (event.detail === 0) emit(); }')
+                    with ui.column().classes('w-full gap-1'):
+                        with ui.row().classes('items-center gap-3'):
+                            ui.label(f"BUS{row['bus']}").classes('w-12')
+                            ui.label(str(row['id'])).classes('w-8')
+                            value = row['id'] if row['id'] <= 252 else None
+                            inputs[key] = ui.number('New ID', value=value, min=0, max=252, step=1).props('dense outlined').classes('w-24')
+                            buzz[key] = ui.button('Buzz', on_click=lambda key=key: act(
+                                lambda: hand.request_motor_buzz(*key))).props('dense outline')
+                        results[key] = ui.label()
         for number in inputs.values():
             number.set_enabled(editable)
         for key, button in buzz.items():
-            button.set_enabled(editable or holding(key))
+            button.set_enabled(editable)
+            result = motor['buzz_results'].get(f'BUS{key[0]} ID{key[1]}')
+            if not result:
+                text, color = 'Median load: not tested', 'text-slate-500'
+            elif result.get('running'):
+                text, color = 'Measuring load…', 'text-blue-800'
+            elif 'error' in result:
+                text, color = f"No result — {result['error']}", 'text-amber-800'
+            else:
+                text = (f"Outbound {result['outbound_load']} · Return {result['return_load']}"
+                        f" · {result['verdict']}")
+                color = 'text-amber-800' if result['high_count'] else 'text-green-800'
+                if result['fault']:
+                    color = 'text-red-800 font-bold'
+            if results[key].text != text:
+                results[key].set_text(text).classes(replace=f'text-xs {color}')
     return refresh

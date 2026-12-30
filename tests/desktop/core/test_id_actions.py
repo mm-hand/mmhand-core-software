@@ -6,6 +6,7 @@ import pytest
 from _clock_helpers import stamp
 from _conftest_support import wait_operation as finish
 
+from desktop.core import protocol as p
 from desktop.core.id_protocol import BEGIN, BUZZ, CAPABILITY, END, PROBE, RENAME
 from desktop.core.protocol import HOST_PROTOCOL_VERSION
 
@@ -34,6 +35,8 @@ class MotorDevice:
         self.probes = []
         self.buzzes = []
         self.buzz_status = 0
+        self.loads = dict(outbound_load=0, return_load=0)
+        self.trip_loads = []
         self.inventory={(0,i) for i in range(5)}
         self.lose_result = False
     def is_connected(self): return True
@@ -48,7 +51,11 @@ class MotorDevice:
         if operation==BUZZ:
             self.buzzes.append((bus, old_id, new_id))
             reply['status'] = self.buzz_status
-            reply['present'] = int((bus, old_id) in self.inventory)
+            if self.trip_loads:
+                outbound, returning = self.trip_loads.pop(0)
+                reply.update(outbound_load=outbound, return_load=returning)
+            elif not self.buzz_status:
+                reply.update(self.loads)
         if operation==RENAME:
             assert (bus,old_id) in self.inventory and (bus,new_id) not in self.inventory
             self.inventory.remove((bus,old_id)); self.inventory.add((bus,new_id))
@@ -178,6 +185,31 @@ def test_unchanged_motor_missing_does_not_block_renumber(hand, renumber_device):
     assert hand.id_reset_snapshot()['motor']['rows'] == [dict(bus=2, id=15)]
 
 
+def test_motor_buzz_v3_decodes_only_successful_measured_pulses():
+    from desktop.core.id_protocol import MaintenanceChannel
+
+    channel = MaintenanceChannel()
+    assert BUZZ == 7
+    tokens = set()
+
+    def send(frame):
+        assert len(frame) == 16 and frame[11:15] == bytes([7, 2, 7, 180])
+        tokens.add(bytes(frame[3:7]))
+        assert channel.feed(frame[3:-1] + bytes([0, 100, 3, 249]))
+        return True
+
+    reply = channel.request(send, 244, 1, BUZZ, 2, 7, 180)
+    assert (reply['outbound_load'], reply['return_load']) == (200, 498)
+    with pytest.raises(InterruptedError):
+        channel.request(send, 244, 1, BUZZ, 2, 7, 180, cancelled=lambda: True)
+    assert len(tokens) == 1
+    for operation, status in [(BUZZ, 8), (PROBE, 0), (RENAME, 7)]:
+        assert channel.feed(bytes(8) + bytes([operation, 2, 7, 0, status, 1, 3, 2]))
+        result = channel.responses[0]
+        assert (result['present'], result['stage']) == (1, 2)
+        assert 'outbound_load' not in result and 'return_load' not in result
+
+
 def test_motor_buzz_requires_a_scan(hand):
     device = MotorDevice()
     hand._controller.comm = device
@@ -185,35 +217,204 @@ def test_motor_buzz_requires_a_scan(hand):
     assert not result.accepted and 'scan all buses' in result.message
     assert not device.buzzes
 
-def test_motor_buzz_moves_only_the_addressed_servo(hand):
-    from desktop.core import id_actions
+
+@pytest.mark.parametrize('condition, reason', [
+    ('stop', 'STOP'), ('overload', 'fault'), ('enabled', 'control owner'), ('owner', 'control owner'),
+    ('calibrating', 'stopped'), ('assembly', ''), ('can_offline', ''),
+])
+def test_motor_buzz_never_resets_or_takes_control(hand, renumber_device, condition, reason):
+    device, _ = renumber_device
+    finish(hand, hand.request_id_scan())
+    hand._prepare_maintenance_switch = Mock(side_effect=AssertionError('Buzz must not auto-reset or switch control'))
+    state = hand._controller.current_state
+    state.system_state = p.SYSTEM_STATE_UNCONTROLLABLE
+    state.control_enabled = False
+    state.servo_target_owner = 0
+    state.system_fault_bitmap = p.SYSTEM_FAULT_SERVO_OFFLINE | p.SYSTEM_FAULT_MULTITURN_UNKNOWN
+    if condition == 'stop':
+        hand._estop_requested_at = 1.0
+    elif condition == 'overload':
+        state.system_fault_bitmap |= p.SYSTEM_FAULT_OVERLOAD
+    elif condition == 'enabled':
+        state.control_enabled = True
+    elif condition == 'owner':
+        state.servo_target_owner = p.SERVO_TARGET_OWNER_CONTROL
+    elif condition == 'calibrating':
+        state.system_state = p.SYSTEM_STATE_CALIBRATION_RUNNING
+    elif condition == 'can_offline':
+        state.system_fault_bitmap |= p.SYSTEM_FAULT_CAN_OFFLINE
+    device.send_command = Mock()
+    device.maintenance_request = Mock(wraps=device.maintenance_request)
+    result = finish(hand, hand.request_motor_buzz(0, 3))
+    device.send_command.assert_not_called()  # no RESET or control_release
+    if reason:
+        assert result['status'] == 'FAILED' and reason in result['message']
+        device.maintenance_request.assert_not_called()
+    else:
+        assert result['status'] == 'SUCCESS' and device.buzzes == [(0, 3, 180)]
+
+
+def test_motor_buzz_does_not_repeat_after_a_fault_appears(hand, renumber_device):
+    device, _ = renumber_device
+    finish(hand, hand.request_id_scan())
+    request = device.maintenance_request
+
+    def fault_on_reply(session, operation, *args, **kwargs):
+        result = request(session, operation, *args, **kwargs)
+        if operation == BUZZ:
+            hand._controller.current_state.system_fault_bitmap = p.SYSTEM_FAULT_OVERLOAD
+        return result
+
+    device.maintenance_request = Mock(side_effect=fault_on_reply)
+    result = finish(hand, hand.request_motor_buzz(0, 3))
+    assert result['status'] == 'SUCCESS' and 'Trip 1/1' in result['message']
+    assert [call.args[1] for call in device.maintenance_request.call_args_list] == [BEGIN, BUZZ, END]
+
+
+@pytest.mark.parametrize('side', ['left', 'right'])
+def test_motor_buzz_runs_one_trip_on_one_address_in_one_session(side, monkeypatch, tmp_path, request):
+    from _conftest_support import make_hand
+
+    hand = make_hand(monkeypatch, tmp_path, hand_side=side)
+    request.addfinalizer(hand.close_application)
     device = MotorDevice()
     device.inventory = {(0, 3), (2, 7)}
     hand._controller.comm = device
     finish(hand, hand.request_id_scan())
+    device.maintenance_request = Mock(wraps=device.maintenance_request)
     result = finish(hand, hand.request_motor_buzz(2, 7))
-    assert result['status'] == 'SUCCESS', result
-    assert device.buzzes == [(2, 7, id_actions.BUZZ_AMPLITUDE)]
+    assert result['status'] == 'SUCCESS' and 'Trip 1/1' in result['message'], result
+    assert device.buzzes == [(2, 7, 180)]
     assert not device.writes
+    calls = device.maintenance_request.call_args_list
+    assert [call.args[1] for call in calls] == [BEGIN, BUZZ, END]
+    assert len({call.args[0] for call in calls}) == 1
+    assert calls[1].kwargs['timeout'] == 15
+    assert calls[0].kwargs.get('timeout', 2) == 2 and calls[-1].kwargs['timeout'] == 1
 
-def test_motor_buzz_repeats_in_one_session_until_released(hand):
-    device = MotorDevice()
-    hand._controller.comm = device
+
+def test_motor_buzz_counts_trips_per_address_and_logs_each_result(hand, renumber_device, monkeypatch):
+    device, _ = renumber_device
+    device.inventory = {(0, 3), (0, 4), (1, 3)}
+    finish(hand, hand.request_id_scan())
+    log = Mock()
+    monkeypatch.setattr('desktop.core.id_actions.log_session', log)
+
+    def run(bus, identifier, load):
+        device.trip_loads = [load]
+        finish(hand, hand.request_motor_buzz(bus, identifier))
+        assert not device.trip_loads
+        return hand.id_reset_snapshot()['motor']['buzz_results'][f'BUS{bus} ID{identifier}']
+
+    normal, high = (198, 198), (0, 200)
+    assert run(0, 3, (200, 220))['high_count'] == 1
+    assert run(0, 4, normal)['high_count'] == 0
+    assert run(1, 3, normal)['high_count'] == 0
+    assert run(0, 3, high)['high_count'] == 2
+    assert run(0, 3, normal)['high_count'] == 0
+    assert run(0, 3, high)['high_count'] == 1
+    assert run(0, 3, high)['high_count'] == 2
+    fault = run(0, 3, high)
+    assert fault['fault'] and fault['verdict'] == 'FAULT — Replace motor'
+    assert run(0, 3, normal)['high_count'] == 0
+    assert log.call_count == len(device.buzzes) == 9
+    messages = [call.args[1] for call in log.call_args_list]
+    assert 'Trip 1/1 · BUS0 ID3: outbound=198, return=198; Normal' in messages
+    assert 'Trip 1/1 · BUS0 ID3: outbound=0, return=200; FAULT — Replace motor' in messages
+
+
+def test_motor_buzz_fault_after_three_clicks_allows_renumber(hand, renumber_device):
+    device, _ = renumber_device
+    device.inventory = {(0, 3)}
+    device.loads['return_load'] = 200
     finish(hand, hand.request_id_scan())
     device.maintenance_request = Mock(wraps=device.maintenance_request)
-    result = finish(hand, hand.request_motor_buzz(0, 3, held=lambda: len(device.buzzes) < 3))
-    assert result['status'] == 'SUCCESS', result
-    assert device.buzzes == [(0, 3, 128)] * 3
-    calls = [call.args for call in device.maintenance_request.call_args_list]
-    assert [args[1] for args in calls] == [BEGIN, BUZZ, BUZZ, BUZZ, END]
-    assert len({args[0] for args in calls}) == 1
+    for _ in range(3):
+        result = finish(hand, hand.request_motor_buzz(0, 3))
+    assert 'FAULT — Replace motor' in result['message']
+    assert [call.args[1] for call in device.maintenance_request.call_args_list] == [
+        BEGIN, BUZZ, END, BEGIN, BUZZ, END, BEGIN, BUZZ, END]
+    assert not device.writes
+    assert finish(hand, hand.request_motor_renumber({(0, 3): 4}))['status'] == 'SUCCESS'
+    assert not hand.id_reset_snapshot()['motor']['buzz_results']
 
 
-def test_motor_buzz_reports_an_unsupported_firmware(hand):
-    device = MotorDevice()
-    device.buzz_status = 3
-    hand._controller.comm = device
+@pytest.mark.parametrize('status, reason', [
+    (2, 'latched STOP'), (3, 'upgrade P4 firmware'), (6, 'session expired'), (7, 'return failed'),
+    (8, 'Insufficient travel or samples'), (9, 'Load protection stopped motion'),
+    (0, 'Missing load measurements'),
+])
+def test_motor_buzz_failure_has_no_verdict_or_retry(hand, renumber_device, status, reason):
+    device, _ = renumber_device
     finish(hand, hand.request_id_scan())
+    device.trip_loads = [(200, 0)]
+    finish(hand, hand.request_motor_buzz(0, 3))
+    device.buzz_status = status
+    del device.loads['return_load']
+    device.maintenance_request = Mock(wraps=device.maintenance_request)
     result = finish(hand, hand.request_motor_buzz(0, 3))
+    assert result['status'] == 'FAILED' and reason in result['message']
+    assert [call.args[1] for call in device.maintenance_request.call_args_list] == [BEGIN, BUZZ, END]
+    row = hand.id_reset_snapshot()['motor']['buzz_results']['BUS0 ID3']
+    assert reason in row['error'] and 'verdict' not in row and row['high_count'] == 1
+
+
+def test_motor_buzz_stop_discards_late_load_and_preserves_high_count(hand, renumber_device):
+    device, _ = renumber_device
+    finish(hand, hand.request_id_scan())
+    device.trip_loads = [(200, 0), (0, 0)]
+    finish(hand, hand.request_motor_buzz(0, 3))
+    request = device.maintenance_request
+
+    def stop_during_buzz(session, operation, *args, **kwargs):
+        if operation == BUZZ:
+            row = hand.id_reset_snapshot()['motor']['buzz_results']['BUS0 ID3']
+            assert row == dict(running=True, high_count=1)
+            hand.stop_motion()
+            assert kwargs['cancelled']()
+        return request(session, operation, *args, **kwargs)
+
+    device.maintenance_request = Mock(side_effect=stop_during_buzz)
+    result = finish(hand, hand.request_motor_buzz(0, 3))
+    hand.stop.assert_called_once()
     assert result['status'] == 'FAILED'
-    assert 'does not support motor buzz' in result['message']
+    assert [call.args[1] for call in device.maintenance_request.call_args_list] == [BEGIN, BUZZ, END]
+    row = hand.id_reset_snapshot()['motor']['buzz_results']['BUS0 ID3']
+    assert 'interrupted' in row['error'] and row['high_count'] == 1
+    assert 'verdict' not in row and 'outbound_load' not in row and 'running' not in row
+
+
+@pytest.mark.parametrize('replace_comm', [False, True])
+def test_motor_buzz_discards_late_reply_after_disconnect(hand, renumber_device, monkeypatch, replace_comm):
+    device, _ = renumber_device
+    finish(hand, hand.request_id_scan())
+    request = device.maintenance_request
+
+    def disconnect_on_reply(session, operation, *args, **kwargs):
+        result = request(session, operation, *args, **kwargs)
+        if operation == BUZZ:
+            if replace_comm:
+                hand._controller.comm = MotorDevice()
+            else:
+                monkeypatch.setattr(hand, 'is_comm_connected', lambda: False)
+        return result
+
+    device.maintenance_request = Mock(side_effect=disconnect_on_reply)
+    result = finish(hand, hand.request_motor_buzz(0, 3))
+    assert result['status'] == 'FAILED' and 'Normal' not in result['message']
+    assert [call.args[1] for call in device.maintenance_request.call_args_list] == [BEGIN, BUZZ, END]
+    assert not hand.id_reset_snapshot()['motor']['buzz_results']
+
+
+def test_motor_buzz_rescan_and_disconnect_discard_results(hand, renumber_device, monkeypatch):
+    device, _ = renumber_device
+    for _ in range(2):
+        device.trip_loads = [(200, 0)]
+        finish(hand, hand.request_id_scan())
+        assert not hand.id_reset_snapshot()['motor']['buzz_results']
+        finish(hand, hand.request_motor_buzz(0, 3))
+        assert hand.id_reset_snapshot()['motor']['buzz_results']['BUS0 ID3']['high_count'] == 1
+    monkeypatch.setattr(hand, 'is_comm_connected', lambda: False)
+    assert not hand.id_reset_snapshot()['motor']['buzz_results']
+    monkeypatch.setattr(hand, 'is_comm_connected', lambda: True)
+    assert not hand.request_motor_buzz(0, 3).accepted

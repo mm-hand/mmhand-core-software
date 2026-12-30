@@ -177,11 +177,13 @@ public:
         fb.nextRecoveryAttemptMs = 0;
     }
 
-    /**
-     * 维护振动：让一台舵机往松绳方向走 counts 个原生 counts 再回原位。
-     * 不写坐标基准，返回前复原扭力状态；阻塞约 2*kMaintenanceBuzzHoldMs。
-     */
-    bool buzzMaintenance(uint8_t id, uint8_t counts, int32_t& origin);
+    struct BuzzResult {
+        uint8_t status;  // 0 成功，2 取消，7 通信/运动异常，8 样本不足，9 保护卸力
+        uint16_t outward = 0, returning = 0;
+    };
+    /** 按原生 ABS 往松绳方向往返。旧版仅点动；新版在行程中段采样。 */
+    BuzzResult buzzMaintenance(uint8_t id, uint16_t counts, int32_t& origin, bool measure,
+                               bool (*safe)(void*), void* context);
 
     /** 检查实际 ABS 的范围和信任状态后加入同步写批次。 */
     bool setTarget(uint8_t id, int32_t logicalPosition, uint16_t speed, uint8_t acc);

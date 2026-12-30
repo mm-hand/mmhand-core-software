@@ -25,6 +25,19 @@ def _button(page, text):
     return next(element for element in _buttons(page) if element.text == text)
 
 
+def test_busy_p4_keeps_stop_and_disconnect_available_even_with_stale_status(page, monkeypatch):
+    hand, refresh = console(page)
+    snapshot = hand.application_snapshot()
+    snapshot.update(busy=True, communication='Stale')
+    snapshot['connections']['p4'].update(connected=True, in_use=True, label='Disconnect', pending=False, data_status='Stale')
+    snapshot['connections']['s3'].update(connected=False, label='Connect', pending=False)
+    monkeypatch.setattr(hand, 'application_snapshot', lambda **kwargs: snapshot)
+    refresh()
+    assert _button(page, '■ STOP').enabled
+    assert _button(page, 'Disconnect').enabled
+    assert not _button(page, 'Connect').enabled
+
+
 def test_stop_button_stays_stop_and_no_clear_faults_button(page):
     hand, refresh = console(page)
     refresh()

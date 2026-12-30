@@ -31,8 +31,39 @@ not change.
 **Multiple motors with the same ID on one bus cannot be identified or
 renumbered separately. Connect them separately before renumbering.**
 
-Hold **Buzz** to move the motor about 11.25° away from its starting position and
-back repeatedly. Releasing the button lets the current pulse finish.
+## Buzz: unloaded motor check
+
+**Disconnect the tendons first. Test unloaded motors only.** Motors that share
+both a bus and an ID move together. Isolate them before testing.
+
+Clear the full travel before clicking **Buzz**. One click runs **one round
+trip** from the starting position. It moves 180° out (towards tendon release
+for mapped IDs) and 180° back: one revolution of travel. At 400 counts/s this
+takes about 11 seconds. The motor must have room for the full stroke; the
+firmware will not shorten it or reverse direction to fit. Press **STOP** to
+interrupt. After an unsafe stop the motor may be away from its starting
+position; do not assume it returned.
+
+The tested row shows **Measuring load…** during motion. P4 returns both
+median loads together after the round trip, not as a live stream. The desktop
+logs each result by bus and ID. A load of 500 or more stops the test.
+
+- Both medians below 200: **Normal**. This resets the high-load count.
+- Either median at least 200: one high result, even if both directions are
+  high. **Retest** after the first or second high result.
+- Three consecutive high results: **FAULT — Replace motor**. This does not
+  prevent renumbering or start another operation.
+
+Counts are separate for each bus and ID and persist across presses until a
+rescan, renumber or disconnect. Failed moves, insufficient travel or samples,
+and load-protection stops give **no result**: they neither increment nor clear
+this count. Protection alone does not diagnose a faulty motor. Check for
+obstructions or external loads before testing again.
+
+Buzz requires a fresh scan and a stopped, unowned P4. It never clears STOP,
+resets faults or takes control. One click sends one maintenance v3 operation 7
+(angle byte 180 = 2048 counts) in its own session. Upgrade older P4 firmware;
+the desktop never retries with operation 5 or the short 192-count operation 6.
 
 ## Control and calibration
 

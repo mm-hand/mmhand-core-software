@@ -4,7 +4,11 @@
 #include "ServoMaintenance.h"
 #include "ServoDiscoveryManager.h"
 #include "../../system/SystemRuntimeContext.h"
+#include "../../data/SafetyTypes.h"
 #include "../../system/rtos/SharedSafetyState.h"
+#include "../../system/time/Clock.h"
+#include "../../safety/policies/HostLeaseSafetyPolicy.h"
+#include "../../safety/policies/StateAdmissionPolicy.h"
 #include "../../hal/servo/ServoBusRegistry.h"
 #include "../../hal/serial/HostSerialPort.h"
 #include "../../config/protocol/HostProtocol.h"
@@ -26,6 +30,21 @@ uint32_t changedMask=0;
 uint8_t cachedRequests[512][12], cachedResults[512][16];
 uint16_t cachedCount=0, cachedNext=0;
 uint32_t cachedSession=0;
+bool buzzSafe(void* data) {
+    auto* context = static_cast<SystemRuntimeContext*>(data);
+    portENTER_CRITICAL(&lock);
+    const bool allowed = active && !cancel;
+    portEXIT_CRITICAL(&lock);
+    const auto heartbeat = sharedAtomicLoad(&context->host_rx_heartbeat_ms);
+    const uint32_t maintenanceAllowedFaults = SYSTEM_FAULT_CAN_OFFLINE |
+        SYSTEM_FAULT_SERVO_OFFLINE | SYSTEM_FAULT_MULTITURN_UNKNOWN;
+    const uint32_t latchedFaults = sharedAtomicLoad(&context->system_fault_latched_bitmap);
+    return allowed && !sharedAtomicLoad(&context->emergency_stop_latched) &&
+           !(latchedFaults & ~maintenanceAllowedFaults) &&
+           p4::system::canAcceptStart(sharedAtomicLoad(&context->system_state)) &&
+           !sharedAtomicLoad(&context->control_enabled) && !sharedAtomicLoad(&context->servo_target_owner) &&
+           p4::system::isHostControlLeaseFresh(p4::platform::time::monotonicMillis(), heartbeat);
+}
 uint32_t readMaintenanceU32(const uint8_t* b) { return (uint32_t(b[0])<<24)|(uint32_t(b[1])<<16)|(uint32_t(b[2])<<8)|b[3]; }
 }
 
@@ -80,7 +99,8 @@ bool stepServoMaintenance(SystemRuntimeContext* context, uint32_t nowMs) {
             portEXIT_CRITICAL(&lock); return held;
         }
     }
-    if (duplicate || !readMaintenanceU32(local) || op > 5) status = 3;
+    const bool measuredBuzz = op == 6 || op == 7;
+    if (duplicate || !readMaintenanceU32(local) || op > 7) status = 3;
     else if (op == 0) response[13] = 1;
     else if (!stopped) status = 2;
     else if (op == 1) {
@@ -95,8 +115,8 @@ bool stepServoMaintenance(SystemRuntimeContext* context, uint32_t nowMs) {
     else if (op == 2) {
         portENTER_CRITICAL(&lock); active=false; session=0; portEXIT_CRITICAL(&lock);
         servoDiscoveryManager().begin();
-    } else if (op > 5 || bus >= NUM_BUSES || oldId >= 254 ||
-               ((op == 4 || op == 5) && newId >= 254)) status = 3;
+    } else if (bus >= NUM_BUSES || oldId >= 254 || (op >= 4 && newId >= 254) ||
+               (op == 6 && newId != 192) || (op == 7 && newId != 180)) status = 3;
     else {
         lastRequestMs=nowMs;
         auto* driver = servoBusRegistry().driver(bus);
@@ -105,7 +125,7 @@ bool stepServoMaintenance(SystemRuntimeContext* context, uint32_t nowMs) {
             response[13] = driver->probeMaintenanceId(oldId);
             if(response[13]) response[15]=driver->maintenanceIdLocked(oldId);
         }
-        else if (op == 5) {
+        else if (op == 5 || measuredBuzz) {
             if (newId == 0) status = 3;
             else {
                 const uint16_t address = (uint16_t(bus) << 8) | oldId;
@@ -113,15 +133,21 @@ bool stepServoMaintenance(SystemRuntimeContext* context, uint32_t nowMs) {
                     buzzAddress = address;
                     buzzOrigin = INT32_MAX;
                 }
-                // 振动会阻塞约 0.25 s，先补反馈 grace，避免其它在线电机被误判离线。
-                servoMaintenanceExtendFeedbackGrace(nowMs);
-                if (sharedAtomicLoad(&context->emergency_stop_latched) != 0) status = 2;
-                else if (driver->isFaulted(oldId)) status = 7;
-                else if (!driver->buzzMaintenance(oldId, newId, buzzOrigin)) status = 7;
-                else response[13] = 1;
+                const uint16_t counts = op == 7 ? mmhand::servo::kSingleTurnCounts / 2 : newId;
+                const auto buzz = driver->buzzMaintenance(oldId, counts, buzzOrigin, measuredBuzz,
+                                                          buzzSafe, context);
+                status = buzz.status;
+                if (!status) {
+                    // 运动负载达到 500 已保护退出，半量程中位数可用单字节返回。
+                    response[13] = measuredBuzz ? buzz.outward / 2 : 1;
+                    response[15] = buzz.returning / 2;
+                }
+                // 半圈往返约 10 s，3 s 空闲期从动作完成起算；运动中仍逐帧检查主机租约。
+                lastRequestMs = p4::platform::time::monotonicMillis();
+                servoMaintenanceExtendFeedbackGrace(lastRequestMs);
             }
         }
-        else {
+        else if (op == 4) {
             uint32_t affected = 0;
             if (oldId < SERVO_TOTAL_NUM) affected |= 1UL << oldId;
             if (newId < SERVO_TOTAL_NUM) affected |= 1UL << newId;
@@ -136,7 +162,7 @@ bool stepServoMaintenance(SystemRuntimeContext* context, uint32_t nowMs) {
         }
     }
     response[12] = status;
-    if(op==1 || op==2 || op==4) {
+    if(op==1 || op==2 || op==4 || measuredBuzz) {
         memcpy(cachedRequests[cachedNext],local,12); memcpy(cachedResults[cachedNext],response,16);
         if(cachedCount<512) ++cachedCount;
         cachedNext=(cachedNext+1)%512;

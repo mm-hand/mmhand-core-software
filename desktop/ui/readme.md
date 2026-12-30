@@ -130,15 +130,16 @@ ROS2 and replay stay independent of UI.
   Selected` and `Calibrate All` ask whether all tendons are tightened on every
   run. Only `Start` proceeds. Cancelling or dismissing the dialog preserves
   the current selection, even for `Calibrate All`.
-  A dual joint releases the secondary tendon by 3200 counts unless it can reuse
-  a measured workspace pose. The primary tightens to a load of at least 190
-  with verified motor movement and two stable encoder windows. The primary then
-  holds while the secondary tightens to 190. The reverse exchange requires at
-  least 12° of joint travel, movement of both motors and a secondary load of at
-  least 250. A failed dual joint stops the sequence. A single joint tightens,
-  settles at its measured position and releases until the encoder stabilizes
-  after at least 12° of travel. The release limit is two turns. Automatic
-  calibration stops on missing feedback, overload at 500 or phase timeout.
+  Automatic sweeps wind or pay out at 400 counts/s, accounting for command
+  latency. A dual joint holds the opposite tendon until the pulling load
+  reaches 200, then pays it out in sync. At MAX the primary holds while the
+  secondary tightens to 200. The reverse sweep requires a load of 250 at MIN.
+  A pulled endpoint must be within 8° of target and stable for three 200 ms
+  windows (drift at most 1°). A single tendon returns on its spring: at least
+  8° of return travel and within 30° of MIN. MAX, preload and MIN time out
+  after 20, 12 and 30 s respectively. The overload threshold is 500.
+  An AA or CMC failure skips dependent joints, not unrelated fingers, unless
+  the session is aborted.
   Use the buttons on **Motor Calibration** to tighten individual tendons. The
   table shows each motor's load magnitude (`—` for missing or stale feedback).
   Dual tendons use Manual MIN (secondary) and MAX (primary), regardless of the
@@ -192,9 +193,10 @@ Joint Calibration shows the URDF_L_1 limits and compares the measured Manual
 span with the model's travel in encoder counts. With fresh P4 status and a valid,
 saved pair, a difference of at most 360 counts gives `READY`; a larger difference
 triggers an installation warning. This badge does not authorize motion.
-Automatic motor calibration finds endpoints and clears neighboring fingers
-using load, motor travel and raw encoder feedback. MIN/MAX follow the Manual
-raw endpoints. The saved mapping and LUT use P4 control angles.
+Automatic motor calibration maps raw encoders through Manual MIN/MAX to P4
+control angles for endpoint sweeps, neighboring finger clearance and LUTs.
+A helper already within 8° of its target stays put. The AA midpoint tolerance
+for calibrating other joints on the same finger is 15°.
 
 P4 still uses the original control limits in `robot_model.json` and its existing
 calibration CRC. The desktop maps each control range linearly to the model

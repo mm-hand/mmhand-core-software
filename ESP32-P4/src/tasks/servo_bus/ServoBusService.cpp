@@ -683,25 +683,39 @@ bool stepServoBusService(SystemRuntimeContext* sharedData,
         return false;
     }
     const uint32_t nowMs = input.nowMs;
-    if (servoMaintenanceBlocksCommands()) g_servoRuntime.feedbackCycle.abort();
-    const bool maintenanceHeld=stepServoMaintenance(sharedData, nowMs);
-    const uint32_t changedIds=takeServoMaintenanceChangedMask();
-    if(changedIds) {
-        g_servoRuntime.coordinateWriter.cancel();
-        g_servoRuntime.onlineRecovery.activeChannel = 0xFF;
+    ServoRuntimeContext& runtime = g_servoRuntime;
+    auto& onlineRecovery = runtime.onlineRecovery;
+    auto& rebaseZero = runtime.rebaseZero;
+    auto& coordinateWriter = runtime.coordinateWriter;
+    // 维护退出会重扫并清空地址表，必须先对已发现的电机执行 STOP。
+    const uint32_t emergencyStopToken = sharedAtomicLoad(&sharedData->servo_emergency_stop_token);
+    if (emergencyStopToken != runtime.lastEmergencyStopToken) {
+        runtime.lastEmergencyStopToken = emergencyStopToken;
+        cancelServoMaintenance();
+        runtime.feedbackCycle.abort();
+        coordinateWriter.cancel();
+        onlineRecovery.activeChannel = 0xFF;
+        if (rebaseZero.active) {
+            rebaseZero.failedMask |= rebaseZero.pendingMask;
+            rebaseZero.pendingMask = 0;
+            finishServoRebaseZero(sharedData, &rebaseZero);
+        }
+        emergencyTorqueOffMappedServos(sharedData);
+        taskRuntimeMarkStopTorqueOffComplete();
+    }
+    if (servoMaintenanceBlocksCommands()) runtime.feedbackCycle.abort();
+    const bool maintenanceHeld = stepServoMaintenance(sharedData, nowMs);
+    if (takeServoMaintenanceChangedMask()) {
+        coordinateWriter.cancel();
+        onlineRecovery.activeChannel = 0xFF;
     }
     if (maintenanceHeld) return true;
-    ServoRuntimeContext& runtime = g_servoRuntime;
     const uint32_t loopStartMs = nowMs;
-    auto& lastEmergencyStopToken = runtime.lastEmergencyStopToken;
     auto& lastTrustToken = runtime.lastTrustToken;
     auto& lastServoRebaseZeroToken = runtime.lastServoRebaseZeroToken;
     auto& lastLoopStartMs = runtime.lastLoopStartMs;
     auto& queueDropTotal = runtime.queueDropTotal;
     auto& lastQueueDropLogMs = runtime.lastQueueDropLogMs;
-    auto& onlineRecovery = runtime.onlineRecovery;
-    auto& rebaseZero = runtime.rebaseZero;
-    auto& coordinateWriter = runtime.coordinateWriter;
         // 事件快速路径不能改变固定反馈周期的 gap 统计口径。
         if (request.periodicDue && lastLoopStartMs != 0) {
             const uint32_t loopGapMs = loopStartMs - lastLoopStartMs;
@@ -723,21 +737,6 @@ bool stepServoBusService(SystemRuntimeContext* sharedData,
             currentSystemState == SYSTEM_STATE_RUN_DIRECT ||
             currentSystemState == SYSTEM_STATE_RUN_FEEDBACK ||
             currentSystemState == SYSTEM_STATE_PULL_JOINT_INTO_WORKSPACE_RUNNING;
-        const uint32_t emergencyStopToken =
-            sharedAtomicLoad(&sharedData->servo_emergency_stop_token);
-        if (emergencyStopToken != lastEmergencyStopToken) {
-            lastEmergencyStopToken = emergencyStopToken;
-            runtime.feedbackCycle.abort();
-            coordinateWriter.cancel();
-            onlineRecovery.activeChannel = 0xFF;
-            if (rebaseZero.active) {
-                rebaseZero.failedMask |= rebaseZero.pendingMask;
-                rebaseZero.pendingMask = 0;
-                finishServoRebaseZero(sharedData, &rebaseZero);
-            }
-            emergencyTorqueOffMappedServos(sharedData);
-            taskRuntimeMarkStopTorqueOffComplete();
-        }
 
         const bool restarting = sharedAtomicLoad(&sharedData->handRestart) != HandRestart::Idle;
         if (!restarting && request.periodicDue) {

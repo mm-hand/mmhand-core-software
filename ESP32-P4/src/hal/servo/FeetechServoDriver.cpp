@@ -4,6 +4,7 @@
  */
 #include "FeetechServoDriver.h"
 #include "../../config/ServoDefaultProfile.h"
+#include <algorithm>
 
 /* FeetechServoDriver::FeetechServoDriver */
 FeetechServoDriver::FeetechServoDriver()
@@ -180,53 +181,118 @@ bool FeetechServoDriver::checkOnlineConfiguration(uint8_t id, bool configure,
     return true;
 }
 
-/* bool FeetechServoDriver::buzzMaintenance */
-bool FeetechServoDriver::buzzMaintenance(uint8_t id, uint8_t counts, int32_t& origin)
+FeetechServoDriver::BuzzResult FeetechServoDriver::buzzMaintenance(
+    uint8_t id, uint16_t counts, int32_t& origin, bool measure, bool (*safe)(void*), void* context)
 {
-    if (!_serial || id > MAX_SERVO_ID || !_feedback[id].online ||
-        _feedback[id].motorStatus != 0 || counts == 0) {
-        return false;
-    }
-    const unsigned long savedTimeout = _sms.IOTimeOut;
-    _sms.IOTimeOut = 10;
-    const int raw = _sms.readWord(id, SMS_STS_PRESENT_POSITION_L);
-    const bool positionOk = raw >= 0 && _sms.getState() == 0;
-    // 寄存器 18 的 0x10 位就是上线检查写的多圈配置位：未开多圈时位置只有 0..4095。
+    if (!_serial || id >= 254 || !counts || isFaulted(id)) return {7};
+    if (!safe(context)) return {2};
+    // 扫描出的原始 ID 可能尚未绑定 Mxx，不能用它下标访问产品反馈数组。
+    if (_sms.readWord(id, SMS_STS_MODEL_L) != 0x0309 || _sms.getState()) return {7};
+    if (_sms.readByte(id, SMS_STS_MODE) != 0 || _sms.getState()) return {7};
     const int phase = _sms.readByte(id, 18);
-    const bool phaseOk = phase >= 0 && _sms.getState() == 0;
-    _sms.IOTimeOut = savedTimeout;
-    if (!positionOk || !phaseOk) {
-        return false;
-    }
-    if (origin == INT32_MAX) {
-        origin = (raw & 0x8000) ? -(int32_t)(raw & 0x7fff) : (int32_t)raw;
-    }
-    if (origin < kServoHardwareCommandMin || origin > kServoHardwareCommandMax) {
-        return false;
-    }
-    const int32_t step = counts > 128 ? 128 : counts;
-    int32_t target;
+    if (phase < 0 || _sms.getState()) return {7};
+    const int torque = _sms.readByte(id, SMS_STS_TORQUE_ENABLE);
+    if ((torque != 0 && torque != 1) || _sms.getState()) return {7};
+    if (_sms.FeedBack(id) <= 0 || _sms.getState() || abs(_sms.ReadSpeed(-1)) > 50) return {7};
+    const int32_t position = _sms.ReadPos(-1);
+    if (origin == INT32_MAX) origin = position;
+    if (abs(position - origin) > 12 || origin < kServoHardwareCommandMin ||
+        origin > kServoHardwareCommandMax) return {7};
+
+    // 同一会话保持原点。已映射电机只能向松绳侧移动，测量不能截短或跨单圈边界。
+    constexpr int32_t halfTurn = mmhand::servo::kSingleTurnCounts / 2;
+    if (measure && counts != 192 && counts != halfTurn) return {8};
     const int channel = findMotorChannelByServoId(id);
-    if (channel >= 0) {
-        // 振动只往松绳方向走：断电对账的危险侧是收绳方向。
-        target = origin - getMotorTendonShortenAbsSign((uint8_t)channel) * step;
-        if ((phase & 0x10) == 0) {
-            target = target < 0 ? 0 : (target > 4095 ? 4095 : target);
-        }
-    } else {
-        // 没有产品绑定的 ID（27-30、253）没有收绳方向，只避开单圈边界。
-        target = origin > 2048 ? origin - step : origin + step;
+    const int direction = channel >= 0 ? -getMotorTendonShortenAbsSign(channel)
+                                       : (origin >= halfTurn ? -1 : 1);
+    const int32_t step = measure ? counts : std::min<int>(counts, 128);
+    int32_t target = origin + direction * step;
+    if (!(phase & 0x10)) {
+        if (origin < 0 || origin >= mmhand::servo::kSingleTurnCounts) return {8};
+        target = std::clamp<int32_t>(target, 0, mmhand::servo::kSingleTurnCounts - 1);
     }
-    if (target < kServoHardwareCommandMin || target > kServoHardwareCommandMax) return false;
-    const bool wasDisabled = _torqueDisabled[id];
-    const bool ok = _sms.WritePosEx(id, origin, SERVO_TARGET_SPEED_DEFAULT, 254) > 0
-                 && setTorqueEnabled(id, true)
-                 && _sms.WritePosEx(id, target, SERVO_TARGET_SPEED_DEFAULT, 254) > 0;
-    delay(kMaintenanceBuzzHoldMs);
-    const bool returned = _sms.WritePosEx(id, origin, SERVO_TARGET_SPEED_DEFAULT, 254) > 0;
-    delay(kMaintenanceBuzzHoldMs);
-    const bool restored = !wasDisabled || setTorqueEnabled(id, false);
-    return ok && returned && restored;
+    if (target < kServoHardwareCommandMin || target > kServoHardwareCommandMax ||
+        (measure && abs(target - origin) != step)) return {8};
+
+    auto write = [&](int32_t goal) {
+        return _sms.WritePosEx(id, goal, SERVO_TARGET_SPEED_DEFAULT, SERVO_TARGET_ACC_DEFAULT) > 0
+               && !_sms.getState();
+    };
+    // 只有在原点已经写入后才使能。STOP、失联、超载或未到位时直接卸力，不再发回程。
+    auto leg = [&](int32_t start, int32_t goal, uint16_t& median) -> uint8_t {
+        if (!safe(context)) return 2;
+        if (!write(goal)) return 7;
+        const int sign = goal > start ? 1 : -1;
+        const uint32_t begin = millis();
+        const uint32_t timeoutMs = step == halfTurn ? 6500 : 800;
+        uint32_t lastAdvanceMs = begin;
+        int32_t lastAdvance = 0, nextSample = 32;
+        uint16_t samples[80];
+        unsigned n = 0;
+        while (uint32_t(millis() - begin) < timeoutMs) {
+            delay(10);
+            if (!safe(context)) return 2;
+            if (!measure) {
+                if (uint32_t(millis() - begin) >= kMaintenanceBuzzHoldMs) return 0;
+                continue;
+            }
+            if (_sms.FeedBack(id) <= 0 || _sms.getState()) return 7;
+            const int32_t progress = sign * (_sms.ReadPos(-1) - start);
+            const int speed = sign * _sms.ReadSpeed(-1);
+            const int load = mmhand::servo::loadMagnitude(_sms.ReadLoad(-1));
+            if (load >= 500) return 9;
+            if (progress < lastAdvance - 12 || progress > step + 12) return 7;
+            if (progress >= lastAdvance + 12) {
+                lastAdvance = progress;
+                lastAdvanceMs = millis();
+            } else if (uint32_t(millis() - lastAdvanceMs) >= 160) {
+                return 7;
+            }
+            // 保护检查逐帧执行；半圈每 32 counts 取一个样本，覆盖全程而不增大栈。
+            if (progress >= nextSample && progress <= step - 32 && speed >= 300 && speed <= 500 && n < 80) {
+                samples[n++] = load;
+                if (step == halfTurn) nextSample = (progress / 32 + 1) * 32;
+            }
+            if (abs(step - progress) <= 12 && abs(speed) <= 50) {
+                if (n < 8) return 8;
+                std::sort(samples, samples + n);
+                median = (samples[(n - 1) / 2] + samples[n / 2]) / 2;
+                return 0;
+            }
+        }
+        return 7;
+    };
+
+    const bool mapped = id <= MAX_SERVO_ID;
+    auto enable = [&]() {
+        return mapped ? setTorqueEnabled(id, true) : _sms.EnableTorque(id, 1) > 0;
+    };
+    auto release = [&]() {
+        if (mapped) return cutTorqueVerified(id);
+        for (int i = 0; i < 3; ++i) {
+            _sms.EnableTorque(id, 0);
+            if (_sms.readByte(id, SMS_STS_TORQUE_ENABLE) == 0) return true;
+        }
+        return false;
+    };
+    BuzzResult result{7};
+    if (measure && mmhand::servo::loadMagnitude(_sms.ReadLoad(-1)) >= 500) result.status = 9;
+    else if (safe(context) && write(origin) && safe(context) && enable() && !_sms.getState()) {
+        result.status = leg(origin, target, result.outward);
+        // 样本少但已到位：仍需安全回原点，不能把半程数据当成有效结果。
+        if (!result.status || result.status == 8) {
+            const auto back = leg(target, origin, result.returning);
+            if (back) result.status = back;
+        }
+    }
+    if (!safe(context)) result.status = 2;
+    if ((!torque || result.status) && !release()) result.status = 7;
+    if (measure) {
+        FW_LOG_INFO_PRINTF("[BUZZ] bus=%u id=%u start=%ld target=%ld end=%d load=%u/%u torque=%d status=%u\r\n",
+            _busIndex, id, (long)origin, (long)target, _sms.ReadPos(-1), result.outward, result.returning,
+            torque, result.status);
+    }
+    return result;
 }
 
 /* bool FeetechServoDriver::setTarget */
