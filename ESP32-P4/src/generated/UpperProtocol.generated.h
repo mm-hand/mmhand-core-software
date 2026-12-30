@@ -42,6 +42,7 @@ inline constexpr uint8_t PACKET_TYPE_JOINT_CALIB_SNAPSHOT = 0x0E; ///< Auto/LUT 
 inline constexpr uint8_t PACKET_TYPE_TASK_DIAG = 0x11; ///< RTOS 任务诊断
 inline constexpr uint8_t PACKET_TYPE_MANUAL_ENCODER_REFERENCE = 0x12; ///< 21 路 Manual Min/Max
 inline constexpr uint8_t PACKET_TYPE_SERVO_LOGICAL_RANGE = 0x13; ///< 27 路会话 logical range
+inline constexpr uint8_t PACKET_TYPE_HAND_BINDING = 0x23; ///< 换手探测：大端 QII 设备 ID、当前手型 CRC（0 未绑定）、本次启动 ID
 inline constexpr uint8_t PACKET_TYPE_PRODUCT_FINGERPRINT = 0x14; ///< 产品配置指纹
 inline constexpr uint8_t PACKET_TYPE_SERVO_ROUTE_STATUS = 0x15; ///< 动态舵机 BUS 路由、冲突、容量和扫描状态
 inline constexpr uint8_t PACKET_TYPE_SAFETY_EVENT = 0x16; ///< 去重后的结构化安全规则事件
@@ -78,6 +79,7 @@ inline constexpr uint8_t CMD_STATE_SYNC_REQUEST = 0xED; ///< 按位请求静态�
 inline constexpr uint8_t CMD_DIAGNOSTICS_SUBSCRIBE = 0xEE; ///< 诊断订阅：bit0 任务诊断、bit1 控制 trace；1 字节分频
 inline constexpr uint8_t CMD_MOTOR_ABS_ZERO = 0xF1; ///< 按非空电机位图用0x0B将当前位置设为ABS零点；标定页和Direct页共用
 inline constexpr uint8_t CMD_MOTOR_DIRECT_RELEASE = 0xF2; ///< 结束当前普通直控并保留扭矩和故障；非零token匹配已执行事务，零匹配当前直控代际
+inline constexpr uint8_t CMD_HAND_RESTART = 0xE3; ///< 空闲换手重启：大端 QIII 设备 ID、当前手型 CRC、另一手型 CRC、本次启动 ID
 inline constexpr uint8_t CMD_PROTOCOL_HELLO = 0xF3; ///< 双向版本及控制模型与反馈拓扑契约握手，不授权运动
 inline constexpr uint8_t CMD_CONTROL_RELEASE = 0xF6; ///< 释放普通控制权，不锁存急停，不恢复旧目标
 inline constexpr uint8_t CMD_CONTROL_PARAMETERS_SET = 0xF8; ///< 原子设置61个控制与输入滤波参数，版本7、修订、浮点数组、CRC32
@@ -102,7 +104,7 @@ inline constexpr uint8_t STATE_SYNC_MOTOR_ABS_LIMIT = 2; ///< 同步 27 路 ABS 
 inline constexpr uint8_t STATE_SYNC_SERVO_LOGICAL_RANGE = 4; ///< 同步 27 路逻辑行程
 inline constexpr uint8_t STATE_SYNC_JOINT_CALIBRATION = 8; ///< 同步全部有效 Auto/LUT 标定快照
 inline constexpr uint8_t STATE_SYNC_SERVO_ROUTE = 16; ///< 同步动态舵机 BUS 路由
-inline constexpr uint8_t STATE_SYNC_PRODUCT_FINGERPRINT = 32; ///< 同步产品配置指纹
+inline constexpr uint8_t STATE_SYNC_PRODUCT_FINGERPRINT = 32; ///< 同步手型绑定和已绑定的产品配置指纹
 inline constexpr uint8_t STATE_SYNC_MULTITURN_STATE = 64; ///< 同步多圈恢复、logical ABS设零及上位机标定目标的最终结果
 inline constexpr uint8_t STATE_SYNC_ALL = 255; ///< 同步全部静态运行契约
 inline constexpr uint8_t STATE_SYNC_SERVO_ONLINE_STATUS = 128; ///< 同步电机上线检查结果
@@ -153,6 +155,7 @@ inline constexpr size_t generatedCommandPayloadLength(uint8_t command)
         case CMD_DIAGNOSTICS_SUBSCRIBE: return kDiagnosticsSubscribePayloadBytes;
         case CMD_MOTOR_ABS_ZERO: return kMotorAbsZeroPayloadBytes;
         case CMD_MOTOR_DIRECT_RELEASE: return kMotorDirectReleasePayloadBytes;
+        case CMD_HAND_RESTART: return 20;
         case CMD_PROTOCOL_HELLO: return 9;
         case CMD_CONTROL_RELEASE: return 0;
         case CMD_CONTROL_PARAMETERS_SET: return 253;

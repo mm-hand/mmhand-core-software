@@ -122,6 +122,12 @@
       "description": "27 路会话 logical range"
     },
     {
+      "name": "PACKET_TYPE_HAND_BINDING",
+      "value": 35,
+      "timestamp": true,
+      "description": "换手探测：大端 QII 设备 ID、当前手型 CRC（0 未绑定）、本次启动 ID"
+    },
+    {
       "name": "PACKET_TYPE_PRODUCT_FINGERPRINT",
       "value": 20,
       "timestamp": true,
@@ -340,6 +346,12 @@
       "description": "结束当前普通直控并保留扭矩和故障；非零token匹配已执行事务，零匹配当前直控代际"
     },
     {
+      "name": "CMD_HAND_RESTART",
+      "value": 227,
+      "payload_bytes": 20,
+      "description": "空闲换手重启：大端 QIII 设备 ID、当前手型 CRC、另一手型 CRC、本次启动 ID"
+    },
+    {
       "name": "CMD_PROTOCOL_HELLO",
       "value": 243,
       "payload_bytes": 9,
@@ -437,7 +449,7 @@
     "STATE_SYNC_SERVO_LOGICAL_RANGE": "同步 27 路逻辑行程",
     "STATE_SYNC_JOINT_CALIBRATION": "同步全部有效 Auto/LUT 标定快照",
     "STATE_SYNC_SERVO_ROUTE": "同步动态舵机 BUS 路由",
-    "STATE_SYNC_PRODUCT_FINGERPRINT": "同步产品配置指纹",
+    "STATE_SYNC_PRODUCT_FINGERPRINT": "同步手型绑定和已绑定的产品配置指纹",
     "STATE_SYNC_MULTITURN_STATE": "同步多圈恢复、logical ABS设零及上位机标定目标的最终结果",
     "STATE_SYNC_ALL": "同步全部静态运行契约",
     "STATE_SYNC_SERVO_ONLINE_STATUS": "同步电机上线检查结果"
