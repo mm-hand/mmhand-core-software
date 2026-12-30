@@ -696,7 +696,7 @@ class StateReducer:
     def _reset_contract(self):
         self.hello_status = None
         self.fingerprint_contract = None
-        self.fingerprint_device = ''
+        self.fingerprint = {}
         self.binding = None
 
     def _apply_hand_binding(self, owner, model, payload):
@@ -716,7 +716,7 @@ class StateReducer:
         matched = self.fingerprint_contract == owner._protocol_contract
         if self.binding:
             matched = (matched and self.binding.topology == owner._protocol_contract[2]
-                       and self.fingerprint_device == self.binding.device_id)
+                       and self.fingerprint.get('device_id') == self.binding.device_id)
         legacy_left = not self.binding and self.fingerprint_contract is None and owner._hand_side == 'left'
         compatible = self.hello_status == PROTO_ACK_STATUS_OK and (matched or legacy_left)
         owner._protocol_compatible = model.protocol_compatible = compatible
@@ -729,7 +729,7 @@ class StateReducer:
             return False
         if self.fingerprint_contract not in (None, owner._protocol_contract):
             return False
-        self.fingerprint_device = parsed['device_id']
+        self.fingerprint = parsed
         self.fingerprint_contract = parsed['protocol_version'], parsed['control_model_crc'], parsed['hardware_map_crc']
         model.product_fingerprint = parsed if self.fingerprint_contract == owner._protocol_contract else {}
         self._update_contract(owner, model)

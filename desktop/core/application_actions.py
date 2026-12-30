@@ -33,6 +33,7 @@ from .session_log import close_session_log, log_session, session_log_since
 from .comm_layer import find_unique_usb_port
 from .communication.connection_diagnostics import describe_connection_failure
 from .console_snapshot import enrich_snapshot, motor_quality
+from .hand_switch import HandSwitch, switch_ready
 from .id_actions import IdResetActions
 from .joint_order import JOINT_ORDER
 from .manual_tightening import ManualTightening
@@ -175,6 +176,7 @@ class ApplicationActions(IdResetActions):
         self._application_lock = threading.RLock()
         self._application_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='mmhand-operation')
         self._application_epoch = 0
+        self._hand_switch = None
         self._application_busy = None
         self._application_connect = None
         self._p4_reconnect_identity = None
@@ -235,8 +237,8 @@ class ApplicationActions(IdResetActions):
 
     def request_save_control_parameters(self, proposed):
         with self._application_lock:
-            if self._application_closed:
-                return OperationResult(False, None, 'This hand session is closed.')
+            if self._application_closed or self._hand_switch:
+                return OperationResult(False, None, 'This hand session is closed or switching.')
             if self._calibration_operation_id or self._calibration_workflow.is_host_calibration_active():
                 return OperationResult(False, None, 'Wait for calibration to finish before changing control parameters')
             try:
@@ -261,8 +263,8 @@ class ApplicationActions(IdResetActions):
 
     def request_restore_control_defaults(self):
         with self._application_lock:
-            if self._application_closed:
-                return OperationResult(False, None, 'This hand session is closed.')
+            if self._application_closed or self._hand_switch:
+                return OperationResult(False, None, 'This hand session is closed or switching.')
             if self._calibration_operation_id or self._calibration_workflow.is_host_calibration_active():
                 return OperationResult(False, None, 'Wait for calibration to finish before changing control parameters')
             try:
@@ -322,7 +324,7 @@ class ApplicationActions(IdResetActions):
             return False, str(exc)
 
     def _schedule_control_parameter_sync(self):
-        if (not self._control_parameter_sync.startswith('PENDING') or not self.is_comm_connected()
+        if (self._hand_switch or not self._control_parameter_sync.startswith('PENDING') or not self.is_comm_connected()
                 or not getattr(self.comm, '_protocol_compatible', False)): return
         if time.monotonic() < self._control_parameter_retry_after:
             return
@@ -349,6 +351,9 @@ class ApplicationActions(IdResetActions):
             def poll():
                 next_device_scan = 0.0
                 while not self._application_stop.is_set():
+                    if self._hand_switch:
+                        self._application_stop.wait(0.2)
+                        continue
                     now = time.monotonic()
                     if now >= next_device_scan:
                         next_device_scan = now + DEVICE_DISCOVERY_INTERVAL_S
@@ -383,7 +388,7 @@ class ApplicationActions(IdResetActions):
     def _poll_p4_reconnect(self, now):
         with self._application_lock:
             identity = self._p4_reconnect_identity
-            if self._application_closed or identity is None or self.is_comm_connected():
+            if self._application_closed or self._hand_switch or identity is None or self.is_comm_connected():
                 self._p4_reconnect_at = None
                 return
             if self._p4_reconnect_at is None:
@@ -412,27 +417,87 @@ class ApplicationActions(IdResetActions):
         return bool(self.is_comm_connected() or self._connected_at_monotonic
                     or self._p4_reconnect_identity is not None)
 
-    def hand_switch_blocker(self):
+    def hand_switch_blocker(self, *, connecting=False):
         with self._application_lock:
             if self._application_closed:
                 return 'This hand session is closed.'
-            if self.link_in_use('p4') or self.link_in_use('s3'):
-                return 'Disconnect P4 and S3 before switching hands.'
-            if (self._application_busy or self._application_connect or self._manual_transaction_active
-                    or self._calibration_operation_id or self._import_operation_id
+            if self.link_in_use('s3'):
+                return 'Disconnect S3 before switching hands.'
+            if (self._hand_switch or not connecting and (self._application_busy or self._application_connect)
+                    or self._manual_transaction_active or self._calibration_operation_id or self._import_operation_id
                     or (self._calibration_prepare_thread and self._calibration_prepare_thread.is_alive())
                     or self._calibration_workflow.is_host_calibration_active()
                     or self._calibration_workflow.is_import_active()
                     or self._replay_motion_active or self.ros2_output_armed()
                     or (self._replay_service and self._replay_service.is_running())
-                    or self._recorder.is_running()
-                    or (self._recording_thread and self._recording_thread.is_alive())):
+                    or (self._recording_thread and self._recording_thread.is_alive())
+                    or self._controller._servo_rebase_zero_unresolved_mask
+                    or self._controller._servo_rebase_zero_capture_mask):
                 return 'Wait for the current operation to finish before switching hands.'
+            if not connecting and not self.link_in_use('p4'):
+                return ''
+            if self._estop_requested_at:
+                return 'STOP is pending. Check P4 before switching hands.'
+            if connecting:
+                return ''
+            if not self.is_comm_connected():
+                return 'Disconnect the pending P4 connection before switching hands.'
+            if not self.comm.hand_binding or not self.comm.usb_identity:
+                return 'Disconnect P4 first. Online hand switching requires the unified firmware and USB identity.'
+            state = self.get_current_state()
+            if not state.protocol_compatible or not switch_ready(state):
+                return 'Wait for idle P4, no faults and complete servo feedback before switching hands.'
             return ''
+
+    def switch_to(self, target):
+        with self._application_lock:
+            reason = self.hand_switch_blocker()
+            if reason:
+                raise RuntimeError(reason)
+            diagnostics = self.comm.connection_diagnostics() if self.is_comm_connected() else None
+            epoch = self._application_epoch
+        if diagnostics is None:
+            self.close_application(for_hand_switch=True)
+            return
+        self._switch_p4(target, diagnostics, epoch)
+        self._finish_close(for_hand_switch=True)
+
+    def _switch_p4(self, target, diagnostics, epoch):
+        connecting = target is self
+        with self._application_lock, self._ros2_output_lock:
+            reason = self.hand_switch_blocker(connecting=connecting)
+            if reason:
+                raise RuntimeError(reason)
+            if (not diagnostics.get('binding') or not diagnostics.get('usb_identity')
+                    or diagnostics.get('device_hand') == target.hand_side
+                    or not connecting and not self.is_comm_connected()):
+                raise RuntimeError('P4 identity or original hand could not be confirmed.')
+            switch = HandSwitch(self, epoch, diagnostics, target.hand_side)
+            switch.check()
+            self._hand_switch = target._hand_switch = switch
+            self._p4_reconnect_identity = self._p4_reconnect_at = None
+        try:
+            switch.run(target)
+            target._complete_p4_connection(target._application_epoch, automatic=False)
+            with self._application_lock:
+                switch.check()
+                if target.comm is not switch.link or not switch.verified(target.get_state_snapshot()):
+                    raise RuntimeError('P4 changed during hand switch. Check the device before reconnecting.')
+                if not connecting:
+                    self._application_closed = True
+                switch.link.probing = False
+        except Exception:
+            target._p4_reconnect_identity = None
+            switch.abort(target)
+            raise
+        finally:
+            self._hand_switch = target._hand_switch = None
 
     def close_application(self, *, for_hand_switch=False):
         with self._application_lock:
             if for_hand_switch:
+                if self.link_in_use('p4'):
+                    raise RuntimeError('Disconnect P4 before closing this session.')
                 # Recheck under the same lock as submit_operation, even if the UI was idle.
                 reason = self.hand_switch_blocker()
                 if reason:
@@ -441,6 +506,9 @@ class ApplicationActions(IdResetActions):
                 return
             self._application_closed = True
             self._p4_reconnect_identity = None
+        self._finish_close(for_hand_switch=for_hand_switch)
+
+    def _finish_close(self, *, for_hand_switch):
         if not for_hand_switch:
             self.stop_motion(emergency=True, source='application shutdown')
         self._application_stop.set()
@@ -453,7 +521,7 @@ class ApplicationActions(IdResetActions):
             self._replay_service.shutdown()
         self._recorder.stop()
         self.set_recording_packet_sink(None)
-        # A hand switch requires explicit disconnect, which already flushed the anchors.
+        # A hand switch already closed the old transport and flushed its anchors.
         if not for_hand_switch:
             self.disconnect_tactile_serial()
             self.shutdown(stop_lower=True)
@@ -613,8 +681,8 @@ class ApplicationActions(IdResetActions):
     def submit_operation(self, name, action, *, requires_device=True, cleanup=False,
                          scope='Global', p4_connection=False, automatic=False):
         with self._application_lock:
-            if self._application_closed:
-                return OperationResult(False, None, 'Application is shutting down')
+            if self._application_closed or self._hand_switch:
+                return OperationResult(False, None, 'Application is shutting down or switching hands')
             if not cleanup and (self._application_busy or self._calibration_workflow.is_host_calibration_active() or self._calibration_workflow.is_import_active()):
                 return OperationResult(False, None, 'An operation is still finishing. Use STOP to cancel.')
             if requires_device and not self._fresh_application_state():
@@ -762,6 +830,11 @@ class ApplicationActions(IdResetActions):
                         diagnostics = getter() if callable(getter) else {'port': str(port)}
                         self.disconnect(stop_lower=False)
                 if diagnostics is not None:
+                    if (not automatic and diagnostics.get('binding') and diagnostics.get('usb_identity')
+                            and diagnostics.get('device_hand') != self.hand_side
+                            and diagnostics.get('hello_status') is None):
+                        self._switch_p4(self, diagnostics, epoch)
+                        return True, f'P4 connected in {self.hand_side.title()} mode; motion disabled'
                     log_session('COMM', f'P4 connection failed observations={diagnostics}')
                     message = describe_connection_failure(diagnostics)
                     if diagnostics.get('handshake_rejected'):
@@ -772,31 +845,8 @@ class ApplicationActions(IdResetActions):
                         code = 'HOST_HAND_MISMATCH' if wrong_hand else 'HOST_FIRMWARE_MISMATCH'
                         return False, IssueMessage(message, code, detail=message)
                     return False, message + ' No device reset or motor enable was performed.'
-                self._control_parameter_sync = 'INVALID' if self._control_parameters.error else 'PENDING'
-                saved_pairs = {}
-                try:
-                    from .calibration_snapshot import parse_mask
-                    payload = self._calibration_workflow._store.load()
-                    self._calibration_workflow._validate_device_identity(payload)
-                    valid = parse_mask(payload.get('manual_reference_valid_bitmap'))
-                    saved_pairs = {j: (payload['manual_reference_min_raw'][j], payload['manual_reference_max_raw'][j])
-                                   for j in range(ENCODER_COUNT) if valid & (1 << j)}
-                except (OSError, ValueError, KeyError):
-                    pass
-                with self._application_lock:
-                    if ok and epoch == self._application_epoch:
-                        self._p4_reconnect_at = None
-                        if not automatic:
-                            self._p4_reconnect_identity = getattr(self.comm, 'usb_identity', None)
-                    self._selected_joints = ()
-                    self._selected_motors = ()
-                    self._curve_history.clear()
-                    self._component_history.clear()
-                    self._curve_stamp = self._component_stamp = None
-                    self._manual_drafts.clear()
-                    self._motor_transactions.clear()
-                    self._joint_transactions.clear()
-                    self._manual_saved_pairs = saved_pairs
+                if ok:
+                    self._complete_p4_connection(epoch, automatic=automatic)
             if ok:
                 return True, 'S3 connected' if tactile else 'P4 connected; valid protocol status received'
             detail = ('Check the device and port availability.' if tactile else
@@ -806,6 +856,33 @@ class ApplicationActions(IdResetActions):
         name = 'Reconnect P4' if automatic else 'Connect S3' if tactile else 'Connect P4'
         return self.submit_operation(name, connect, requires_device=False, cleanup=replacing,
                                      p4_connection=not tactile, automatic=automatic)
+
+    def _complete_p4_connection(self, epoch, *, automatic):
+        self._control_parameter_sync = 'INVALID' if self._control_parameters.error else 'PENDING'
+        saved_pairs = {}
+        try:
+            from .calibration_snapshot import parse_mask
+            payload = self._calibration_workflow._store.load()
+            self._calibration_workflow._validate_device_identity(payload)
+            valid = parse_mask(payload.get('manual_reference_valid_bitmap'))
+            saved_pairs = {j: (payload['manual_reference_min_raw'][j], payload['manual_reference_max_raw'][j])
+                           for j in range(ENCODER_COUNT) if valid & (1 << j)}
+        except (OSError, ValueError, KeyError):
+            pass
+        with self._application_lock:
+            if epoch == self._application_epoch:
+                self._p4_reconnect_at = None
+                if not automatic:
+                    self._p4_reconnect_identity = getattr(self.comm, 'usb_identity', None)
+            self._selected_joints = ()
+            self._selected_motors = ()
+            self._curve_history.clear()
+            self._component_history.clear()
+            self._curve_stamp = self._component_stamp = None
+            self._manual_drafts.clear()
+            self._motor_transactions.clear()
+            self._joint_transactions.clear()
+            self._manual_saved_pairs = saved_pairs
 
     def request_disconnect(self, *, tactile=False):
         if not tactile:
@@ -1071,6 +1148,9 @@ class ApplicationActions(IdResetActions):
         with self._application_lock:
             self._application_epoch += 1
             self._estop_requested_at = time.time()
+            link = self._hand_switch.link if self._hand_switch else None
+            if link is not None and link is not self.comm:
+                link.send_command('stop')
             self._last_operation_message = f'Stop requested ({source}); waiting for P4 confirmation'
             for joint, transaction in list(self._motor_transactions.items()):
                 if transaction == 'CALIBRATING':
@@ -1326,7 +1406,7 @@ class ApplicationActions(IdResetActions):
 
     def request_calibration(self, origin='Motor Calibration'):
         with self._application_lock:
-            if self._application_busy or self._calibration_workflow.is_host_calibration_active():
+            if self._application_closed or self._hand_switch or self._application_busy or self._calibration_workflow.is_host_calibration_active():
                 return OperationResult(False, None, 'The current operation is still finishing')
             state = self.get_state_snapshot()
             joints = self._selected_joints
@@ -1750,7 +1830,7 @@ class ApplicationActions(IdResetActions):
         with self._application_lock:
             preview = self._import_previews.get(token)
             state = self.get_state_snapshot()
-            if not preview or self._application_busy or not self._fresh_application_state():
+            if self._application_closed or self._hand_switch or not preview or self._application_busy or not self._fresh_application_state():
                 return OperationResult(False, None, 'Import requires a validated file and fresh, idle P4 connection')
             if self._controller._applied_output_margins is None:
                 return OperationResult(False, None, IssueMessage('Control parameters are not applied. Wait for parameter synchronization before loading calibration.', 'HOST_PARAMETERS_PENDING'))
@@ -1922,7 +2002,7 @@ class ApplicationActions(IdResetActions):
                 log_session('RECORD', f'Recording finalized: {path}')
 
     def _reconcile_recording(self):
-        if self._application_closed or self._recording_thread and self._recording_thread.is_alive():
+        if self._application_closed or self._hand_switch or self._recording_thread and self._recording_thread.is_alive():
             return
         error = self._recorder.consume_error()
         if error:
@@ -1940,7 +2020,7 @@ class ApplicationActions(IdResetActions):
                     self._stop_recording()
                 elif should_run:
                     with self._recording_lock:
-                        if self._application_closed or not self._save_data or not self._fresh_application_state():
+                        if self._application_closed or self._hand_switch or not self._save_data or not self._fresh_application_state():
                             return
                         self._recorder.start(str(self.run_data_dir), topics=self._recording_topics,
                             meta={'fingerprint': self.get_state_snapshot().product_fingerprint})
@@ -2033,7 +2113,7 @@ class ApplicationActions(IdResetActions):
                         and state.servo_route_controllable_bitmap & bit
                         and not state.multi_turn_unknown_bitmap & bit):
                     self._displayed_motor_abs_zero_generations[motor] = zero_generations[motor]
-            busy = bool(self._application_busy or host_active)
+            busy = bool(self._hand_switch or self._application_busy or host_active)
             ros_reason = self._ros_reason if not self._ros_available else ('P4 is not ready' if not fresh or not self.is_started() else
                          'Device protection fault is active' if state.system_fault_bitmap else
                          'Calibration or another operation is running' if busy else 'Replay owns the input' if self._replay_motion_active else '')
@@ -2071,7 +2151,7 @@ class ApplicationActions(IdResetActions):
                     'age_ms': (int((now - state.adaptive_kp_last_rx_ts) * 1000)
                                if state.adaptive_kp_last_rx_ts else None),
                 },
-                'message': self._last_operation_message, 'busy': busy,
+                'message': self._last_operation_message, 'busy': busy, 'switching_hand': bool(self._hand_switch),
                 'selected_joints': list(self._selected_joints),
                 'devices': [asdict(d) for d in self._devices], 'discovery_error': self._discovery_error,
                 'operations': deepcopy(list(self._application_operations)), 'joints': joints,

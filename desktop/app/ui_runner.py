@@ -75,7 +75,7 @@ class _HandSession:
             replacement = HandBackend(hand_side=side)
             try:
                 replacement.open_application(replay_service=ReplayService(replacement))
-                expected.close_application(for_hand_switch=True)
+                expected.switch_to(replacement)
             except Exception:
                 replacement.close_application(for_hand_switch=True)
                 raise

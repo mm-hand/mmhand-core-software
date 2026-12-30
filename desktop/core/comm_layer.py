@@ -1296,7 +1296,7 @@ class LowerComputerComm(_SerialSessionBase):
         binding = rx.binding
         contract = protocol_codec.protocol_contract(side)
         if (binding and binding.topology == contract[2] and rx.fingerprint_contract == contract
-                and binding.device_id == rx.fingerprint_device):
+                and binding.device_id == rx.fingerprint.get('device_id')):
             return binding
         return None
 
@@ -1319,6 +1319,7 @@ class LowerComputerComm(_SerialSessionBase):
                             if contract == protocol_codec.protocol_contract(side)), None)
         return dict(port=self.port, baudrate=self.baudrate, usb_identity=self.usb_identity,
                     binding=self.verified_binding(device_hand) if device_hand else None,
+                    fingerprint=dict(self._state_reducer.fingerprint),
                     selected_hand=self._hand_side, device_hand=device_hand, fingerprint_contract=contract,
                     hello_status=self._state_reducer.hello_status, handshake_rejected=self.handshake_rejected,
                     rx_bytes=self._connection_rx_bytes, rx_packets=self._connection_rx_packets,

@@ -405,7 +405,7 @@ class HandController:
 
 
 
-    def initialize(self, comm_port: str) -> bool:
+    def initialize(self, comm_port: str, *, verified_comm=None) -> bool:
         self.last_handshake_failure = None
         if not self._stop_persistence_worker():
             self.last_sync_status='Previous anchor write is still completing; connection not changed'
@@ -421,7 +421,7 @@ class HandController:
         self._reset_local_runtime_state("SYNCING")
         log_session("CTRL", f"initialize requested port={comm_port}")
         try:
-            self.comm = LowerComputerComm(comm_port, hand_side=self.hand_side)
+            self.comm = verified_comm if verified_comm is not None else LowerComputerComm(comm_port, hand_side=self.hand_side)
             self.comm.recording_packet_sink = getattr(self, "_recording_packet_sink", None)
         except (ValueError, RuntimeError) as exc:
             log_session("CTRL", f"initialize failed before connect: {exc}")
@@ -430,7 +430,7 @@ class HandController:
             return False
 
         try:
-            connected = self.comm.connect()
+            connected = self.comm.connect() if verified_comm is None else self.comm.is_connected()
         except (ValueError, RuntimeError) as exc:
             log_session("CTRL", f"serial open failed port={comm_port}: {exc}")
             print(f"Connection failed: {exc}")

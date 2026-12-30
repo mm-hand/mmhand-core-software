@@ -421,8 +421,8 @@ def build_page(hand, palm=None, *, view='', switch_hand=None):
             ui.notify(issue_text(operation.get('user_issue') or operation_issue(
                 operation.get('message') or 'Operation failed', scope=operation.get('scope', 'System')).to_dict()),
                       type='negative', timeout=10000, multi_line=True)
-    def act(action):
-        if hand.application_closed or switching:
+    def act(action, *, stop=False):
+        if hand.application_closed or switching and not stop:
             return
         try:
             result = action()
@@ -552,7 +552,7 @@ def build_page(hand, palm=None, *, view='', switch_hand=None):
                                     value=hand.hand_side, on_change=change_hand) \
                 .props('dense outlined').classes('w-24 shrink-0')
             with hand_select:
-                ui.tooltip('Disconnect P4 and S3 and finish pending operations before switching hands. '
+                ui.tooltip('Select the physical hand. Switching an idle P4 turns off torque and restarts it. Disconnect S3 first. '
                            'All tabs will reload and unsaved edits will be discarded.')
             selectors, buttons, ages = {}, {}, {}
             for name in ('p4', 's3'):
@@ -574,7 +574,7 @@ def build_page(hand, palm=None, *, view='', switch_hand=None):
             ui.space()
             errors_button = ui.button('Errors (0)', on_click=errors_dialog.open).props('dense outline')
             save = ui.button('Save Data', on_click=stop_or_open_save).props('dense outline')
-            top_stop = ui.button('■ STOP', on_click=lambda: act(hand.stop_motion), color='negative').props('dense').classes('font-bold px-5')
+            top_stop = ui.button('■ STOP', on_click=lambda: act(hand.stop_motion, stop=True), color='negative').props('dense').classes('font-bold px-5')
         with ui.row().classes('status-bar items-center w-full flex-wrap gap-y-1'):
             badges = {name: ui.label().classes('status-chip text-xs cursor-pointer') for name in ['System', 'P4', 'CAN', 'Calibration', 'Mode', 'Overload', 'Collision', 'Joint workspace', 'Motor limit', 'Multi-turn']}
         with ui.tabs(value=TABS[0]).classes('console-tabs w-full').props('dense no-caps active-color=primary outside-arrows mobile-arrows') as tabs:
@@ -733,9 +733,8 @@ def build_page(hand, palm=None, *, view='', switch_hand=None):
         set_text(('badge', 'CAN'), badges['CAN'], can.get('label', 'CAN: UNKNOWN'))
         set_style(('badge-style', 'CAN'), badges['CAN'],
                   f"background-color:{can_background(can.get('level'))}")
-        online = snapshot['communication'] == 'Online' and not snapshot['busy']
         set_text('top-stop', top_stop, '■ STOP')
-        set_enabled('top-stop', top_stop, online)
+        set_enabled('top-stop', top_stop, snapshot['connections']['p4']['connected'] or snapshot.get('switching_hand', False))
         recording['enabled'] = snapshot['recording']['enabled']
         recording['topics'] = snapshot['recording'].get('topics', DEFAULT_TOPICS)
         set_text('save', save, 'Stop Recording' if recording['enabled'] else 'Save Data')

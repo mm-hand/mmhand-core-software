@@ -275,7 +275,7 @@ class HandBackend(ApplicationActions):
     def get_current_state(self) -> HandModel:
         return self._controller.current_state
 
-    def connect(self, port: str) -> bool:
+    def connect(self, port: str, *, verified_comm=None) -> bool:
         self._manual_cancel.set()
         with self._application_lock:
             self._manual_drafts.clear()
@@ -287,7 +287,8 @@ class HandBackend(ApplicationActions):
         self._ensure_controller_callback_registered()
         self._requested_active_joint_mask = None
         self._requested_active_scope = None
-        connected = bool(self._controller.initialize(str(port)))
+        options = {} if verified_comm is None else {'verified_comm': verified_comm}
+        connected = bool(self._controller.initialize(str(port), **options))
         self._connected_at_monotonic = time.monotonic() if connected else 0.0
         return connected
 
@@ -440,6 +441,8 @@ class HandBackend(ApplicationActions):
         state = self.get_current_state()
         input_targets = list(angles)
         raw_input_targets = list(raw_targets) if raw_targets is not None else list(input_targets)
+        if self._hand_switch or self.application_closed:
+            return JointCommandResult(sent=False, message='Hand session is closed or switching', targets=input_targets)
         if self._manual_transaction_active or self._calibration_workflow.is_import_active():
             return JointCommandResult(sent=False, blocked=list(range(ENCODER_COUNT)), clamped=[],
                                       message='Device maintenance or calibration import is active', targets=input_targets)
@@ -572,6 +575,8 @@ class HandBackend(ApplicationActions):
                 log_session("ROS2_GATE", f"DISARM reason={reason or 'requested'}")
             return True, "ROS2 joint output disabled"
 
+        if self._hand_switch or self.application_closed:
+            return False, 'Hand session is closed or switching'
         if self._calibration_workflow.is_host_calibration_active():
             return False, "ROS2 enable blocked: host calibration is active"
         if self._manual_transaction_active or self._calibration_workflow.is_import_active():
@@ -715,6 +720,8 @@ class HandBackend(ApplicationActions):
         if not self.is_comm_connected():
             return False, 0, "Replay rejected: P4 serial port is not connected"
         with self._ros2_output_lock:
+            if self._hand_switch or self.application_closed:
+                return False, 0, 'Hand session is closed or switching'
             if self._manual_transaction_active or self._calibration_workflow.is_import_active():
                 return False, 0, 'Replay rejected: a device transaction is active'
             if expected_application_epoch is not None and expected_application_epoch != self._application_epoch:
@@ -788,7 +795,7 @@ class HandBackend(ApplicationActions):
         """原子核验并提交用户输出；host worker 和取消收口阶段独占控制。"""
         with self._ros2_output_lock:
             with self._replay_motion_lock:
-                if (self._calibration_workflow.is_host_calibration_active()
+                if (self._hand_switch or self.application_closed or self._calibration_workflow.is_host_calibration_active()
                         or self._manual_transaction_active or self._calibration_workflow.is_import_active()):
                     return blocked_result
                 return callback()
@@ -796,7 +803,7 @@ class HandBackend(ApplicationActions):
     def _run_manual_transaction(self, callback, blocked_result=False, *, require_idle=False):
         """Keep STOP locks free during device ACK/readback and disk waits."""
         with self._ros2_output_lock, self._replay_motion_lock:
-            if (self._calibration_workflow.is_host_calibration_active()
+            if (self._hand_switch or self.application_closed or self._calibration_workflow.is_host_calibration_active()
                     or self._calibration_workflow.is_import_active() or self._manual_transaction_active
                     or require_idle and (self._ros2_output_armed or self._replay_motion_active)):
                 return blocked_result
@@ -984,7 +991,7 @@ class HandBackend(ApplicationActions):
         self.cancel_replay_motion("reset")
         with self._ros2_output_lock:
             self._set_ros2_output_armed_locked(False, reason="reset")
-            return self._controller.reset()
+            return not self._hand_switch and not self.application_closed and self._controller.reset()
 
     def is_started(self) -> bool:
         with self._ros2_output_lock:

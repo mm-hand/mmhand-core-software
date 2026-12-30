@@ -969,11 +969,14 @@ def test_enable_recovery_failure_names_the_motor_outside_its_window(hand, monkey
 
 @pytest.mark.parametrize('recover', [False, True])
 def test_enable_uses_p4_readiness_and_holds_actual_angle(hand, monkeypatch, recover):
+    from itertools import count
     from desktop.core.hand_backend import JointCommandResult
     from desktop.core.protocol import (
         ControlMode, SYSTEM_STATE_READY, SYSTEM_STATE_JOINT_BEYOND_WORKSPACE,
         SYSTEM_STATE_RUN_FEEDBACK, SERVO_TARGET_OWNER_CONTROL,
     )
+    ticks = count(100_000)
+    monkeypatch.setattr(time, 'monotonic', lambda: next(ticks) / 1000)
     state = hand._controller.current_state
     state.has_active_scope_status = state.has_system_status_data = state.protocol_compatible = True
     state.require_can_feedback = True
