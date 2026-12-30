@@ -195,6 +195,71 @@ def test_right_requires_fresh_handshake_after_link_or_device_reset(event):
     assert comm.send_command('start')
 
 
+def _binding(comm, topology, boot=7, device=42):
+    return comm._process_packets([(protocol.PACKET_TYPE_HAND_BINDING,
+                                   struct.pack('>QIII', device, topology, boot, 100))])
+
+
+@pytest.mark.parametrize('source,target', [('left', 'right'), ('right', 'left')])
+def test_restart_requires_opposite_topology_and_verified_fingerprint(source, target):
+    comm = _comm(target)
+    old, new = (protocol.protocol_contract(side)[2] for side in (source, target))
+    _binding(comm, old)
+    assert not comm.verified_binding(source)
+    _fingerprint(comm, source)
+    binding = protocol.HandBinding('000000000000002A', old, 7)
+    assert comm.connection_diagnostics()['binding'] == binding
+    restart = ('hand_restart', binding, target)
+    assert comm._encode_command(restart) == bytes([0xFE, 22, 0xE3]) + struct.pack('>QIII', 42, old, new, 7) + b'\xff'
+    assert not comm.send_command(restart)
+    comm.probing = True
+    assert comm.send_command(restart)
+    with pytest.raises(ValueError):
+        protocol.build_hand_restart_cmd(binding, source)
+    _binding(comm, old, device=43)
+    assert not comm.verified_binding(source)
+    _fingerprint(comm, source)
+    assert not comm.verified_binding(source)
+
+
+def test_probe_never_falls_back_or_keeps_authorization_across_boots():
+    comm = _comm('right')
+    comm.probing = True
+    sent = []
+    comm._transport = SimpleNamespace(is_open=True, write=sent.append)
+    comm._maybe_send_host_heartbeat()
+    _binding(comm, protocol.protocol_contract('left')[2])
+    old = comm.hand_binding
+    comm._maybe_send_host_heartbeat()
+    assert not sent
+    with pytest.raises(RuntimeError):
+        comm.authorize_new_boot(old)
+    _binding(comm, 0, boot=8)
+    comm.authorize_new_boot(comm.hand_binding)
+    comm._maybe_send_host_heartbeat()
+    assert sent == [protocol.build_protocol_hello_cmd('right')]
+    _ack(comm, 0)
+    _fingerprint(comm, 'right')
+    assert not comm._protocol_compatible
+    _binding(comm, protocol.protocol_contract('right')[2], boot=8)
+    assert comm._protocol_compatible
+    assert not comm.send_command('start')
+    assert not comm.send_command('reset')
+    assert not comm.send_command(('hand_restart', old, 'right'))
+    assert comm.send_command(('state_sync', protocol.STATE_SYNC_ALL))
+    assert comm.send_command('stop') and list(comm.tx_queue.queue) == ['stop']
+    _binding(comm, 0, boot=9)
+    assert not comm._protocol_compatible and not comm.latest_state.has_product_fingerprint
+    comm._last_heartbeat_tx = float('-inf')
+    comm._maybe_send_host_heartbeat()
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize('payload', [b'', bytes(16), struct.pack('>QII', 42, 123, 0), struct.pack('>QII', 0, 123, 1)])
+def test_invalid_binding_cannot_authorize_restart(payload):
+    assert protocol.parse_hand_binding_packet(payload) is None
+
+
 def test_right_never_retries_with_left_contract():
     comm = _comm('right')
     _ack(comm, protocol.PROTO_ACK_STATUS_CONTRACT_MISMATCH)
