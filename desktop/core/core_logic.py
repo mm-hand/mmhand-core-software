@@ -36,6 +36,7 @@ from .calibration_snapshot import (
     validate_snapshot_for_load,
 )
 from .comm_layer import LowerComputerComm
+from .communication.connection_diagnostics import describe_connection_failure
 from .multiturn_frame import shift_snapshot, turn_offset
 from .data_models import HandModel
 from .device_state_store import (
@@ -229,6 +230,7 @@ class HandController:
         self._persistence_thread = None
         self._persistence_diagnostics = None
         self.last_sync_status = "Not connected"
+        self.last_handshake_failure = None
         self._multiturn_store = BundleMultiTurnStore(self.calibration_snapshot_path)
         self._multiturn_store_payload: Optional[dict] = None
         self._multiturn_store_identity = None
@@ -404,6 +406,7 @@ class HandController:
 
 
     def initialize(self, comm_port: str) -> bool:
+        self.last_handshake_failure = None
         if not self._stop_persistence_worker():
             self.last_sync_status='Previous anchor write is still completing; connection not changed'
             return False
@@ -442,15 +445,21 @@ class HandController:
         self.running = True
         self._started = False
         self._start_persistence_worker()
+        # 在更新线程接管补发前，先发一次全量同步。
+        if not self.comm.handshake_rejected:
+            self.request_state_sync(STATE_SYNC_ALL)
         self._update_thread = threading.Thread(target=self._update_loop, daemon=True)
         self._update_thread.start()
-
-        # 静态配置不再周期广播；每次建立串口链路后显式完成一次全量握手同步。
-        self.request_state_sync(STATE_SYNC_ALL)
         sync_ok = self._wait_for_lower_sync(LOWER_SYNC_TIMEOUT_S)
         with self.state_lock:
             if self.current_state.calib_status == "SYNCING":
                 self.current_state.calib_status = "IDLE"
+        if self.comm.handshake_rejected:
+            self.last_handshake_failure = self.comm.connection_diagnostics()
+            self.last_sync_status = describe_connection_failure(self.last_handshake_failure)
+            log_session('CTRL', self.last_sync_status)
+            self.shutdown(stop_lower=False)
+            return False
         if sync_ok:
             self.last_sync_status = "Synced lower status/servo feedback"
         else:
@@ -532,6 +541,8 @@ class HandController:
     def _wait_for_lower_sync(self, timeout_s: float) -> bool:
         deadline = time.monotonic() + max(0.0, float(timeout_s))
         while time.monotonic() < deadline:
+            if self.comm.handshake_rejected:
+                return False
             with self.state_lock:
                 state = self.current_state
                 ready = self._startup_sync_ready(state)
@@ -553,20 +564,19 @@ class HandController:
 
     def _service_startup_state_sync(self, state: HandModel) -> None:
         """静态握手包丢失或早于 P4 就绪时，限频补发全量同步请求。"""
+        if getattr(self.comm, 'handshake_rejected', False) is True:
+            return
         if self._startup_sync_ready(state):
             if self._state_sync_waiting_logged:
                 log_session("SYNC", "required startup data received")
                 self._state_sync_waiting_logged = False
             return
+        if time.monotonic() - self._state_sync_last_request_at < STATE_SYNC_RETRY_PERIOD_S:
+            return
         if not self._state_sync_waiting_logged:
-            log_session(
-                "SYNC",
-                "waiting for product fingerprint / servo route; retrying",
-            )
+            log_session("SYNC", "waiting for product fingerprint / servo route; retrying")
             self._state_sync_waiting_logged = True
-        now = time.monotonic()
-        if now - self._state_sync_last_request_at >= STATE_SYNC_RETRY_PERIOD_S:
-            self.request_state_sync(STATE_SYNC_ALL)
+        self.request_state_sync(STATE_SYNC_ALL)
 
     def shutdown(self, stop_lower: bool = False):
         self._cancel_host_calibration()

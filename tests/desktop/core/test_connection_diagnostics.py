@@ -15,6 +15,15 @@ def test_usb_open_is_not_evidence_of_protocol_or_fresh_status():
     assert 'port occupied' in describe_connection_failure(diag)
 
 
+def test_unknown_contract_never_guesses_the_other_hand():
+    diag = dict(port='COM8', selected_hand='left', device_hand=None, handshake_rejected=True)
+    message = describe_connection_failure(diag)
+    assert 'fingerprint' in message and 'Right' not in message
+    diag['hello_status'] = 8
+    message = describe_connection_failure(diag)
+    assert 'HELLO status=8' in message and 'Right' not in message
+
+
 def test_connection_totals_are_not_reset_by_rate_reporting():
     comm = LowerComputerComm('')
     comm._connection_rx_bytes = 300

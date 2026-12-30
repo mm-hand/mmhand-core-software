@@ -987,7 +987,8 @@ class LowerComputerComm(_SerialSessionBase):
         self._tx_diag_total_cmds = 0
         self._tx_diag_angle_live_cmds = 0
         self._tx_diag_bytes = 0
-        self._last_heartbeat_tx = 0.0
+        self._fingerprint_deadline = 0.0
+        self._last_heartbeat_tx = float('-inf')
         self._last_motion_tx = float("-inf")
         self._heartbeat_enabled = False
         self._protocol_compatible = False
@@ -1048,7 +1049,10 @@ class LowerComputerComm(_SerialSessionBase):
             self._clear_queue(self.tx_queue)
             self._reset_rx_diag()
             self._reset_tx_diag()
-            self._last_heartbeat_tx = 0.0
+            # 已绑定的 P4 会因错误 HELLO 急停；未绑定的 P4 要等首次 HELLO 才能回指纹。
+            self._transport.write(build_state_sync_request_cmd(protocol_codec.STATE_SYNC_PRODUCT_FINGERPRINT))
+            self._fingerprint_deadline = time.monotonic() + HOST_HEARTBEAT_INTERVAL_S
+            self._last_heartbeat_tx = float('-inf')
             self._heartbeat_enabled = False
             self._tactile_hold_groups = None
             self._tactile_zero_counts = [[0 for _ in range(3)] for _ in range(5)]
@@ -1056,9 +1060,9 @@ class LowerComputerComm(_SerialSessionBase):
             self._tx_thread = threading.Thread(target=self._tx_loop, daemon=True)
             self._rx_thread.start()
             self._tx_thread.start()
-            self.send_command("protocol_hello")
             return True
         except Exception as exc:
+            self.running = False
             self._connection_error = f'{type(exc).__name__}: {exc}'
             try:
                 self._transport.close()
@@ -1275,9 +1279,20 @@ class LowerComputerComm(_SerialSessionBase):
                 self._mark_comm_offline("RX error", exc)
                 break
 
+    @property
+    def handshake_rejected(self) -> bool:
+        contract = self._state_reducer.fingerprint_contract
+        return (self._state_reducer.hello_status == protocol_codec.PROTO_ACK_STATUS_CONTRACT_MISMATCH
+                or contract not in (None, self._protocol_contract))
+
     def connection_diagnostics(self) -> dict:
         """Lifetime counters for this connection, independent of rate-log resets."""
+        contract = self._state_reducer.fingerprint_contract
+        device_hand = next((side for side in ('left', 'right')
+                            if contract == protocol_codec.protocol_contract(side)), None)
         return dict(port=self.port, baudrate=self.baudrate,
+                    selected_hand=self._hand_side, device_hand=device_hand, fingerprint_contract=contract,
+                    hello_status=self._state_reducer.hello_status, handshake_rejected=self.handshake_rejected,
                     rx_bytes=self._connection_rx_bytes, rx_packets=self._connection_rx_packets,
                     last_rx=self._connection_last_rx, error=self._connection_error,
                     protocol_compatible=self._protocol_compatible,
@@ -1760,14 +1775,17 @@ class LowerComputerComm(_SerialSessionBase):
 
     def _maybe_send_host_heartbeat(self) -> None:
         """Send a lightweight online heartbeat without using the normal command queue."""
-        now = time.time()
+        now = time.monotonic()
         if now - self._last_heartbeat_tx < HOST_HEARTBEAT_INTERVAL_S:
             return
-        if not self._transport.is_open:
+        if self._state_reducer.fingerprint_contract is None and now < self._fingerprint_deadline:
+            return
+        if not self._transport.is_open or self.handshake_rejected:
             return
         if not self._protocol_compatible:
             self._transport.write(self._hello_frame)
             self._last_heartbeat_tx = now
+            return
         if not self._heartbeat_enabled:
             return
         data = build_host_heartbeat_cmd()
@@ -1778,8 +1796,6 @@ class LowerComputerComm(_SerialSessionBase):
     def _encode_command(self, cmd: SendCmd) -> Optional[bytes]:
         if isinstance(cmd, tuple) and cmd and cmd[0] == 'maintenance_frame':
             return cmd[1]
-        if cmd == "protocol_hello":
-            return self._hello_frame
         if isinstance(cmd, tuple) and len(cmd) == 4 and cmd[0] == "active_scope":
             return build_active_scope_cmd(cmd[1], cmd[2], bool(cmd[3]))
         if isinstance(cmd, tuple) and len(cmd) == 2 and cmd[0] == "trust_multiturn":

@@ -13,6 +13,15 @@ def describe_connection_failure(diag):
     port = str(diag.get('port', 'P4'))
     if diag.get('error'):
         return f'{port}: serial transport failed: {diag["error"]}'
+    if diag.get('handshake_rejected'):
+        selected = diag['selected_hand'].title()
+        device = diag.get('device_hand')
+        if device and device != diag['selected_hand']:
+            return f'{port}: selected {selected}, but P4 is bound to {device.title()}. Check the physical hand before switching.'
+        status = diag.get('hello_status')
+        if status:
+            return f'{port}: P4 rejected the {selected} handshake (HELLO status={status}). Check the hand and firmware.'
+        return f'{port}: the P4 fingerprint does not match the {selected} protocol contract. Check the hand and firmware.'
     if not diag.get('rx_bytes', 0):
         return f'{port}: USB opened, but P4 sent no bytes within 10 seconds.'
     if not diag.get('rx_packets', 0):

@@ -793,6 +793,15 @@
       "impact": "P4 did not queue the zeroing request.",
       "steps": ["Keep the hand idle and wait for any active operation to finish before retrying."]
     },
+    "HOST_HAND_MISMATCH": {
+      "title": "The selected hand does not match the P4",
+      "category": "connection",
+      "impact": "The P4 is already using a different encoder layout.",
+      "steps": [
+        "Check the physical hand and USB port.",
+        "If they match the P4 layout, select that hand and reconnect."
+      ]
+    },
     "HOST_FIRMWARE_MISMATCH": {
       "title": "The app and device versions do not match",
       "category": "version",

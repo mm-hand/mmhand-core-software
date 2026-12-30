@@ -730,7 +730,9 @@ class ApplicationActions(IdResetActions):
     def _queue_connect(self, port, *, tactile=False, reconnect_identity=None, replacing=False):
         automatic = reconnect_identity is not None
 
-        def ready(state):
+        def ready_or_rejected(state):
+            if getattr(self.comm, 'handshake_rejected', False) is True:
+                return True
             return (self._fresh_application_state() and state.protocol_compatible
                     and (not automatic or (not state.control_enabled and not state.servo_target_owner)))
 
@@ -749,17 +751,27 @@ class ApplicationActions(IdResetActions):
             if ok and automatic and getattr(self.comm, 'usb_identity', None) != reconnect_identity:
                 self.disconnect(stop_lower=False)
                 return False, 'P4 USB identity changed during reconnect'
-            if ok and not tactile and not self._wait_application(ready, epoch, 10):
-                if epoch != self._application_epoch:
-                    return False, 'Connection cancelled'
-                comm = self.comm
-                getter = getattr(comm, 'connection_diagnostics', None)
-                diagnostics = getter() if callable(getter) else {'port': str(port)}
-                log_session('COMM', f'P4 connection failed observations={diagnostics}')
-                message = describe_connection_failure(diagnostics)
-                self.disconnect(stop_lower=False)
-                return False, message + ' No device reset or motor enable was performed.'
             if not tactile:
+                diagnostics = None if ok else self._controller.last_handshake_failure
+                if ok:
+                    finished = self._wait_application(ready_or_rejected, epoch, 10)
+                    if epoch != self._application_epoch:
+                        return False, 'Connection cancelled'
+                    if not finished or getattr(self.comm, 'handshake_rejected', False) is True:
+                        getter = getattr(self.comm, 'connection_diagnostics', None)
+                        diagnostics = getter() if callable(getter) else {'port': str(port)}
+                        self.disconnect(stop_lower=False)
+                if diagnostics is not None:
+                    log_session('COMM', f'P4 connection failed observations={diagnostics}')
+                    message = describe_connection_failure(diagnostics)
+                    if diagnostics.get('handshake_rejected'):
+                        with self._application_lock:
+                            self._p4_reconnect_identity = self._p4_reconnect_at = None
+                        device = diagnostics.get('device_hand')
+                        wrong_hand = device and device != diagnostics['selected_hand']
+                        code = 'HOST_HAND_MISMATCH' if wrong_hand else 'HOST_FIRMWARE_MISMATCH'
+                        return False, IssueMessage(message, code, detail=message)
+                    return False, message + ' No device reset or motor enable was performed.'
                 self._control_parameter_sync = 'INVALID' if self._control_parameters.error else 'PENDING'
                 saved_pairs = {}
                 try:

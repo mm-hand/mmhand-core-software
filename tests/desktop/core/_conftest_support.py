@@ -54,8 +54,9 @@ def wait_operation(hand, result, timeout_s=10):
     assert result.accepted, result.message
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        item = next(row for row in hand._application_operations if row['operation_id'] == result.operation_id)
-        if item['status'] in ('SUCCESS', 'FAILED'):
-            return item
+        with hand._application_lock:
+            item = next(row for row in hand._application_operations if row['operation_id'] == result.operation_id)
+            if item['status'] in ('SUCCESS', 'FAILED'):
+                return item
         time.sleep(0.005)
     pytest.fail(f'operation did not finish within {timeout_s}s')

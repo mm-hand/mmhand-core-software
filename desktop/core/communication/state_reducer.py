@@ -158,8 +158,7 @@ class StateReducer:
         # UI 快照仍保持 latest-value；需要时间对齐的业务显式读取此独立历史。
         self.feedback_history = TimestampedFeedbackHistory()
         self.tactile_zero_result = None
-        self._hello_accepted = False
-        self._fingerprint_matches = None
+        self._reset_contract()
         # 只有 SYSTEM_STATUS 的包尾时间是当前设备时钟；raw/ABS 保留采集
         # 时间，历史诊断也可回放旧 timestamp，不能拿它们判断设备重启。
         self._feedback_status_clock_ms: Optional[int] = None
@@ -189,8 +188,7 @@ class StateReducer:
         self._last_publish_monotonic = 0.0
         self.feedback_history.reset()
         self.tactile_zero_result = None
-        self._hello_accepted = False
-        self._fingerprint_matches = None
+        self._reset_contract()
         self._feedback_status_clock_ms = None
         self._task_runtime_window_sequence = None
         self._task_runtime_window_packets.clear()
@@ -509,8 +507,7 @@ class StateReducer:
                         # 撤销旧 epoch，不能跨自主重启拼接位置曲线。
                         # uint32 的正常自然回卷 signed_delta 仍为正。
                         self.feedback_history.reset()
-                        self._hello_accepted = False
-                        self._fingerprint_matches = None
+                        self._reset_contract()
                         model.product_fingerprint = {}
                         self._update_contract(owner, model)
                 self._feedback_status_clock_ms = status_clock_ms
@@ -692,22 +689,27 @@ class StateReducer:
             emitted = True
         return emitted
 
+    def _reset_contract(self):
+        self.hello_status = None
+        self.fingerprint_contract = None
+
     def _update_contract(self, owner, model):
         # ACK 和指纹可能乱序。右手必须等 P4 回报同一拓扑，左手仍兼容仅 ACK 的固件。
-        matched = self._fingerprint_matches
-        compatible = self._hello_accepted and (
-            matched is True or (matched is None and owner._hand_side == 'left'))
+        matched = self.fingerprint_contract == owner._protocol_contract
+        compatible = self.hello_status == PROTO_ACK_STATUS_OK and (
+            matched or (self.fingerprint_contract is None and owner._hand_side == 'left'))
         owner._protocol_compatible = model.protocol_compatible = compatible
         owner._heartbeat_enabled = compatible
-        model.has_product_fingerprint = compatible and matched is True
+        model.has_product_fingerprint = compatible and matched
 
     def _apply_product_fingerprint(self, owner, model, payload, packet_p4_time_ms, _host_received_at):
         parsed = parse_product_fingerprint_packet(payload)
         if parsed is None:
             return False
-        contract = parsed['protocol_version'], parsed['control_model_crc'], parsed['hardware_map_crc']
-        self._fingerprint_matches = contract == owner._protocol_contract
-        model.product_fingerprint = parsed if self._fingerprint_matches else {}
+        if self.fingerprint_contract not in (None, owner._protocol_contract):
+            return False
+        self.fingerprint_contract = parsed['protocol_version'], parsed['control_model_crc'], parsed['hardware_map_crc']
+        model.product_fingerprint = parsed if self.fingerprint_contract == owner._protocol_contract else {}
         self._update_contract(owner, model)
         return True
 
@@ -965,11 +967,13 @@ class StateReducer:
             model.proto_ack_mode = int(applied_mode)
             model.proto_ack_status = int(status)
             if ack_cmd == CMD_PROTOCOL_HELLO:
-                self._hello_accepted = int(status) == PROTO_ACK_STATUS_OK
+                if self.hello_status != PROTO_ACK_STATUS_CONTRACT_MISMATCH:
+                    self.hello_status = int(status)
                 self._update_contract(owner, model)
             elif (ack_cmd in COMMANDS_REQUIRING_HANDSHAKE
-                  and int(status) == PROTO_ACK_STATUS_CONTRACT_MISMATCH):
-                self._hello_accepted = False
+                  and int(status) == PROTO_ACK_STATUS_CONTRACT_MISMATCH
+                  and self.hello_status == PROTO_ACK_STATUS_OK):
+                self.hello_status = None  # 已建立的租约过期，可以重新握手。
                 self._update_contract(owner, model)
             model.proto_ack_p4_time_ms = int(packet_p4_time_ms or 0)
             if ack_cmd == CMD_RESET and status in (

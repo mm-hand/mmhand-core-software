@@ -2,10 +2,13 @@
 
 import struct
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
+from _conftest_support import wait_operation
 from desktop.core import comm_layer, protocol
+from desktop.core.user_issues import issue_text
 
 
 def _comm(side="left"):
@@ -53,27 +56,98 @@ def test_hello_retry_is_two_hz_even_when_motion_heartbeat_is_disabled(monkeypatc
     comm = _comm()
     sent = []
     comm._transport = SimpleNamespace(is_open=True, write=sent.append)
-    monkeypatch.setattr(comm_layer.time, "time", lambda: 100.0)
+    monkeypatch.setattr(comm_layer.time, "monotonic", lambda: 100.0)
     comm._maybe_send_host_heartbeat()
     comm._maybe_send_host_heartbeat()
     assert len(sent) == 1
     assert sent[0][2] == protocol.CMD_PROTOCOL_HELLO
     assert sent[0][3] == 11
-    monkeypatch.setattr(comm_layer.time, "time", lambda: 100.5)
+    monkeypatch.setattr(comm_layer.time, "monotonic", lambda: 100.5)
     comm._maybe_send_host_heartbeat()
     assert len(sent) == 2
 
 
-def _fingerprint(comm, side):
+def _fingerprint_payload(side):
     version, control, topology = protocol.protocol_contract(side)
-    payload = struct.pack(">BBBBIIIIIIQI", 2, 3, 5, version, control, 0, topology, 0, 0, 0, 42, 100)
-    return comm._process_packets([(protocol.PACKET_TYPE_PRODUCT_FINGERPRINT, payload)])
+    return struct.pack(">BBBBIIIIIIQI", 2, 3, 5, version, control, 0, topology, 0, 0, 0, 42, 100)
+
+
+def _fingerprint(comm, side):
+    return comm._process_packets([(protocol.PACKET_TYPE_PRODUCT_FINGERPRINT, _fingerprint_payload(side))])
+
+
+@pytest.mark.parametrize('automatic', [False, True])
+def test_wrong_hand_exits_connect_with_visible_guidance_and_no_hello(hand, monkeypatch, automatic):
+    device = SimpleNamespace(device='COM8', description='P4', vid=0x303A, pid=0x1001,
+                             serial_number='test', location='test')
+    monkeypatch.setattr(comm_layer.serial.tools.list_ports, 'comports', lambda: [device])
+    port = Mock(is_open=True)
+    port.write.return_value = None
+    monkeypatch.setattr(comm_layer.serial, 'Serial', lambda *args, **kwargs: port)
+    payload = _fingerprint_payload('right')
+    frame = bytes([protocol.PROTOCOL_HEADER, len(payload) + 2, protocol.PACKET_TYPE_PRODUCT_FINGERPRINT])
+    chunks = iter([frame + payload + bytes([protocol.PROTOCOL_TAIL])])
+    monkeypatch.setattr(comm_layer.SerialTransport, 'read_available', lambda self: next(chunks, b''))
+    monkeypatch.setattr(hand, 'is_comm_connected', lambda: bool(hand.comm and hand.comm.is_connected()))
+    if automatic:
+        hand._p4_reconnect_identity = comm_layer._usb_identity(device)
+        result = hand._queue_connect('COM8', reconnect_identity=hand._p4_reconnect_identity)
+    else:
+        result = hand.request_connect('COM8')
+    operation = wait_operation(hand, result, timeout_s=2)
+    assert operation['status'] == 'FAILED'
+    assert operation['user_issue']['code'] == 'HOST_HAND_MISMATCH'
+    assert 'COM8: selected Left, but P4 is bound to Right' in issue_text(operation['user_issue'])
+    writes = [call.args[0] for call in port.write.call_args_list]
+    assert writes[0] == protocol.build_state_sync_request_cmd(protocol.STATE_SYNC_PRODUCT_FINGERPRINT)
+    assert all(packet[2] == protocol.CMD_STATE_SYNC_REQUEST for packet in writes)
+    port.close.assert_called_once()
+    assert not hand.hand_switch_blocker()
+    assert not hand.get_state_snapshot().has_product_fingerprint
+
+
+@pytest.mark.parametrize('bound', [False, True])
+def test_preflight_waits_for_matching_fingerprint_or_deadline(monkeypatch, bound):
+    comm = _comm('right')
+    sent = []
+    comm._transport = SimpleNamespace(is_open=True, write=sent.append)
+    comm._fingerprint_deadline = 100.5
+    monkeypatch.setattr(comm_layer.time, 'monotonic', lambda: 100.0)
+    comm._maybe_send_host_heartbeat()
+    assert not sent
+    if bound:
+        _fingerprint(comm, 'right')
+    else:
+        monkeypatch.setattr(comm_layer.time, 'monotonic', lambda: 100.5)
+    comm._maybe_send_host_heartbeat()
+    comm._maybe_send_host_heartbeat()
+    assert sent == [protocol.build_protocol_hello_cmd('right')]
+
+
+def test_hello_refusal_survives_state_sync_ack_but_lease_expiry_allows_retry():
+    for command in (protocol.CMD_PROTOCOL_HELLO, protocol.CMD_START):
+        comm = _comm()
+        _ack(comm, protocol.PROTO_ACK_STATUS_OK)
+        comm._process_packets([
+            (protocol.PACKET_TYPE_PROTO_ACK, struct.pack('>BBBI', command, 0, protocol.PROTO_ACK_STATUS_CONTRACT_MISMATCH, 101)),
+            (protocol.PACKET_TYPE_PROTO_ACK, struct.pack('>BBBI', protocol.CMD_STATE_SYNC_REQUEST, 0, 0, 102)),
+        ])
+        assert not comm.send_command('start')
+        sent = []
+        comm._transport = SimpleNamespace(is_open=True, write=sent.append)
+        comm._maybe_send_host_heartbeat()
+        if command == protocol.CMD_PROTOCOL_HELLO:
+            assert comm.handshake_rejected and not sent
+            assert comm.connection_diagnostics()['hello_status'] == 8
+        else:
+            assert not comm.handshake_rejected and sent == [protocol.build_protocol_hello_cmd('left')]
 
 
 @pytest.mark.parametrize('fingerprint_first', [False, True])
 def test_right_requires_matching_ack_and_topology_in_either_order(fingerprint_first):
     comm = _comm('right')
-    hello = comm._encode_command('protocol_hello')
+    hello = comm._hello_frame
+    assert not comm.send_command('protocol_hello')
     assert struct.unpack_from('>BII', hello, 3) == protocol.protocol_contract('right')
     assert hello != protocol.build_protocol_hello_cmd('left')
     sent = []
@@ -129,7 +203,7 @@ def test_right_never_retries_with_left_contract():
     sent = []
     comm._transport = SimpleNamespace(is_open=True, write=sent.append)
     comm._maybe_send_host_heartbeat()
-    assert sent == [protocol.build_protocol_hello_cmd('right')]
+    assert not sent
     with pytest.raises(ValueError):
         _comm('unknown')
 
