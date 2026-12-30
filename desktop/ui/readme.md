@@ -90,6 +90,9 @@ turned a full revolution or moved against the release direction while unpowered.
   different fingers. Connect P4 and S3 over USB, complete Joint Calibration,
   and keep P4 idle. Zero the unloaded sensors, start recording, then slide one
   pad along the other and lift. Each completed slide includes a measured release.
+  The preview updates each live joint independently and lists fingers with
+  incomplete feedback. Missing encoders on unrelated fingers do not block
+  capture. Both contacting fingers must have valid readings through release.
   The five rows show completed sample counts (including releases), joint angle spans
   in degrees and P90 gap and pressure-center separation in mm. The angle cells
   include the slide in progress. Amber means more coverage is needed.
@@ -138,7 +141,15 @@ turned a full revolution or moved against the release direction while unpowered.
   A reload returns to Visual Calibration without reopening the camera or recording.
   Gray and light-blue hands show before/after FK with the same encoder readings.
   The five rows show synchronized sample counts, joint spans (1st–99th percentile
-  in degrees using the manual mapping) and fitted RMS on the solver check set.
+  in degrees using the manual mapping) and training RMS in mm and degrees.
+  The summary compares the same final training samples before and after fitting
+  and reports how many samples were used and removed.
+  After Solve, click **View** under **RMS** for the same training samples in
+  0.5 s bins from the first synchronized sample. Empty bins leave gaps in the
+  RMS curves. Below, select a joint to see
+  its angle (fitted k × counts + b) at each recorded frame. Hover for the time
+  and angle in degrees. Scroll to zoom, drag to pan,
+  and use the reset icon to restore the full range.
   Red/amber flag fewer than 500/1500 samples, less than 30/70 percent of URDF
   travel, and errors above 12/8 mm or 8/5 degrees. They do not block saving.
   Use Re-record to capture just one mapped finger and Stop Recording to finish.
@@ -196,18 +207,17 @@ uses scaled damped least squares for up to 12 iterations, with projected
 gradient backtracking if the LM trials fail. Only cost reductions are accepted.
 The prior and projection leave k and b free.
 
-Visual uses palm-relative tag translations divided by 10 mm and rotation
-log vectors divided by 5 degrees. The GUI reserves the last 20% per finger
-for checking. On the training portion, reject isolated jumps between stable
-neighbors and outliers against a local consensus within 1.5 s and 0.5 degrees.
-Two fingers disagreeing with their local consensus invalidate the entire
-shared training frame. Capture rejects all-zero raw finger packets before
-interpolation. There is no smoothing. For a separate validation recording use
-`solve_visual(samples, mappings, holdout_fraction=0)` with rows of
-`(signed_counts, palm_T_tip, t_s, frame_sequence)` from the training file.
-Legacy count/pose pairs have no timing for temporal checks.
+Visual fits the entire recording using palm-relative tag translations divided
+by 10 mm and rotation log vectors divided by 5 degrees. Capture rejects all-zero
+raw finger packets before interpolation. The solver rejects isolated jumps
+between stable neighbors and outliers against a local consensus within 1.5 s
+and 0.5 degrees. Two fingers disagreeing with their local consensus invalidate
+the shared frame. Legacy count/pose pairs skip these temporal checks.
+After the initial fit, remove a sample if its position error exceeds
+10 mm **or** its rotation error exceeds 6 degrees. If any samples are removed
+at this step, refit that finger once from the original parameters.
 
-Contact uses complete slides with a valid release, finite encoders and
+Contact uses complete slides with a valid release, finite encoders on both participating fingers and
 paired centers. For gap d between the closest taxels, contact probability
 is sigmoid((0.8 mm - d) / 0.4 mm). Each row contributes twice
 the binary cross-entropy with release weight N_contact/N_release.
@@ -240,3 +250,5 @@ also store the device timestamp `p4_time_ms`. For S3, `values` contains 45 force
 summary components followed by 510 normal-pressure values in hardware taxel
 order. The archive stores decoded feedback, not USB packets. Sample centers are
 in their respective sensor frames in metres; a release sample has no centers.
+In the 21-entry signed counts (`c` and `pre_c`), unavailable channels on other
+fingers are `null`, not measured zeros. Raw packets retain their validity masks.

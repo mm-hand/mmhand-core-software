@@ -169,7 +169,10 @@ def _bad_poses(t, q, poses):
     return local, i[stable & jump]
 
 
-def _training_rows(samples, base, holdout_fraction):
+def _training_rows(samples, base, holdout_fraction=0):
+    # Older replay scripts explicitly pass zero. Never split a recording.
+    if holdout_fraction != 0:
+        raise ValueError('Visual calibration requires holdout_fraction=0.')
     votes, groups = Counter(), {}
     for finger, rows in samples.items():
         if not rows:
@@ -180,52 +183,82 @@ def _training_rows(samples, base, holdout_fraction):
         target = np.asarray([row[1] for row in rows])
         if target.shape != (len(rows), 4, 4) or not np.isfinite(target).all() or not np.isfinite(counts).all():
             raise ValueError(f'Invalid {FINGERS[finger]} observations.')
-        n = max(1, int((1 - holdout_fraction) * len(rows)))
         # Legacy count/pose pairs lack timestamps and cannot establish shared frames.
-        frames = [tuple(row[2:]) for row in rows[:n]]
-        bad = np.zeros(n, bool)
+        frames = [tuple(row[2:]) for row in rows]
+        bad = np.zeros(len(rows), bool)
         if all(frames):
             t = np.array([frame[0] for frame in frames])
-            q = counts[:n, joints] * base[joints, 5] + base[joints, 6]
-            bad, jumps = _bad_poses(t, q, target[:n])
+            q = counts[:, joints] * base[joints, 5] + base[joints, 6]
+            bad, jumps = _bad_poses(t, q, target)
             votes.update({frames[j] for j in np.flatnonzero(bad)})
             bad[jumps] = True
         groups[finger] = joints, counts, target, frames, bad
     for finger, (joints, counts, target, frames, bad) in groups.items():
         train = np.array([i for i, frame in enumerate(frames) if not bad[i] and votes[frame] < 2], int)
-        if not len(train):
-            raise ValueError(f'No clean {FINGERS[finger]} samples. Re-record this finger.')
         yield finger, joints, counts, target, train, len(frames)
 
 
-def solve_visual(samples, mappings, *, urdf_path=DEFAULT_URDF_PATH, holdout_fraction=.2):
-    if not 0 <= holdout_fraction < 1:
-        raise ValueError('Invalid holdout fraction.')
+def _rms_bins(x, width, squared):
+    """Bin center, position RMS (mm), rotation RMS (deg), sample count."""
+    bins, index, size = np.unique(np.floor(x / width), return_inverse=True, return_counts=True)
+    rms = np.sqrt([np.bincount(index, weights=e) / size for e in squared.T])
+    points = []
+    for i, center in enumerate((bins + .5) * width):
+        if i and bins[i] > bins[i-1] + 1:
+            points.append([center - width, None, None, 0])  # break the line across missing bins
+        points.append([center, *rms[:, i], int(size[i])])
+    return points
+
+
+def solve_visual(samples, mappings, *, urdf_path=DEFAULT_URDF_PATH, holdout_fraction=0):
     model = Kinematics(urdf_path)
     base = contact._geometry_from_mappings(mappings)
     geometry, updated, metrics = base.copy(), [], {}
     for finger, joints, counts, target, train, n in _training_rows(samples, base, holdout_fraction):
-        check = slice(n, None) if n < len(counts) else train
+        initial = geometry
 
         def errors(params, group):
             T = tag_predictions(model, params, counts[group], finger)
             obs = target[group]
             return T[:, :3, 3] - obs[:, :3, 3], _rotation_vectors(obs[:, :3, :3].transpose(0, 2, 1) @ T[:, :3, :3])
 
-        def residual(params):
-            p, r = errors(params, train)
-            return np.r_[(p / contact.POSITION_SCALE).ravel(), (r / contact.ROTATION_SCALE).ravel()]
-
-        geometry, _ = contact.fit_joints(geometry, joints, len(train), residual)
-        updated.extend(joints)
-
-        def rms(params, group):
+        def squared_errors(params, group):
             p, r = errors(params, group)
-            return [float(np.sqrt(np.mean(np.sum(e * e, axis=1))) * scale)
-                    for e, scale in ((p, 1000.), (r, 180. / np.pi))]
+            return np.column_stack([np.sum(e * e, axis=1) for e in (p * 1000, np.rad2deg(r))])
 
-        metrics[finger] = dict(before=rms(base, check), after=rms(geometry, check), train=rms(geometry, train),
-                               samples=len(counts), rejected=n-len(train), holdout=len(counts)-n)
+        def fit(group):
+            if not len(group):
+                raise ValueError(f'No clean {FINGERS[finger]} samples. Re-record this finger.')
+
+            def residual(params):
+                p, r = errors(params, group)
+                return np.r_[(p / contact.POSITION_SCALE).ravel(), (r / contact.ROTATION_SCALE).ravel()]
+
+            params, _ = contact.fit_joints(initial, joints, len(group), residual)
+            return params, squared_errors(params, group)
+
+        def rms(squared):
+            return np.sqrt(squared.mean(axis=0)).tolist()
+
+        geometry, fitted = fit(train)
+        mm, deg = np.sqrt(fitted).round(12).T  # Ignore roundoff at the cutoffs.
+        bad = (mm > 10) | (deg > 6)
+        if bad.any():
+            train = train[~bad]
+            geometry, fitted = fit(train)
+        updated.extend(joints)
+        angles = counts[:, joints] * geometry[joints, 5] + geometry[joints, 6]
+        rows = samples[finger]
+        curves = {}
+        if all(len(row) > 2 for row in rows):
+            t = np.array([row[2] for row in rows]) - rows[0][2]
+            curves['time'] = _rms_bins(t[train], .5, fitted)
+        else:
+            t = np.arange(1, len(rows) + 1)
+        curves['angles'] = np.column_stack((t, angles)).tolist()
+        training_rms = rms(fitted)
+        metrics[finger] = dict(before=rms(squared_errors(base, train)), after=training_rms, train=training_rms,
+                               curves=curves, samples=n, rejected=n-len(train))
     if not updated:
         raise ValueError('No synchronized visual samples.')
     return contact._solution(model, geometry, base) | dict(joints=updated, metrics=metrics)

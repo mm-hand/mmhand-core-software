@@ -66,7 +66,7 @@ def dual_feedback():
     capture.baseline = np.zeros(size), np.full(15, 3.)
     batch = 250
 
-    def frame(pressure=12, *, invalid=(), step=1, synchronized=True, jump=0):
+    def frame(pressure=12, *, invalid=(), step=1, synchronized=True, jump=0, encoders=contact._ALL_ENCODERS):
         nonlocal batch
         batch += step
         timestamp, received = batch * 30, batch * .03
@@ -77,12 +77,37 @@ def dual_feedback():
             taxels[capture.cuts[sensor - 1]] = pressure
         raw = [1000 + batch - 250] * 21
         raw[20] += jump
-        encoder = FeedbackFrame('encoder_raw', timestamp, tuple(raw), contact._ALL_ENCODERS, received, batch)
+        encoder = FeedbackFrame('encoder_raw', timestamp, tuple(raw), encoders, received, batch)
         summary = FeedbackFrame('tactile_summary', timestamp, tuple(axes), mask, received, batch, batch % 256)
         full = FeedbackFrame('tactile_pressure', None, tuple(axes + taxels), mask, received, batch, batch % 256)
         return capture.observe((encoder, summary), (full,) if synchronized else (), received)
 
     return capture, frame
+
+
+def test_dual_partial_feedback_uses_only_complete_contact_fingers(dual_feedback):
+    capture, frame = dual_feedback
+    capture.baseline = None
+    for pressure in [0]*70 + [12, 12, 0, 0]:
+        slides = frame(pressure, encoders=0x1fff00)
+    [(pair, samples)] = slides
+    events = dual.dual_events(pair, samples, capture.endpoints, 0)
+    assert pair == (9, 12) and capture.first_contacts[0]['accepted']
+    assert capture.first_contacts[0]['pre_c'][:8] == [None]*8
+    assert all(row['c'][:8] == [None]*8 for row in events)
+    assert dual._valid_slide(events)
+    assert np.isfinite(dual._observations(events)[0]).all()
+    events[-1]['c'][12] = None
+    assert not dual._valid_slide(events)
+
+
+@pytest.mark.parametrize('missing', range(4))
+def test_dual_invalid_participating_encoder_cannot_start_or_release_slide(dual_feedback, missing):
+    capture, frame = dual_feedback
+    for i, pressure in enumerate([12, 12, 0, 0]):
+        mask = 0x1fff00 ^ (1 << 20) if missing == i else 0x1fff00
+        assert not frame(pressure, encoders=mask)
+    assert not capture.first_contacts
 
 
 def test_dual_pressure_requires_more_than_the_baseline_plus_three(dual_feedback):

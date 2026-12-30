@@ -283,13 +283,14 @@ def set_rows(widget, rows):
 ANGLE_COLUMNS = ('CMC', 'AA', 'MCP', 'PIP', 'DIP')
 
 
-def calibration_table(names, metrics, record_one):
+def calibration_table(names, metrics, record_one, *, view_rms=None):
     cells, actions = {}, {}
+    extra = ('RMS',) if view_rms else ()
     with ui.element('div').classes('w-full overflow-x-auto shrink-0'):
         with ui.element('table').classes('w-full text-center text-xs bg-white tabular-nums'):
             with ui.element('thead').classes('bg-slate-100'):
                 with ui.element('tr'):
-                    for title in ('Finger', 'Samples', *(x+' °' for x in ANGLE_COLUMNS), *metrics, 'Action'):
+                    for title in ('Finger', 'Samples', *(x+' °' for x in ANGLE_COLUMNS), *metrics, *extra, 'Action'):
                         with ui.element('th').classes('p-1 whitespace-nowrap'):
                             ui.label(title)
             with ui.element('tbody'):
@@ -301,6 +302,11 @@ def calibration_table(names, metrics, record_one):
                         for _ in range(8):
                             with ui.element('td').classes('px-1'):
                                 cells[i].append(ui.label('—').classes('rounded px-1'))
+                        if view_rms:
+                            with ui.element('td'):
+                                view = ui.button('View', on_click=lambda _, i=i: view_rms(i)).props('flat dense')
+                                view.disable()
+                                cells[i].append(view)
                         with ui.element('td'):
                             actions[i] = ui.button('Re-record', on_click=lambda _, i=i: record_one(i)).props('flat dense')
     return cells, actions

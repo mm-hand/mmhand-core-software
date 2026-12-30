@@ -7,10 +7,20 @@ import json
 
 import numpy as np
 
+from desktop.paths import atomic_write_json
 from .communication.feedback_history import FeedbackFrame
 from .dual_contact_calibration import DualContactCapture, dual_events
+from .first_contact import rejected
 
 SCHEMA = 'mmhand.contact.recording.v1'
+SESSION_SCHEMA = 'mmhand.contact.session.v1'
+
+
+def write_contact_session(path, trajectories):
+    """Publish the ordered selection; a trajectory ID is local to its source recording."""
+    entries = [dict(file=source.name, traj=int(traj)) for source, traj in trajectories]
+    payload = dict(schema=SESSION_SCHEMA, version=1, trajectories=entries)
+    atomic_write_json(path, payload)
 
 
 def _frame_row(frame):
@@ -42,13 +52,16 @@ class ContactRecording:
         with self.path.open(mode) as stream:
             stream.write(data)
 
-    def append(self, now, p4, s3, *, active, reset_endpoints, trajectories):
+    def append(self, now, p4, s3, *, active, reset_endpoints, trajectories, first_contacts=None):
         p4_rows = [_frame_row(frame) for frame in p4
                    if frame.kind in ('encoder_raw', 'tactile_summary')]
         # Keep empty and inactive batches: timers and stream resets affect replay.
-        self._write(dict(now=now, active=active, reset_endpoints=reset_endpoints,
-                         p4=p4_rows, s3=[_frame_row(frame) for frame in s3],
-                         trajectories=[[_event_row(row) for row in rows] for rows in trajectories]), 'ab')
+        batch = dict(now=now, active=active, reset_endpoints=reset_endpoints,
+                     p4=p4_rows, s3=[_frame_row(frame) for frame in s3],
+                     trajectories=[[_event_row(row) for row in rows] for rows in trajectories])
+        if first_contacts is not None:
+            batch['first_contacts'] = first_contacts
+        self._write(batch, 'ab')
 
 
 def _frames(rows):
@@ -57,6 +70,22 @@ def _frames(rows):
 
 def read_contact_recording(path, *, recapture=False):
     """Read one file as (header, fitting endpoints, events), ignoring a truncated last batch."""
+    return _read(path, recapture, None)
+
+
+def read_first_contacts(path):
+    """Return the original v1 events plus one independent onset diagnostic per saved slide.
+
+    Re-run the live observer from raw packets, never infer an onset from downsampled events.
+    A replay disagreement disqualifies the onset, not the original contact samples.
+    """
+    diagnostics = []
+    header, endpoints, events = _read(path, False, diagnostics)
+    return header, endpoints, events, diagnostics
+
+
+def _read(path, recapture, diagnostics):
+    replay = recapture or diagnostics is not None
     with open(path, 'rb') as stream:
         header = json.loads(stream.readline())
         if header.get('schema') != SCHEMA:
@@ -73,12 +102,14 @@ def read_contact_recording(path, *, recapture=False):
                 continue
             if row['reset_endpoints'] is not None:
                 endpoints = _endpoints(row['reset_endpoints'])
-                if recapture:
+                if replay:
                     capture = DualContactCapture(endpoints, finger=header.get('finger'))
+            slides = []
+            if replay and capture is not None:
+                slides = capture.observe(_frames(row['p4']), _frames(row['s3']), row['now'])
             if recapture:
                 if capture is None:
                     raise ValueError('Contact recording is missing a capture reset')
-                slides = capture.observe(_frames(row['p4']), _frames(row['s3']), row['now'])
                 trajectories = []
                 for pair, samples in slides:
                     trajectories.append(dual_events(pair, samples, endpoints, next_trajectory))
@@ -89,6 +120,26 @@ def read_contact_recording(path, *, recapture=False):
                     for event in rows] for rows in row['trajectories']]
             if trajectories and not events:
                 fitting_endpoints = endpoints
-            for trajectory in trajectories:
+            if diagnostics is not None and trajectories and endpoints != fitting_endpoints:
+                raise ValueError('Manual endpoints changed within recording')
+            for index, trajectory in enumerate(trajectories):
                 events.extend(trajectory)
+                if diagnostics is not None and trajectory:
+                    head = trajectory[0]
+                    item = rejected(head['pair'], 'replay mismatch')
+                    if len(slides) == len(trajectories):
+                        pair, samples = slides[index]
+                        replayed = dual_events(pair, samples, endpoints, head['traj'])
+                        if (len(trajectory) == len(replayed) and all(
+                                all(a[key] == b[key] for key in ('pair', 'c', 'y', 'traj'))
+                                for a, b in zip(trajectory, replayed))):
+                            item = capture.first_contacts[index]
+                    decision = dict(item, traj=int(head['traj']))
+                    if 'first_contacts' in row:
+                        saved = row['first_contacts']
+                        keys = ('traj', 'accepted', 'c', 'pre_c', 'p4_time_ms', 'encoder_ms')
+                        if len(saved) != len(trajectories) or any(
+                                decision[k] != saved[index].get(k) for k in keys):
+                            raise ValueError('Saved and replayed first contacts disagree')
+                    diagnostics.append(decision)
     return header, fitting_endpoints, events

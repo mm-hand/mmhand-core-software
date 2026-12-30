@@ -61,6 +61,57 @@ def _merge_fit(previous, fitted):
     return fitted
 
 
+def _chart(points, axis, joint=None):
+    tooltip = '''([item]) => {
+        const x = item.value[0], q = item.value[item.encode.y[0]];
+        return `${TIME}<br>${item.seriesName}: ${q.toFixed(2)}°`;
+    }'''.replace('TIME', 'x.toFixed(3) + " s"' if axis == 'Time (s)' else '"Sample " + x') if joint else '''items => {
+        const [x, p, r, n] = items[0].value;
+        return n ? `[${x - .25}, ${x + .25}) s · ${n} samples<br>` +
+            `Position: ${p.toFixed(2)} mm<br>Rotation: ${r.toFixed(2)}°` : 'No samples';
+    }'''
+    colors = ['#0d9488'] if joint else ['#2563eb', '#ea580c']
+    names = [joint] if joint else ['Position', 'Rotation']
+    units = ['°'] if joint else ['mm', '°']
+    return ui.echart({
+        'animation': False, 'color': colors, 'legend': {'top': 0},
+        'toolbox': {'feature': {'restore': {'title': 'Reset zoom'}}},
+        'tooltip': {'trigger': 'axis', 'confine': True, ':formatter': tooltip,
+                    'axisPointer': {'type': 'cross', 'snap': True}},
+        'dataZoom': [{'type': 'inside', 'start': 0, 'end': 100}],
+        'grid': {'left': 60, 'right': 60, 'top': 42, 'bottom': 52},
+        'xAxis': {'type': 'value', 'min': 0, 'name': axis, 'nameLocation': 'center', 'nameGap': 30},
+        'yAxis': [{'type': 'value', 'name': name, 'axisLine': {'onZero': False}, 'axisLabel': {'color': colors[i]},
+                   'splitLine': {'show': not i}, 'axisPointer': {'label': {'show': False}}} for i, name in enumerate(units)],
+        'dataset': {'sourceHeader': False, 'source': points},
+        'series': [dict(name=name, type='line', symbol='circle', symbolSize=4, yAxisIndex=i,
+                        showSymbol=not joint or len(points) == 1, encode={'x': 0, 'y': i+1}) for i, name in enumerate(names)],
+    }).classes('w-full shrink-0').style('height:clamp(210px, 32vh, 360px)')
+
+
+def _show_rms(dialog, finger, curves):
+    def select(event):
+        angle.options['series'][0].update(name=joints[event.value], encode={'x': 0, 'y': event.value})
+        angle.update()
+
+    dialog.clear()
+    with dialog, ui.card().classes('gap-2').style('width:1000px;max-width:94vw'):
+        with ui.row().classes('w-full items-center justify-between'):
+            ui.label(f'{FINGERS[finger]} · Training RMS & joint angle').classes('text-lg font-medium')
+            ui.button(icon='close', on_click=dialog.close).props('flat round dense')
+        ui.label('RMS uses the same training samples as the table. '
+                 'Joint angles show the full recording.').classes('text-sm text-slate-600')
+        if 'time' in curves:
+            _chart(curves['time'], 'Time (s) · 0.5 s bins')
+        else:
+            ui.label('No timestamps in this recording.')
+        joints = {col: 'CMC' if j == 20 else ANGLE_COLUMNS[1 + j % 4]
+                  for col, j in enumerate(FINGER_JOINTS[finger], 1)}
+        ui.toggle(joints, value=1, on_change=select).props('no-caps unelevated')
+        angle = _chart(curves['angles'], 'Time (s)' if 'time' in curves else 'Sample', joints[1])
+    dialog.open()
+
+
 def build(hand, camera, *, opening_from_url=False):
     owner = token_urlsafe(24)
     assigned = dict.fromkeys(('Palm', *FINGERS))
@@ -107,7 +158,18 @@ def build(hand, camera, *, opening_from_url=False):
             view = HandScene(scene)
             pose_status = ui.label().classes('text-xs')
 
-    cells, actions = calibration_table(FINGERS, ('Pos. mm', 'Rot. °'), lambda i: record_one(i))
+    dialog = None
+
+    def view_rms(i):
+        nonlocal dialog
+        if not cells[i][-1].enabled:
+            return
+        if dialog is None:
+            dialog = ui.dialog()
+        _show_rms(dialog, i, solution['metrics'][i]['curves'])
+
+    cells, actions = calibration_table(FINGERS, ('Training RMS (mm)', 'Training RMS (°)'),
+                                       lambda i: record_one(i), view_rms=view_rms)
 
     def current():
         return hand.application_snapshot(include_curves=False)
@@ -141,7 +203,7 @@ def build(hand, camera, *, opening_from_url=False):
                 show(col, '—')
         for col, low, high in ((6, 8, 12), (7, 5, 8)):
             if metrics:
-                value = metrics['after'][col - 6]
+                value = metrics['train'][col - 6]
                 show(col, f'{value:.2f}', value > high, value >= low)
             else:
                 show(col, '—')
@@ -328,12 +390,12 @@ def build(hand, camera, *, opening_from_url=False):
             saved = False
             restore_rows()
             set_status('Fit complete.')
-            rows = ['RMS · Before → fitted (mm / °)']
+            rows = ['Training RMS · Before → fitted (mm / °)']
             for i in changed:
                 m = solution['metrics'][i]
-                holdout = f"{m['holdout']} held out" if m['holdout'] else 'no holdout'
-                rows.append(f"{FINGERS[i]} ({holdout}, {m.get('rejected', 0)} removed) {m['before'][0]:.2f}/{m['before'][1]:.2f}"
-                            f" → {m['after'][0]:.2f}/{m['after'][1]:.2f}")
+                used = m['samples'] - m['rejected']
+                rows.append(f"{FINGERS[i]} ({used} used, {m['rejected']} removed) "
+                            f"{m['before'][0]:.2f}/{m['before'][1]:.2f} → {m['train'][0]:.2f}/{m['train'][1]:.2f}")
             summary.set_text('    '.join(rows))
         except (ValueError, ArithmeticError, RuntimeError) as exc:
             set_status(f'Fit failed: {exc}')
@@ -371,6 +433,9 @@ def build(hand, camera, *, opening_from_url=False):
     def refresh(snapshot):
         nonlocal visible, rendered, reference, solution
         visible = snapshot is not None
+        if dialog and dialog.value and (not visible or stream is not None or
+                                        not reference or snapshot.get('calibration_generation', 0) != reference[2]):
+            dialog.close()
         if not visible:
             rendered = None
             camera.stop(owner)
@@ -426,6 +491,8 @@ def build(hand, camera, *, opening_from_url=False):
         start.set_enabled(bool(can_record) and not locked)
         stop.set_enabled(stream is not None)
         for i, action in actions.items():
+            cells[i][-1].set_enabled(bool(not locked and i not in dirty and solution
+                                          and solution['metrics'].get(i, {}).get('curves')))
             active = stream is not None and i in session.samples
             title = 'Stop Recording' if active else 'Re-record'
             if action.text != title:

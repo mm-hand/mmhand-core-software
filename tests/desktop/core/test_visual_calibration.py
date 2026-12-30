@@ -425,7 +425,7 @@ def test_tag_predictions_recover_straight_and_bent_links(finger, tip_number, zer
     np.testing.assert_allclose(recovered, np.linalg.solve(links[:, 0], links[:, 1]), atol=1e-12)
 
 
-def test_visual_fit_is_projected_and_improves_independent_end_of_trajectory():
+def test_visual_fit_is_projected_and_uses_the_full_trajectory():
     model = Kinematics(DEFAULT_URDF_PATH)
     mappings = contact.initial_mappings()
     base = contact._geometry_from_mappings(mappings)
@@ -446,12 +446,81 @@ def test_visual_fit_is_projected_and_improves_independent_end_of_trajectory():
     params = np.asarray(result['params'])
     assert np.linalg.norm(params[:, :3], axis=1).max() <= .005000001
     assert np.rad2deg(np.linalg.norm(params[:, 3:5], axis=1)).max() <= 8.000001
-    assert metrics['holdout'] == 8
+    assert metrics['samples'] == 40 and metrics['rejected'] == 0
+    assert metrics['after'] == metrics['train']
+    assert 'time' not in metrics['curves']  # legacy samples use sample numbers
+    assert metrics['curves']['angles'][0][0] == 1
     assert metrics['after'][0] < metrics['before'][0] * .05
     assert metrics['after'][1] < metrics['before'][1] * .05
 
 
-def test_visual_cleaning_rejects_shared_frame_and_single_jump_without_touching_holdout():
+def test_visual_rms_bins_exclude_rejected_frames_and_preserve_angle_timeline(monkeypatch):
+    mappings = contact.initial_mappings()
+    fitted = contact._geometry_from_mappings(mappings)
+    fitted[20, 5:] = 1., -1.
+    sizes = []
+
+    def fit(initial, joints, n, residual):
+        sizes.append(n)
+        return fitted, None
+
+    monkeypatch.setattr(contact, 'fit_joints', fit)
+    counts = np.zeros((5, 21))
+    counts[:, 20] = [0, 0, 0, 3, 0]
+    poses = tag_predictions(Kinematics(DEFAULT_URDF_PATH), fitted, counts, 4)
+    poses[:, 0, 3] += np.array([3, 23, 4, 0, 5]) / 1000
+    poses[-1, :3, :3] = poses[-1, :3, :3] @ cv2.Rodrigues(np.deg2rad([0., 0., 6.]))[0]
+    rows = list(zip(counts[:, 16:], poses, [10., 10.05, 10.1, 10.5, 11.5]))
+    m = solve_visual({4: rows}, mappings)['metrics'][4]
+    assert sizes == [4] and m['rejected'] == 1
+    assert m['train'] == pytest.approx([np.sqrt(50/4), 3.])
+    t = m['curves']['time']
+    assert t[0] == pytest.approx([.25, np.sqrt(25/2), 0., 2])
+    assert t[1] == pytest.approx([.75, 0., 0., 1])
+    assert t[2] == [1.25, None, None, 0]
+    assert t[3] == pytest.approx([1.75, 5., 6., 1])
+    angles = np.array(m['curves']['angles'])
+    np.testing.assert_allclose(angles[:, 0], [0., .05, .1, .5, 1.5])
+    np.testing.assert_allclose(angles[:, 5], [-1., -1., -1., 2., -1.])  # CMC, not change from start
+
+
+def test_visual_refits_once_from_original_parameters_when_either_limit_is_exceeded(monkeypatch):
+    mappings = contact.initial_mappings()
+    base = contact._geometry_from_mappings(mappings)
+    first = base.copy()
+    first[16, 6] += 1
+    counts = np.zeros((8, 21))
+    counts[:, 16] = np.arange(8) * 100  # moving throughout
+    poses = tag_predictions(Kinematics(DEFAULT_URDF_PATH), first, counts, 4)
+    # Keep exact limits; reject position only, rotation only, and both.
+    poses[:, 0, 3] += np.array([11, 10, 0, 10, 9, 10.1, 0, 0]) / 1000
+    for pose, deg in zip(poses, [7, 0, 6, 6, 5, 0, 6.1, 0]):
+        pose[:3, :3] = pose[:3, :3] @ cv2.Rodrigues(np.deg2rad([0., 0., deg]))[0]
+    rows = list(zip(counts[:, 16:], poses, [0., .5, .6, .7, .8, 1., 1.1, 1.5]))
+    sizes = []
+
+    def fit(initial, joints, n, residual):
+        np.testing.assert_array_equal(initial, base)
+        sizes.append(n)
+        assert len(residual(initial)) == 6*n
+        return (first if len(sizes) == 1 else base), None
+
+    monkeypatch.setattr(contact, 'fit_joints', fit)
+    m = solve_visual({4: rows}, mappings, holdout_fraction=0)['metrics'][4]
+    assert sizes == [8, 5] and m['rejected'] == 3
+    assert m['before'] == pytest.approx(m['train'])  # same final rows, same parameters
+    bins = m['curves']['time']
+    assert [(b[0], b[3]) for b in bins] == [(.75, 4), (1.25, 0), (1.75, 1)]
+    assert bins[1][1:3] == [None, None]
+    sizes.clear()
+    with pytest.raises(ValueError, match='No clean Thumb'):
+        solve_visual({4: rows[5:7]}, mappings)
+    assert sizes == [2]
+    with pytest.raises(ValueError, match='holdout_fraction'):
+        solve_visual({4: rows}, mappings, holdout_fraction=.2)
+
+
+def test_visual_cleaning_rejects_shared_frame_and_single_jump_through_end_of_take():
     base = contact._geometry_from_mappings(contact.initial_mappings())
     samples = {}
     for i in range(3):
@@ -465,9 +534,9 @@ def test_visual_cleaning_rejects_shared_frame_and_single_jump_without_touching_h
             rows.append(([1000]*4, pose, j*.05, j))
         samples[i] = rows
     from desktop.core.visual_calibration import _training_rows
-    for i, _, _, target, train, split in _training_rows(samples, base, .2):
-        assert split == 16 and target[18, 0, 3] == .025
-        assert set(range(split)) - set(train) == ({7, 12} if i == 0 else {7})
+    for i, _, _, target, train, n in _training_rows(samples, base, 0):
+        assert n == 20 and target[18, 0, 3] == .025
+        assert set(range(n)) - set(train) == ({7, 12, 18} if i == 0 else {7, 18})
 
 
 def test_visual_zero_packet_is_rejected_before_interpolation():

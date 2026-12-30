@@ -10,6 +10,7 @@ from functools import lru_cache
 import numpy as np
 
 from . import contact_calibration as contact
+from .first_contact import FirstContact
 from .tactile_geometry import module_points
 from desktop.paths import DEFAULT_URDF_PATH
 
@@ -50,6 +51,8 @@ class DualContactCapture:
         self.samples = []
         self.pending = self.release = None
         self.pair = self.touching = self.last_pair = None
+        self.first = FirstContact(endpoints, self.slopes)
+        self.first_contacts = []
 
     def _reset_slide(self):
         self.samples.clear()
@@ -57,8 +60,9 @@ class DualContactCapture:
         self.pair = self.touching = None
 
     def observe(self, p4, pressure, now):
+        self.first_contacts.clear()
         for frame in p4:
-            if frame.kind == 'encoder_raw' and frame.valid_mask == contact._ALL_ENCODERS:
+            if frame.kind == 'encoder_raw' and len(frame.values) == 21 and frame.valid_mask:
                 self.encoders.append(frame)
             elif frame.kind == 'tactile_summary' and frame.batch is not None:
                 self.summaries.append(frame)
@@ -84,7 +88,11 @@ class DualContactCapture:
             encoder = min(reversed(self.encoders), key=lambda frame: abs(
                 contact._elapsed_ms(frame.p4_time_ms, timestamp)), default=None)
             if encoder and abs(contact._elapsed_ms(encoder.p4_time_ms, timestamp)) <= contact.CONTACT_MATCH_MS:
-                slide = self._observe_frame(summary, full.values[axes:], encoder.values)
+                # Keep the original packet for recording. A masked raw zero is not a measurement.
+                raw = encoder.values
+                if encoder.valid_mask != contact._ALL_ENCODERS:
+                    raw = tuple(v if encoder.valid_mask & (1 << j) else None for j, v in enumerate(raw))
+                slide = self._observe_frame(summary, full.values[axes:], raw, encoder.p4_time_ms)
                 if slide is not None:
                     completed.append(slide)
         # Retain enough history for either stream to arrive first and for the encoder search.
@@ -93,16 +101,18 @@ class DualContactCapture:
             while history and history[0].received_at < oldest:
                 history.popleft()
         if self.latest and now - self.latest.received_at > contact.CONTACT_GAP_MS / 1000:
+            self.first.interrupt('feedback gap')
             self._reset_slide()
         return completed
 
-    def _observe_frame(self, summary, pressure, raw):
+    def _observe_frame(self, summary, pressure, raw, encoder_ms=None):
         previous = self.latest
         if previous is not None:
             elapsed = contact._elapsed_ms(summary.p4_time_ms, previous.p4_time_ms)
             if elapsed <= 0:
                 return None
             if elapsed > contact.CONTACT_GAP_MS:
+                self.first.interrupt('feedback gap')
                 self._reset_slide()
                 self.idle.clear()
             if (summary.batch - previous.batch) % 256 != 1:
@@ -111,6 +121,8 @@ class DualContactCapture:
         self.touching = None
         valid = np.array([bool(summary.valid_mask & (1 << i)) for i in range(15)])
         if self.pair is not None and not all(valid[i] for i in self.pair):
+            self.first._reject('invalid sensor')
+            self.first.idle.clear()
             self.pending = self.release = None
             return None
 
@@ -128,6 +140,13 @@ class DualContactCapture:
             pair = tuple(sorted((int(first), int(second))))
         if pair and self.finger is not None and self.finger not in (pair[0] // 3, pair[1] // 3):
             pair = None
+        # Check both the new contact and the old pair during release confirmation.
+        if not contact.has_pair_encoders(raw, (self.pair or ()) + (pair or ())):
+            self.first.interrupt('missing encoder')
+            self._reset_slide()
+            return None
+        self.first.observe(summary, raw, encoder_ms, valid, scores, thresholds, forces, pair,
+                           self.pair is not None)
         # Only check raw packets for the two participating fingers.
         if self.endpoints is not None and any(
                 all(raw[j] == 0 for j in contact.FINGER_JOINTS[sensor // 3])
@@ -144,6 +163,7 @@ class DualContactCapture:
                     self.release = raw
                     return None
                 finished = (self.pair, [*self.samples, (self.release, None)])
+                self.first_contacts.append(self.first.finish(self.pair))
                 self._reset_slide()
                 return finished
             self.release = None
@@ -226,6 +246,8 @@ def split_trajectories(trajectories):
 
 def _observations(events):
     counts = np.asarray([event['c'] for event in events], float)
+    # _valid_slide has checked both fingers. Pad only unrelated FK branches in memory.
+    counts[np.isnan(counts)] = 0.
     labels = np.asarray([event['y'] for event in events], bool)
     pairs = np.asarray([event['pair'] for event in events], int)
     centers = np.array([event['centers'] for event in events if event['y']])
@@ -299,7 +321,7 @@ def _valid_slide(rows):
     if len(pair) != 2 or pair[0] // 3 == pair[1] // 3 or not all(0 <= i < 15 for i in pair):
         return False
     for event in rows:
-        if event['pair'] != pair or np.shape(event['c']) != (21,) or not np.isfinite(np.asarray(event['c'], float)).all():
+        if event['pair'] != pair or np.shape(event['c']) != (21,) or not contact.has_pair_encoders(event['c'], pair):
             return False
     return all(e['y'] == 1 and np.shape(e['centers']) == (2, 3)
                and np.isfinite(e['centers']).all() for e in rows[:-1])
@@ -313,7 +335,7 @@ def solve_dual_contact(events, mappings):
         trajectories.setdefault(event['traj'], []).append(event)
     slides = [rows for rows in trajectories.values() if _valid_slide(rows)]
     if not slides:
-        raise ValueError('Need a valid contact and release with 21 finite encoder counts.')
+        raise ValueError('Need a valid contact and release with finite encoder counts for both fingers.')
     train, holdout = split_trajectories(slides)
     data = _observations([event for rows in train for event in rows])
     labels = data[1]

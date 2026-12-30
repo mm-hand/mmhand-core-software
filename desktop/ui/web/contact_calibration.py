@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import time
+from collections import Counter
 from datetime import datetime
+from itertools import combinations
 from secrets import token_urlsafe
 
 from nicegui import run, ui
@@ -20,7 +22,8 @@ from desktop.core.contact_calibration import (
     model_angles,
     save_contact,
 )
-from desktop.core.contact_recording import ContactRecording
+from desktop.core.contact_recording import ContactRecording, write_contact_session
+from desktop.core.first_contact import rejected
 from desktop.core.dual_contact_calibration import (
     DualContactCapture, dual_events, joint_coverage, pair_joints, solve_dual_contact,
 )
@@ -71,8 +74,26 @@ def _endpoints(snapshot):
                  for key in ('manual_min', 'manual_max'))
 
 
+def _retry_text(reason):
+    if reason == 'one tip triggered first':
+        return 'Strict onset skipped: one tip triggered first. Continue sliding gently, then release.'
+    return f'Strict onset skipped: {reason}'
+
+
+def _first_text(item, phase):
+    if item['reason'] != 'ok':
+        return _retry_text(item['reason'])
+    a, b = (FINGER_NAMES[i // 3] for i in item['pair'])
+    pressure, force = item['pressure'], item['force']
+    return (f"{phase} {a}/{b} · pressure {pressure[0]:.1f}/{pressure[1]:.1f} · "
+            f"force {force[0]:.1f}/{force[1]:.1f} · peak joint speed {item['speed_deg_s']:.1f}°/s · "
+            f"Δt {item['dt_ms']} ms")
+
+
 def build(hand, _act):
     session, pending = [], []
+    sources = {}  # Only entries referenced by session or pending are retained.
+    manifest = None
     selected = None
     next_id = 0
     archive = capture = solution = manual = stream = pressure_stream = latest_force = zero_id = None
@@ -104,6 +125,13 @@ def build(hand, _act):
             status = label().classes('shrink-0')
             status.set_text(INSTRUCTIONS)
             coverage_hint = label().classes('shrink-0')
+        with ui.row().classes('w-full items-center gap-2'):
+            slide_counts = label().classes('font-semibold text-blue-800')
+            manifest_status = label().classes('ml-auto')
+        with ui.row().classes('w-full items-center gap-2'):
+            ui.label('Optional strict onset:')
+            first_status = label()
+            first_counts = label().classes('text-slate-600')
     scene = ui.scene(grid=False, camera=make_camera(), background_color='#ffffff',
                      **SCENE).classes('w-full shrink-0').style('height:clamp(300px, 42dvh, 540px)')
     cells, actions = calibration_table(FINGER_NAMES, ('Gap P90 mm', 'Center P90 mm'), lambda i: record_one(i))
@@ -140,6 +168,43 @@ def build(hand, _act):
 
     def retained():
         return [rows for rows in session if all(sensor // 3 != selected for sensor in rows[0]['pair'])]
+
+    def update_first_counts():
+        def count(slides):
+            return Counter(rows[0]['pair'] for rows in slides if sources[rows[0]['traj']][1]['accepted'])
+
+        def contact_samples(slides):
+            totals = Counter()
+            for rows in slides:
+                pair = rows[0]['pair']
+                if all(i % 3 == 0 for i in pair):
+                    totals[pair] += len(rows) - 1  # never count the release
+            return totals
+
+        saved, staged = count(session), count(pending)
+        frames, new_frames = contact_samples(session), contact_samples(pending)
+        labels, frame_labels = [], []
+        for a, b in combinations(range(4, -1, -1), 2):
+            key = b * 3, a * 3
+            name = f'{FINGER_NAMES[a][0]}–{FINGER_NAMES[b][0]}'
+            suffix = f' (+{staged[key]} staged)' if staged[key] else ''
+            labels.append(f'{name} {saved[key]}{suffix}')
+            extra = f' (+{new_frames[key]} staged)' if new_frames[key] else ''
+            frame_labels.append(f'{name} {frames[key]}{extra}')
+        slide_counts.set_text(f'Shared tip samples: {sum(frames.values())} · ' + ' · '.join(frame_labels))
+        first_counts.set_text('Completed: ' + ' · '.join(labels))
+
+    def publish_selection():
+        keep = [rows[0]['traj'] for rows in session]
+        for traj in sources.keys() - set(keep):
+            del sources[traj]
+        update_first_counts()
+        try:
+            write_contact_session(manifest, [(sources[traj][0], traj) for traj in keep])
+        except (OSError, ValueError) as exc:
+            manifest_status.set_text(f'Session list failed — not valid for formal experiments: {exc}')
+        else:
+            manifest_status.set_text(f'Session: {manifest.name}')
 
     def update_coverage():
         nonlocal displayed, coverage
@@ -179,9 +244,14 @@ def build(hand, _act):
         update_coverage()
 
     def reset_session():
-        nonlocal archive, selected, solution, manual, recording, stale
+        nonlocal archive, selected, solution, manual, recording, stale, manifest
         session.clear()
         pending.clear()
+        sources.clear()
+        manifest = None
+        first_status.set_text('')
+        manifest_status.set_text('')
+        update_first_counts()
         archive = selected = solution = manual = None
         recording = stale = False
         sample_file.set_text('')
@@ -205,7 +275,7 @@ def build(hand, _act):
             stop_recording()
 
     def start_recording(finger=None):
-        nonlocal archive, recording, device_id, selected, next_id
+        nonlocal archive, recording, device_id, selected, next_id, manifest
         if busy():
             return
         snapshot = hand.application_snapshot(include_curves=False)
@@ -230,6 +300,10 @@ def build(hand, _act):
             status.set_text(f'Cannot start raw contact recording: {exc}')
             return
         recording, device_id, selected = True, device, finger
+        if not session:
+            manifest = path.with_name(path.stem.replace('contact_', 'contact_session_', 1) + '.json')
+            publish_selection()
+        first_status.set_text('Waiting for unloaded baseline')
         reset_capture()
         sample_file.set_text(f'Raw samples: {path}')
         status.set_text('Recording contact trajectories…' if selected is None else
@@ -238,15 +312,21 @@ def build(hand, _act):
 
     def end_recording(message=None):
         nonlocal archive, recording, selected, manual, stale
+        unfinished = capture is not None and capture.first.candidate is not None
         if selected is not None:
             if message is None and pending:
                 session[:] = retained() + pending
                 manual, stale = archive.endpoints, True
                 message = f'{FINGER_NAMES[selected]} replaced. Press Solve.'
+                first_status.set_text(_first_text(sources[pending[-1][0]['traj']][1], 'Completed'))
             else:
                 message = (message or 'No completed slide.') + ' Previous data retained.'
+                first_status.set_text('Retry: retake cancelled; previous data retained')
             selected = None
             pending.clear()
+            publish_selection()
+        if unfinished:
+            first_status.set_text('Retry: release not confirmed')
         recording = False
         archive = None
         reset_capture()
@@ -280,6 +360,8 @@ def build(hand, _act):
         if busy() or not session:
             return
         session.pop()
+        publish_selection()
+        first_status.set_text('Last trajectory deleted')
         stale = bool(session)
         if not session:
             solution = manual = None
@@ -366,7 +448,7 @@ def build(hand, _act):
         checks = _preconditions(snapshot)
         online, idle, _, s3 = (ok for _, ok in checks)
         missing = [name for name, ok in checks if not ok]
-        values, reason = counts_from_snapshot(snapshot)
+        values, reason = counts_from_snapshot(snapshot, partial=True)
         endpoints = _endpoints(snapshot)
         same_device = (snapshot.get('motor_firmware_device') or None) == device_id
         if recording and not same_device:
@@ -383,9 +465,13 @@ def build(hand, _act):
         pressure_stream, pressures = (hand.read_contact_feedback(pressure_stream, tactile=True)
                                       if recording and s3 else (None, ()))
         if stream is None or (previous_stream is not None and stream[0] is not previous_stream[0]):
+            if capture is not None and capture.first.candidate:
+                first_status.set_text('Retry: encoder stream interrupted')
             capture = latest_force = None
         if (not allowed or pressure_stream is None or
                 (previous_pressure is not None and pressure_stream[0] is not previous_pressure[0])):
+            if capture is not None and capture.first.candidate:
+                first_status.set_text('Retry: tactile stream interrupted')
             capture = None
         for frame in frames:
             if frame.kind == 'tactile_summary':
@@ -399,29 +485,47 @@ def build(hand, _act):
                 (previous_pressure and pressure_stream[0] is not previous_pressure[0])):
             end_recording('Feedback interrupted.')
             active = False
-        reset_endpoints, trajectories = None, []
+        reset_endpoints, trajectories, diagnostics = None, [], []
         if active:
             if capture is None or capture.endpoints != endpoints:
                 capture = DualContactCapture(endpoints, finger=selected)
                 reset_endpoints = endpoints
             for pair, samples in capture.observe(frames, pressures, now):
                 trajectories.append(dual_events(pair, samples, endpoints, next_id))
+                index = len(diagnostics)
+                item = (capture.first_contacts[index] if index < len(capture.first_contacts)
+                        else rejected(pair, 'missing onset'))
+                diagnostics.append(dict(item, traj=next_id))
                 next_id += 1
         if archive is not None:
             try:
                 archive.append(now, frames, pressures, active=active,
-                               reset_endpoints=reset_endpoints, trajectories=trajectories)
+                               reset_endpoints=reset_endpoints, trajectories=trajectories,
+                               first_contacts=diagnostics)
             except (OSError, ValueError) as exc:
                 end_recording(f'Raw contact recording stopped: {exc}. Earlier batches remain on disk.')
             else:
                 if trajectories:
+                    for item in diagnostics:
+                        sources[item['traj']] = archive.path, item
+                    phase = 'Completed' if selected is None else 'Staged until Stop'
+                    first_status.set_text(_first_text(diagnostics[-1], phase))
                     if selected is None:
                         session.extend(trajectories)
+                        publish_selection()
                         manual, stale = endpoints, True
                         status.set_text(f'Trajectory {len(session)} captured.')
                     else:
                         pending.extend(trajectories)
+                        update_first_counts()
                         status.set_text(f'{FINGER_NAMES[selected]} · {len(pending)} slides. Stop to replace all its pairs.')
+                if active and capture.first.candidate:
+                    phase = 'Pending lift · slide gently, then release' if capture.first.confirmed else 'Confirming'
+                    first_status.set_text(_first_text(capture.first.candidate, phase))
+                elif active and capture.first.retry:
+                    first_status.set_text(_retry_text(capture.first.retry))
+                elif active and capture.baseline is not None and first_status.text == 'Waiting for unloaded baseline':
+                    first_status.set_text('Ready')
         locked = busy()
         zero.set_enabled(online and idle and not locked)
         start.set_enabled(not missing and not locked)
@@ -457,6 +561,13 @@ def build(hand, _act):
                 text = _pair_name(keys)
         elif values is None:
             text = reason or ''
+        if online and values is not None and None in values:
+            missing_fingers = [FINGER_NAMES[i] for i, joints in enumerate(FINGER_JOINTS)
+                               if any(values[j] is None for j in joints)]
+            note = f"Live joints: {21 - values.count(None)}/21 · Incomplete: {', '.join(missing_fingers)}"
+            text = f'{text} · {note}' if text else note
+        if 'gray' in view.models:
+            view.show('gray', values is not None)
         if values is not None and view.models:
             mappings = initial_mappings(*endpoints)
             view.apply('gray', model_angles(values, [m['k'] for m in mappings],
@@ -478,5 +589,6 @@ def build(hand, _act):
     solve_button.on_click(solve_now)
     save.on_click(save_result)
     clear.on_click(clear_result)
+    update_first_counts()
     update_coverage()
     return refresh

@@ -96,23 +96,30 @@ def model_angles(counts, k, b):
     return np.asarray(counts, float) * np.asarray(k, float) + np.asarray(b, float)
 
 
-def counts_from_snapshot(snapshot):
-    """返回 (21 个 signed counts, 失败原因)；只读 P4 的 raw / Manual 端点。"""
+def counts_from_snapshot(snapshot, *, partial=False):
+    """The preview can skip missing joints; other callers require all 21."""
     rows = snapshot.get("joints") or []
     if len(rows) != 21:
         return None, "joint data is incomplete"
     counts = []
+    reason = None
     for row in rows:
         raw = row.get("raw")
-        if raw is None:
-            return None, "encoder raw data is not fresh"
-        if not row.get("manual_valid"):
-            return None, "a joint is missing Manual Min/Max"
-        coordinate = signed_counts(raw, row.get("manual_min"), row.get("manual_max"))
-        if coordinate is None:
-            return None, "a joint's Manual Min/Max is invalid"
-        counts.append(float(coordinate))
-    return counts, None
+        valid = row.get("manual_valid")
+        value = signed_counts(raw, row.get("manual_min"), row.get("manual_max")) if valid else None
+        if value is None and reason is None:
+            reason = ("encoder raw data is not fresh" if raw is None else
+                      "a joint is missing Manual Min/Max" if not valid else "a joint's Manual Min/Max is invalid")
+            if not partial:
+                return None, reason
+        counts.append(value)
+    return (counts if any(c is not None for c in counts) else None), reason
+
+
+def has_pair_encoders(values, pair):
+    """Both contacting fingers need complete readings, not the other fingers."""
+    return len(values) == 21 and all(values[j] is not None and math.isfinite(values[j])
+                                     for sensor in pair for j in FINGER_JOINTS[sensor // 3])
 
 
 @lru_cache(maxsize=1)
