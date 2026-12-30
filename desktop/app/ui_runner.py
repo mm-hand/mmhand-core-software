@@ -102,10 +102,10 @@ class _HandSession:
                 self.hand.close_application()
 
 
-def run_ui(*, ros2_enabled=True, backend=None, show=True, port=8080):
+def run_ui(*, hand_side='left', ros2_enabled=True, backend=None, show=True, port=8080):
     from nicegui import app, ui, run
     from desktop.ui.browser_view import PALM, VISUAL, build_page
-    session = _HandSession(backend or HandBackend(), ros2_enabled)
+    session = _HandSession(backend or HandBackend(hand_side=hand_side), ros2_enabled)
 
     def shutdown():
         try:

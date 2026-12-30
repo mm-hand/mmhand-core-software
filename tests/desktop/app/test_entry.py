@@ -14,12 +14,32 @@ def test_retired_modes_are_not_formal_entry(arguments):
         build_parser().parse_args(arguments)
 
 
-def test_main_launches_one_local_ui(monkeypatch):
+@pytest.mark.parametrize('env, flags, side', [
+    ('', [], 'left'), ('right', [], 'right'),
+    ('left', ['--hand', 'right'], 'right'), ('right', ['--hand', 'left'], 'left'),
+])
+def test_main_launches_one_local_ui(monkeypatch, tmp_path, env, flags, side):
+    from desktop import paths
     from desktop.app import ui_runner
+    from desktop.core import session_log
+    monkeypatch.setenv('MMHAND_HAND', env)
+    monkeypatch.setattr(paths, 'LOG_DIR', tmp_path)
+    monkeypatch.setattr(session_log, '_SESSION_LOG', session_log.SessionLog())
     runner = Mock(return_value=0)
     monkeypatch.setattr(ui_runner, 'run_ui', runner)
-    assert main(['--no-ros2']) == 0
-    runner.assert_called_once_with(ros2_enabled=False)
+    assert main(['--no-ros2', *flags]) == 0
+    runner.assert_called_once_with(hand_side=side, ros2_enabled=False)
+    log, = tmp_path.rglob('session_*.log')
+    assert log.parent == (tmp_path / 'right' if side == 'right' else tmp_path)
+    assert f'hand={side}' in log.read_text(encoding='utf-8')
+
+
+def test_unknown_hand_cannot_silently_select_left(monkeypatch):
+    monkeypatch.setenv('MMHAND_HAND', 'unknown')
+    with pytest.raises(SystemExit):
+        main([])
+    with pytest.raises(SystemExit):
+        main(['--hand', 'unknown'])
 
 
 def test_run_script_is_the_entry(monkeypatch):
