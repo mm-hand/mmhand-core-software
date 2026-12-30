@@ -163,6 +163,12 @@ void dispatchHostCommand(SystemRuntimeContext* sharedData, const uint8_t* frame,
     const uint8_t cmd = frame[0];
     const uint32_t nowMs = p4::platform::time::monotonicMillis();
     HostSerialPort::markCommand(nowMs);
+    if (sharedAtomicLoad(&sharedData->handRestart) != HandRestart::Idle && cmd != CMD_STOP)
+        return;  // 旧连接的 HELLO、续租和目标都不能跨过换手边界。
+    if (cmd == CMD_HAND_RESTART) {
+        beginHandRestart(sharedData, frame, frameLen);
+        return;
+    }
     const uint32_t previousHeartbeat = sharedAtomicLoad(&sharedData->host_rx_heartbeat_ms);
     if (previousHeartbeat == 0 || (uint32_t)(nowMs - previousHeartbeat) >
             mmhand::config::safety::kHostControlLeaseTimeoutMs) {
@@ -176,7 +182,10 @@ void dispatchHostCommand(SystemRuntimeContext* sharedData, const uint8_t* frame,
         const uint32_t bound = sharedAtomicLoad(&sharedData->hardware_map_crc);
         const bool compatible = p4::system::protocolContractMatches(
             frame[1], readU32BigEndian(frame + 2), topology, bound);
-        if (compatible && !bound) sharedAtomicStore(&sharedData->hardware_map_crc, topology);
+        if (compatible && !bound) {
+            sharedAtomicStore(&sharedData->hardware_map_crc, topology);
+            requestHostStateSync(STATE_SYNC_PRODUCT_FINGERPRINT);
+        }
         sharedAtomicStore(&sharedData->host_protocol_compatible, (uint8_t)compatible);
         if (!compatible) requestEmergencyStop(sharedData);
         sendProtoAckPacket(cmd, sharedData->system_state,

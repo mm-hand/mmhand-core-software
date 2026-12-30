@@ -909,6 +909,20 @@ bool sendSafetyEventPacket(const SafetyEventRecord& event,
     return FW_SERIAL_WRITE(buffer, idx) == idx;
 }
 
+bool sendHandBindingPacket(uint32_t hardwareMapCrc)
+{
+    uint8_t buffer[24] = {PROTOCOL_HEADER, 22, PACKET_TYPE_HAND_BINDING};
+    size_t idx = 3;
+    const uint64_t id = p4::platform::deviceIdentity();
+    appendU32BigEndian(buffer, &idx, static_cast<uint32_t>(id >> 32U));
+    appendU32BigEndian(buffer, &idx, static_cast<uint32_t>(id));
+    appendU32BigEndian(buffer, &idx, hardwareMapCrc);
+    appendU32BigEndian(buffer, &idx, p4::platform::bootIdentity());
+    appendU32BigEndian(buffer, &idx, p4::platform::time::monotonicMillis());
+    buffer[idx++] = PROTOCOL_TAIL;
+    return FW_SERIAL_WRITE(buffer, idx) == idx;
+}
+
 /**
  * 周期上报当前固件的产品指纹。
  *

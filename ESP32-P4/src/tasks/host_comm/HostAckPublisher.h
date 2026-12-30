@@ -14,6 +14,8 @@ bool sendProtoAckPacket(uint8_t cmd, uint8_t appliedMode, uint8_t status);
 
 /** 重试最早一条未写出的 ACK；队首仍忙时返回 false。 */
 bool retryPendingProtoAckPacket();
+bool hasPendingProtoAck();
+bool writeHandRestartOk(uint8_t state);
 
 } // namespace p4::host
 

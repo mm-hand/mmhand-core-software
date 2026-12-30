@@ -25,6 +25,7 @@ enum class ProtocolFrameRejectReason : uint8_t {
     UnsupportedCommand = 4,
     PayloadLengthMismatch = 5,
     OutputBufferTooSmall = 6,
+    InvalidHeader = 7,
 };
 
 class HostFrameReader {
@@ -41,6 +42,7 @@ public:
     bool pop(uint8_t* outFrame, size_t capacity, size_t* outLength);
 
     void reset();
+    bool pending() const { return length_ != 0; }
 
     /** 读取并消费最近一次拒绝原因；没有新拒绝时返回 false。 */
     bool takeRejectReason(ProtocolFrameRejectReason* reason);

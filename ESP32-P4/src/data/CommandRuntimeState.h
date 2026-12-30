@@ -10,7 +10,11 @@
 #include "ManualTightening.h"
 #include <stdint.h>
 
+enum class HandRestart : uint8_t { Idle, Requested, Verify, Verified, Failed };
+
 struct CommandRuntimeState {
+    volatile HandRestart handRestart = HandRestart::Idle;
+    volatile uint32_t handRestartToken = 0;
     ManualTightening manualTightening;
     volatile uint32_t hardware_map_crc = 0; ///< 首次有效握手锁定左右手，租约过期不能改变 RAM 标定的通道含义。
     volatile uint8_t host_protocol_compatible = 0; ///< 通信线程确认的契约；运动许可仍由状态任务仲裁。

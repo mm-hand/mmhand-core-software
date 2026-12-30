@@ -6,6 +6,7 @@
 #pragma once
 #include <stdint.h>
 #include <esp_mac.h>
+#include <esp_random.h>
 
 namespace p4::platform {
 inline uint64_t deviceIdentity()
@@ -15,5 +16,15 @@ inline uint64_t deviceIdentity()
     uint64_t value = 0;
     for (uint8_t byte : mac) value = (value << 8U) | byte;
     return value;
+}
+
+inline uint32_t bootIdentity()
+{
+    static const uint32_t id = [] {
+        uint32_t value;
+        do { value = esp_random(); } while (!value);
+        return value;
+    }();
+    return id;
 }
 }

@@ -12,6 +12,12 @@
 #include "diagnostics/UsbDiagnostics.h"
 
 #include <Arduino.h>
+#include <esp_system.h>
+
+[[noreturn]] void restartPlatform()
+{
+    esp_restart();
+}
 
 void appBootstrapSetup()
 {

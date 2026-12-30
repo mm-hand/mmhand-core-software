@@ -39,7 +39,8 @@ bool publishLatest(SystemRuntimeContext* sharedData,
             HOST_CONTROL_HOLD_PENDING) {
         return false;
     }
-    if (!producerOwnsOutput(sharedData, batch.source)) {
+    if (sharedAtomicLoad(&sharedData->handRestart) != HandRestart::Idle ||
+        !producerOwnsOutput(sharedData, batch.source)) {
         return false;
     }
     const bool queued = sharedData->servoTargetQueue.overwrite(batch);

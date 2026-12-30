@@ -9,6 +9,7 @@
 #include "HostLeaseSupervisor.h"
 #include "../../safety/policies/SystemReadinessPolicy.h"
 #include "../../safety/policies/SystemFaultPolicy.h"
+#include "../../safety/policies/HandRestartPolicy.h"
 #include "PullJointIntoWorkspaceController.h"
 #include "../../system/ServiceCyclePolicy.h"
 #include "../../safety/policies/HostLeaseSafetyPolicy.h"
@@ -84,6 +85,7 @@ bool stepSystemStateCoordinator(SystemStateCoordinatorContext* context,
         return false;
     }
     const uint32_t nowMs = input.nowMs;
+    const auto restartToken = sharedAtomicLoad(&sharedData->handRestartToken);
 
         // E-STOP token 比普通队列优先，且只处理每个新 token 一次。
         const uint32_t emergencyStopToken =
@@ -130,6 +132,15 @@ bool stepSystemStateCoordinator(SystemStateCoordinatorContext* context,
             // 空闲态不锁死 READY；新反馈、active scope 或标定变化会自动更新状态。
             updateReadyStateIfIdle(sharedData);
         }
+
+    // 已出队但仍在执行的旧事件也必须先收敛。
+    if (sharedAtomicLoad(&sharedData->handRestart) == HandRestart::Requested) {
+        const bool idle = !sharedData->pullJointIntoWorkspaceRuntime.active &&
+            context->handledEmergencyStopToken == sharedData->emergency_stop_request_token &&
+            p4::safety::handRestartSafe(sharedData);
+        p4::safety::advanceHandRestart(sharedData, restartToken, HandRestart::Requested,
+            idle ? HandRestart::Verify : HandRestart::Failed);
+    }
 
     return true;
 }

@@ -7,6 +7,7 @@
 #define P4_TASKS_HOST_COMM_HOST_COMM_SERVICE_H
 
 #include <stdint.h>
+#include <stddef.h>
 
 struct SystemRuntimeContext;
 
@@ -31,6 +32,7 @@ bool stepHostCommService(SystemRuntimeContext* sharedData,
  * 阻塞在多包标定快照发送上。位定义由唯一协议 schema 的 STATE_SYNC_* 给出。
  */
 void requestHostStateSync(uint32_t syncMask);
+void beginHandRestart(SystemRuntimeContext* data, const uint8_t* frame, size_t length);
 
 /**
  * 打开、续订或关闭 Task Runtime 诊断流。

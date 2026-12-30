@@ -62,6 +62,14 @@ bool sendProtoAckPacket(uint8_t cmd, uint8_t appliedMode, uint8_t status)
     return enqueueProtoAck(cmd, appliedMode, status);
 }
 
+bool hasPendingProtoAck() { return s_pendingProtoAckCount != 0; }
+
+// 终态 OK 只能尝试一次；短写后绝不入 FIFO 或重放。
+bool writeHandRestartOk(uint8_t state)
+{
+    return !hasPendingProtoAck() && writeProtoAckPacket(CMD_HAND_RESTART, state, PROTO_ACK_STATUS_OK);
+}
+
 bool retryPendingProtoAckPacket()
 {
     if (s_pendingProtoAckCount == 0) return true;

@@ -26,6 +26,8 @@ public:
     static uint32_t takeRxErrorFlags();
     static HostSerialStatistics statistics();
     static void markCommand(uint32_t nowMs);
+    static bool connected();
+    static bool drained();
     static int available();
     static int readByte();
     static size_t write(const uint8_t* data, size_t length);

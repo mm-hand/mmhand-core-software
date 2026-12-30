@@ -27,6 +27,10 @@
 #include "../../system/log/FirmwareLog.h"
 #include "../../system/ports/SystemEventPort.h"
 #include "../../system/AppBootstrap.h"
+#include "../../system/identity/DeviceIdentity.h"
+#include "../../system/time/Clock.h"
+#include "../../safety/policies/ProtocolContractPolicy.h"
+#include "../../safety/policies/HandRestartPolicy.h"
 #include "../../system/TaskRuntimeMetrics.h"
 #include "../../config/RuntimeMonitorConfig.h"
 #include "HostCommandRouter.h"
@@ -87,6 +91,68 @@ struct HostCommRuntimeContext {
     uint32_t pendingUartRxErrorFlags; ///< 尚未成功上报的 UART overflow/frame/parity 错误位。
 };
 static HostCommRuntimeContext g_hostCommRuntime;
+
+// 只有 HostCommTask 能启动或结束事务；状态机和总线各提交一次带代次的确认。
+static struct {
+    uint32_t route, stop, servoStop, shortWrites, resets, drainedMs;
+    bool okAttempted, drained;
+} restart;
+
+void beginHandRestart(SystemRuntimeContext* data, const uint8_t* frame, size_t length)
+{
+    if (length != 1 + generatedCommandPayloadLength(CMD_HAND_RESTART) ||
+        !p4::system::handRestartMatches(p4::platform::deviceIdentity(),
+            sharedAtomicLoad(&data->hardware_map_crc), p4::platform::bootIdentity(),
+            (uint64_t(readU32BigEndian(frame + 1)) << 32) | readU32BigEndian(frame + 5),
+            readU32BigEndian(frame + 9), readU32BigEndian(frame + 13), readU32BigEndian(frame + 17))) {
+        sendProtoAckPacket(CMD_HAND_RESTART, data->system_state, PROTO_ACK_STATUS_INVALID_DATA);
+        return;
+    }
+    if (servoMaintenanceBlocksCommands() || !p4::safety::handRestartSafe(data) ||
+        !HostSerialPort::connected()) {
+        sendProtoAckPacket(CMD_HAND_RESTART, data->system_state, PROTO_ACK_STATUS_UNSUPPORTED_MODE);
+        return;
+    }
+    const auto usb = HostSerialPort::statistics();
+    SharedSafetyGuard guard;
+    restart = {data->servo_route_generation, data->emergency_stop_request_token,
+               data->servo_emergency_stop_token, usb.shortWrites, usb.busResets, 0, false, false};
+    sharedAtomicAddFetch(&data->handRestartToken, uint32_t{1});
+    sharedAtomicStore(&data->handRestart, HandRestart::Requested);
+}
+
+static void stepHandRestart(SystemRuntimeContext* data, bool rxError)
+{
+    const auto phase = sharedAtomicLoad(&data->handRestart);
+    const auto usb = HostSerialPort::statistics();
+    const bool safe = !rxError && phase != HandRestart::Failed && HostSerialPort::connected() &&
+        usb.shortWrites == restart.shortWrites && usb.busResets == restart.resets &&
+        sharedAtomicLoad(&data->servo_route_generation) == restart.route &&
+        sharedAtomicLoad(&data->emergency_stop_request_token) == restart.stop &&
+        sharedAtomicLoad(&data->servo_emergency_stop_token) == restart.servoStop &&
+        !servoMaintenanceBlocksCommands() && p4::safety::handRestartSafe(data);
+    if (safe) {
+        if (phase != HandRestart::Verified || hasPendingProtoAck() || !HostSerialPort::drained()) return;
+        if (!restart.okAttempted) {
+            restart.okAttempted = true;
+            if (writeHandRestartOk(data->system_state)) return;
+        } else {
+            const uint32_t now = p4::platform::time::monotonicMillis();
+            if (!restart.drained) {
+                restart.drained = true;
+                restart.drainedMs = now;
+            }
+            if (now - restart.drainedMs >= 200 && !sharedAtomicLoad(&data->emergency_stop_latched) &&
+                !HostSerialPort::available()) restartPlatform();
+            return;
+        }
+    }
+    if (!restart.okAttempted)
+        sendProtoAckPacket(CMD_HAND_RESTART, data->system_state, PROTO_ACK_STATUS_UNSUPPORTED_MODE);
+    SharedSafetyGuard guard;
+    sharedAtomicStore(&data->handRestart, HandRestart::Idle);
+}
+
 /** 计算静态 int32 数组的轻量摘要，用于发现“有效位不变但边界值改变”。 */
 static uint32_t appendFnv1a(uint32_t hash, const void* data, size_t size)
 {
@@ -119,6 +185,10 @@ static uint32_t servoLogicalRangeStateHash(const int32_t* mins,
 }
 void requestHostStateSync(uint32_t syncMask)
 {
+    if (syncMask == STATE_SYNC_ALL) {
+        g_hostCommRuntime.systemStatusSentInitialized = false;
+        g_hostCommRuntime.lastServoPositionTimestampSent = UINT32_MAX;
+    }
     g_hostCommRuntime.pendingStateSyncMask |=
         syncMask & (uint32_t)STATE_SYNC_ALL;
 }
@@ -211,12 +281,12 @@ bool stepHostCommService(SystemRuntimeContext* sharedData,
     auto& nextTaskDiagId = runtime.nextTaskDiagId;
     auto& taskDiagSubscribed = runtime.taskDiagSubscribed;
     auto& pendingStateSyncMask = runtime.pendingStateSyncMask;
-    publishServoMaintenance();
     auto& lastSafetyEventSequenceSent = runtime.lastSafetyEventSequenceSent;
     const bool processRx = request.periodicDue ||
         (request.wakeReasons & p4::runtime::wake::kHostRx) != 0U;
-    if (processRx) {
+    if (processRx || sharedAtomicLoad(&sharedData->handRestart) != HandRestart::Idle) {
         runtime.pendingUartRxErrorFlags |= HostSerialPort::takeRxErrorFlags();
+        bool rxError = runtime.pendingUartRxErrorFlags != 0;
         if (runtime.pendingUartRxErrorFlags != 0U &&
             p4::safety::communicationEventMayReport(
                 nowMs,
@@ -230,30 +300,22 @@ bool stepHostCommService(SystemRuntimeContext* sharedData,
                 (int32_t)(0x10000UL | runtime.pendingUartRxErrorFlags));
             runtime.pendingUartRxErrorFlags = 0U;
         }
-        // 旧 ACK 未写出时不再消费下一条命令，保证命令执行与 ACK 顺序一致。
-        if (!retryPendingProtoAckPacket()) {
-            return true;
-        }
-        while (HostSerialPort::available())
-        {
-            const int byteVal = HostSerialPort::readByte();
-            if (byteVal < 0) {
-                break;
-            }
-            frameReader.push((uint8_t)byteVal);
-        }
+        // 换手期间即使 TX 受阻也必须消费 STOP；逐帧解码，避免整批 RX 覆盖早到的 STOP。
+        if (!retryPendingProtoAckPacket() && sharedData->handRestart == HandRestart::Idle) return true;
         size_t decodedLength = 0;
-        while (frameReader.pop(decodedFrame,
-                               sizeof(decodedFrame),
-                               &decodedLength)) {
-            dispatchHostCommand(sharedData, decodedFrame, decodedLength);
-            if (!retryPendingProtoAckPacket()) {
-                return true;
+        while (HostSerialPort::available()) {
+            const int value = HostSerialPort::readByte();
+            if (value < 0) { rxError = true; break; }
+            frameReader.push(static_cast<uint8_t>(value));
+            while (frameReader.pop(decodedFrame, sizeof(decodedFrame), &decodedLength)) {
+                dispatchHostCommand(sharedData, decodedFrame, decodedLength);
+                if (!retryPendingProtoAckPacket() && sharedData->handRestart == HandRestart::Idle) return true;
             }
         }
         ProtocolFrameRejectReason frameRejectReason =
             ProtocolFrameRejectReason::None;
-        if (frameReader.takeRejectReason(&frameRejectReason) &&
+        const bool rejected = frameReader.takeRejectReason(&frameRejectReason);
+        if (rejected &&
             p4::safety::communicationEventMayReport(
                 nowMs,
                 runtime.lastUpperFrameRejectEventMs,
@@ -265,7 +327,12 @@ bool stepHostCommService(SystemRuntimeContext* sharedData,
                 0,
                 (int32_t)frameRejectReason);
         }
+        if (sharedAtomicLoad(&sharedData->handRestart) != HandRestart::Idle) {
+            stepHandRestart(sharedData, rxError || rejected || frameReader.pending());
+            return true;
+        }
     }
+    publishServoMaintenance();
 
     // RX 通知只负责尽快完成解帧、命令分发和 ACK。遥测与静态状态同步
     // 固定在 5 ms 周期，避免每个输入事件都触发一轮完整上行广播。
@@ -578,7 +645,8 @@ bool stepHostCommService(SystemRuntimeContext* sharedData,
 
         if ((pendingStateSyncMask & STATE_SYNC_PRODUCT_FINGERPRINT) != 0) {
             const uint32_t topology = sharedAtomicLoad(&sharedData->hardware_map_crc);
-            if (topology && sendProductFingerprintPacket(topology)) {
+            if (sendHandBindingPacket(topology) &&
+                (!topology || sendProductFingerprintPacket(topology))) {
                 pendingStateSyncMask &= ~((uint32_t)STATE_SYNC_PRODUCT_FINGERPRINT);
             }
         }

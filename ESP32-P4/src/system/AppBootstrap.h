@@ -13,4 +13,6 @@ void appBootstrapSetup();
 // Arduino loop() 的系统入口：这里只让出 CPU，业务逻辑均由 FreeRTOS 任务执行。
 void appBootstrapLoop();
 
+[[noreturn]] void restartPlatform();
+
 #endif // P4_SYSTEM_APP_BOOTSTRAP_H

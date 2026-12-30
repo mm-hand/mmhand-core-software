@@ -143,7 +143,7 @@ static bool grantMotionOwnerUnlessServoRebaseZeroPending(
     uint8_t state, uint32_t servoMaintenanceToken)
 {
     SharedSafetyGuard guard;
-    if (servoRebaseZeroPending(sharedData) ||
+    if (sharedData->handRestart != HandRestart::Idle || servoRebaseZeroPending(sharedData) ||
         servoMaintenanceToken !=
             sharedAtomicLoad(&sharedData->servo_rebase_zero_request_token)) {
         return false;

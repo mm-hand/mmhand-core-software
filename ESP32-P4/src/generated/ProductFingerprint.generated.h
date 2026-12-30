@@ -16,7 +16,7 @@ static const uint32_t kProductHardwareMapCrc = 0xCC2DB96DUL;
 static const uint32_t kProductRightHardwareMapCrc = 0x693F28CEUL;
 static constexpr uint8_t kRightS3EncoderChannels[] = {12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3, 16, 17, 18, 19, 20};
 static const uint32_t kProductParameterCrc = 0xCEEEED51UL;
-static const uint32_t kProductFirmwareSourceCrc = 0x6B741FF5UL;
+static const uint32_t kProductFirmwareSourceCrc = 0x10D69570UL;
 static const uint32_t kProductStructureCommitCrc = 0xDF6D97B2UL;
 
 #endif // PRODUCT_FINGERPRINT_GENERATED_H

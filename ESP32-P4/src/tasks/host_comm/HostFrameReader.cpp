@@ -69,6 +69,8 @@ bool HostFrameReader::pop(uint8_t* outFrame,
 
     while (length_ > 0) {
         if (buffer_[0] != PROTOCOL_HEADER) {
+            if (consumedRejectSequence_ == rejectSequence_)
+                noteReject(ProtocolFrameRejectReason::InvalidHeader);
             discardPrefix(1);
             continue;
         }

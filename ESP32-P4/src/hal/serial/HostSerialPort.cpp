@@ -10,6 +10,7 @@
 #error "P4 requires Hardware CDC and JTAG with USB CDC On Boot Enabled"
 #endif
 #include <HWCDC.h>
+#include <hal/usb_serial_jtag_ll.h>
 #include "../../config/BoardConfig.h"
 
 namespace {
@@ -20,6 +21,7 @@ HostSerialPort::RxWakeHandler s_rxWakeHandler = nullptr;
 void* s_rxWakeContext = nullptr;
 volatile uint32_t s_rxErrorFlags = 0;
 HostSerialStatistics s_statistics = {};
+constexpr int kTxBufferBytes = 4096;
 
 void notifyHostRx()
 {
@@ -42,7 +44,7 @@ void notifyHostUsb(void*, esp_event_base_t, int32_t event, void*)
 void HostSerialPort::begin(uint32_t baudRate)
 {
     Serial.setRxBufferSize(kHostUartRxBufferBytes);
-    Serial.setTxBufferSize(4096);
+    Serial.setTxBufferSize(kTxBufferBytes);
     Serial.setTxTimeoutMs(5);
     Serial.onEvent(notifyHostUsb);
     Serial.begin(baudRate);
@@ -55,6 +57,14 @@ void HostSerialPort::setRxWakeHandler(RxWakeHandler handler, void* context)
 uint32_t HostSerialPort::takeRxErrorFlags()
 {
     return __atomic_exchange_n(&s_rxErrorFlags, 0U, __ATOMIC_ACQ_REL);
+}
+bool HostSerialPort::connected() { return static_cast<bool>(Serial); }
+bool HostSerialPort::drained() {
+    // HWCDC 只在主机已取走上一包且 stash/环形队列均空时关闭 IN_EMPTY。
+    // flush() 超时会丢弃数据，不能用作重启前的送达凭证。
+    return connected() && Serial.availableForWrite() == kTxBufferBytes &&
+           !(usb_serial_jtag_ll_get_intr_ena_status() & USB_SERIAL_JTAG_INTR_SERIAL_IN_EMPTY) &&
+           !usb_serial_jtag_ll_rxfifo_data_available() && !Serial.available();
 }
 int HostSerialPort::available() { return Serial.available(); }
 int HostSerialPort::readByte() {

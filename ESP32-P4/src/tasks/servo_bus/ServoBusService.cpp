@@ -38,6 +38,7 @@
 #include "../../hal/servo/ServoValue.h"
 #include "../../hal/servo/ServoBusRegistry.h"
 #include "../../safety/policies/ActuatorSafetyPolicy.h"
+#include "../../safety/policies/HandRestartPolicy.h"
 #include "../../safety/SafetyEventReporter.h"
 
 
@@ -592,6 +593,8 @@ struct ServoRuntimeContext {
     bool initialized;
     ParallelServoFeedbackCycle feedbackCycle; ///< 四条UART共享轮次的两阶段协调器。
     ServoFeedbackCycleMeta_t completedFeedback; ///< 最近完成轮次，发布时复制到三类快照。
+    uint32_t restartToken;
+    uint8_t restartMotor;
     bool deferredTargetWake; ///< 读事务期间到达的新目标，收集完成后再发送。
     uint32_t lastEmergencyStopToken;
     uint32_t lastTrustToken;
@@ -607,6 +610,34 @@ struct ServoRuntimeContext {
 };
 
 static ServoRuntimeContext g_servoRuntime;
+
+// 在两轮反馈之间逐批核验，不让 27 路串行读写饿死反馈或阻塞 STOP。
+static void verifyRestartTorqueOff(SystemRuntimeContext* data, ServoRuntimeContext& runtime)
+{
+    const uint32_t token = sharedAtomicLoad(&data->handRestartToken);
+    if (runtime.restartToken != token) {
+        runtime.restartToken = token;
+        runtime.restartMotor = 0;
+    }
+    bool ok = !runtime.feedbackCycle.active() && !runtime.deferredTargetWake &&
+              runtime.onlineRecovery.activeChannel == 0xFF && !runtime.rebaseZero.active &&
+              !runtime.coordinateWriter.active() && !servoMaintenanceBlocksCommands() &&
+              runtime.lastTrustToken == sharedAtomicLoad(&data->trust_multi_turn_request_token) &&
+              runtime.lastEmergencyStopToken == sharedAtomicLoad(&data->servo_emergency_stop_token) &&
+              p4::safety::handRestartSafe(data);
+    for (int i = 0; ok && i < 3 && runtime.restartMotor < SERVO_TOTAL_NUM; ++i) {
+        ServoRoute route;
+        auto* driver = resolveMotorDriver(runtime.restartMotor, &route, true);
+        ok = driver && sharedAtomicLoad(&data->handRestart) == HandRestart::Verify &&
+             sharedAtomicLoad(&data->handRestartToken) == token &&
+             !sharedAtomicLoad(&data->emergency_stop_latched) &&
+             driver->cutTorqueVerified(route.servoId);
+        if (ok) ++runtime.restartMotor;
+    }
+    if (!ok || runtime.restartMotor == SERVO_TOTAL_NUM)
+        p4::safety::advanceHandRestart(data, token, HandRestart::Verify,
+            ok ? HandRestart::Verified : HandRestart::Failed);
+}
 
 /** 初始化舵机总线与恢复上下文；本函数不创建任务、不进入循环。 */
 bool initServoBusService(SystemRuntimeContext* sharedData, uint32_t nowMs)
@@ -708,7 +739,8 @@ bool stepServoBusService(SystemRuntimeContext* sharedData,
             taskRuntimeMarkStopTorqueOffComplete();
         }
 
-        if (request.periodicDue) {
+        const bool restarting = sharedAtomicLoad(&sharedData->handRestart) != HandRestart::Idle;
+        if (!restarting && request.periodicDue) {
             captureTrustMultiTurn(sharedData, &lastTrustToken);
             captureServoRebaseZero(sharedData, &lastServoRebaseZeroToken,
                                   &rebaseZero);
@@ -726,7 +758,7 @@ bool stepServoBusService(SystemRuntimeContext* sharedData,
 
         serviceManualCut(sharedData, runtime.feedbackCycle);
         ServoTargetBatch_t batch;
-        while (!runtime.feedbackCycle.active() &&
+        while (!restarting && !runtime.feedbackCycle.active() &&
                (request.periodicDue || runtime.deferredTargetWake) &&
                p4::actuator::receiveLatest(sharedData, &batch)) {
             const uint8_t owner = sharedData->servo_target_owner;
@@ -884,6 +916,15 @@ bool stepServoBusService(SystemRuntimeContext* sharedData,
             }
         }
         publishServoRouteSnapshot(sharedData);
+
+        if (restarting) {
+            p4::servo::publishTurnOverflowState(sharedData);
+            p4::servo::publishRecoveryState(sharedData);
+            p4::servo::publishFeedback(sharedData, runtime.completedFeedback);
+            if (sharedAtomicLoad(&sharedData->handRestart) == HandRestart::Verify)
+                verifyRestartTorqueOff(sharedData, runtime);
+            return true;
+        }
 
         // 同一执行器串行处理归零、主机恢复和热插拔；不允许互相抢占。
         bool rebaseZeroStepped = false;
